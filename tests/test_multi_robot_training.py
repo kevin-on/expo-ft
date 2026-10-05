@@ -1,7 +1,11 @@
 """Exercise the real round driver and rollout workers with CPU JAX and tiny fakes."""
+from concurrent.futures import ThreadPoolExecutor
 import copy
+import json
+import sys
 import threading
 import time
+import types
 from types import SimpleNamespace
 
 import jax
@@ -9,7 +13,8 @@ import numpy as np
 import pytest
 
 from expo_ft.env.contract import MODEL_KEYS
-from train_multi_robot import training_rounds
+import train_multi_robot as trainer
+from train_multi_robot import restore_round, save_round, training_rounds
 
 
 class Env:
@@ -17,16 +22,22 @@ class Env:
         self.slot, self.length, self.events = slot, length, events
         self.reset_barrier = reset_barrier
         self.resets = 0
+        self.closed = threading.Event()
 
-    def reset(self):
+    def reset_only(self):
         self.resets += 1
         self.index = 0
         self.events.append(("reset", self.resets, self.slot))
         if self.reset_barrier is not None:
             self.reset_barrier.wait(timeout=5)
+        self.events.append(("reset_done", self.resets, self.slot))
+
+    def start_episode(self):
+        self.events.append(("start", self.resets, self.slot))
         return self.get_observation()
 
     def get_observation(self):
+        self.events.append(("observe", self.resets, self.slot, self.index))
         value = np.array([self.slot * 1000 + self.resets * 100 + self.index])
         return dict.fromkeys(MODEL_KEYS, value)
 
@@ -42,6 +53,7 @@ class Env:
 
     def close(self):
         self.events.append(("close", self.slot))
+        self.closed.set()
 
 
 class Agent:
@@ -74,12 +86,26 @@ class Agent:
         _, rng = jax.random.split(self.rng)
         return self.replace(rng=rng, version=self.version + 1), {"loss": batch["number"]}
 
+    def block_until_ready(self):
+        self.events.append(("ready", self.version))
+        return self
+
+    def cache_infer_params(self):
+        return self
+
+
+class Buffer(list):
+    def __init__(self):
+        super().__init__([None] * 3)  # Seeded demonstrations.
+        self.rng = jax.random.PRNGKey(37)
+
 
 class Batches:
     def __init__(self, events):
         self.events = events
         self.episodes = []
-        self.replay_buffer = [None] * 3  # Seeded demonstrations.
+        self.replay_buffer = Buffer()
+        self.offline_replay_buffer = Buffer()
         self.calls = 0
         self.combine_keys = []
 
@@ -114,6 +140,11 @@ def initial_state():
                 combine_rng=np.asarray(jax.random.PRNGKey(29)).tolist())
 
 
+def run_rounds(args, agent, batches, envs, state=None):
+    with ThreadPoolExecutor(max_workers=len(envs)) as workers:
+        return list(training_rounds(args, agent, batches, envs, state or initial_state(), None, workers))
+
+
 @pytest.mark.parametrize("num_robot", [1, 3])
 def test_complete_round_barrier_and_fixed_updates_for_one_or_many_robots(num_robot):
     events = []
@@ -121,7 +152,7 @@ def test_complete_round_barrier_and_fixed_updates_for_one_or_many_robots(num_rob
     batches = Batches(events)
     round_steps = sum(env.length for env in envs)
     args = arguments(max_steps=2 * round_steps)
-    rounds = list(training_rounds(args, Agent(events), batches, envs, initial_state(), None))
+    rounds = run_rounds(args, Agent(events), batches, envs)
 
     assert [item[3]["updates"] for item in rounds] == [2, 2]
     assert batches.calls == 4  # K per round, independent of the number of robots.
@@ -137,9 +168,12 @@ def test_complete_round_barrier_and_fixed_updates_for_one_or_many_robots(num_rob
         assert len(batch_positions) == 2
         assert max(done_positions) < min(batch_positions)
         assert sum(event[0] == "inserted" for event in events[:min(batch_positions)]) == round_id * num_robot
-    first_updates = [i for i, event in enumerate(events) if event[0] == "update"][:2]
-    second_resets = [i for i, event in enumerate(events) if event[0] == "reset" and event[1] == 2]
-    assert max(first_updates) < min(second_resets)
+    for round_id in (1, 2):
+        resets_done = [i for i, event in enumerate(events) if event[0] == "reset_done" and event[1] == round_id]
+        starts = [i for i, event in enumerate(events) if event[0] == "start" and event[1] == round_id]
+        assert max(resets_done) < min(starts)
+    assert events.index(("ready", 2)) < events.index(("start", 2, 0))
+    assert all(env.resets == 2 for env in envs)  # No reset after the final round.
     samples_per_round = sum((env.length + 1) // 2 for env in envs)
     assert [event[1] for event in events if event[0] == "sample"] == (
         [0] * samples_per_round + [2] * samples_per_round)
@@ -152,16 +186,18 @@ def test_complete_round_barrier_and_fixed_updates_for_one_or_many_robots(num_rob
         assert all(int(row["observations"]["cartesian_position"][0]) // 1000 == slot for row in rows)
 
 
-def test_warmup_counts_aggregate_episodes_after_the_whole_round():
+@pytest.mark.parametrize("warmup", [0, 1, 10])
+def test_warmup_counts_per_robot_including_the_current_round(warmup):
     events = []
-    envs = [Env(slot, 1, events) for slot in range(3)]
+    envs = [Env(slot, 1, events) for slot in range(2)]
     batches = Batches(events)
-    args = arguments(max_steps=6, warmup_episodes=4)
-    rounds = list(training_rounds(args, Agent(events), batches, envs, initial_state(), None))
+    num_rounds = max(2, warmup)
+    args = arguments(max_steps=2 * num_rounds, warmup_episodes=warmup)
+    rounds = run_rounds(args, Agent(events), batches, envs)
 
-    assert [item[3]["updates"] for item in rounds] == [0, 2]
-    assert [event for event in events if event[0] == "batch"] == [("batch", 6)] * 2
-    assert [event[1] for event in events if event[0] == "sample"] == [0] * 6
+    assert [item[3]["updates"] for item in rounds] == [2 if r >= warmup else 0 for r in range(1, num_rounds + 1)]
+    first_batch = next(event for event in events if event[0] == "batch")
+    assert first_batch == ("batch", 2 * max(1, warmup))
 
 
 def test_warmup_also_waits_for_aggregate_transition_count():
@@ -169,7 +205,7 @@ def test_warmup_also_waits_for_aggregate_transition_count():
     envs = [Env(slot, 2, events) for slot in range(2)]
     batches = Batches(events)
     args = arguments(max_steps=8, batch_size=7)
-    rounds = list(training_rounds(args, Agent(events), batches, envs, initial_state(), None))
+    rounds = run_rounds(args, Agent(events), batches, envs)
 
     assert [item[3]["updates"] for item in rounds] == [0, 2]
     assert [event for event in events if event[0] == "batch"] == [("batch", 4)] * 2
@@ -181,7 +217,7 @@ def test_updates_wait_until_replay_has_a_complete_sampling_window():
     batches = Batches(events)
     batches.replay_buffer.clear()
     args = arguments(max_steps=4, replan_steps=3)
-    rounds = list(training_rounds(args, Agent(events), batches, envs, initial_state(), None))
+    rounds = run_rounds(args, Agent(events), batches, envs)
 
     assert [item[3]["updates"] for item in rounds] == [0, 2]
     assert [event for event in events if event[0] == "batch"] == [("batch", 4)] * 2
@@ -193,7 +229,7 @@ def test_concurrent_inference_advances_one_shared_rng_without_overlap():
     envs = [Env(slot, 2, events, barrier) for slot in range(4)]
     agent = Agent(events)
     args = arguments(max_steps=8, replan_steps=1, num_updates=1)
-    final_agent, _, state, _ = next(training_rounds(args, agent, Batches(events), envs, initial_state(), None))
+    final_agent, _, state, _ = run_rounds(args, agent, Batches(events), envs)[0]
 
     expected_rng = agent.rng
     expected_keys = []
@@ -214,8 +250,8 @@ def test_resume_state_advances_to_complete_round_then_stops():
     state = initial_state() | dict(round=7, steps=10, episodes=9)
     before = copy.deepcopy(state)
     args = arguments(max_steps=12)
-    rounds = training_rounds(args, Agent(events), batches, [env], state, None)
-    agent, episodes, resumed, metrics = next(rounds)
+    rounds = run_rounds(args, Agent(events), batches, [env], state)
+    agent, episodes, resumed, metrics = rounds[0]
 
     assert state == before
     assert (resumed["round"], resumed["steps"], resumed["episodes"]) == (8, 13, 10)
@@ -226,8 +262,8 @@ def test_resume_state_advances_to_complete_round_then_stops():
     for _ in range(2):
         _, expected_rng = jax.random.split(expected_rng)
     np.testing.assert_array_equal(resumed["combine_rng"], expected_rng)
-    assert list(rounds) == []
-    assert list(training_rounds(args, agent, batches, [env], resumed, None)) == []
+    assert len(rounds) == 1
+    assert run_rounds(args, agent, batches, [env], resumed) == []
     assert env.resets == 1
 
 
@@ -236,9 +272,214 @@ def test_zero_updates_keeps_collecting_without_sampling_batches():
     env = Env(0, 1, events)
     batches = Batches(events)
     args = arguments(max_steps=2, num_updates=0)
-    rounds = list(training_rounds(args, Agent(events), batches, [env], initial_state(), None))
+    rounds = run_rounds(args, Agent(events), batches, [env])
 
     assert len(rounds) == 2
     assert batches.calls == 0
     assert rounds[-1][2]["combine_rng"] == initial_state()["combine_rng"]
     assert rounds[-1][0].version == 0
+
+
+def test_reset_overlaps_updates_but_initial_observation_waits_for_both():
+    events = []
+    reset_started = threading.Event()
+    update_dispatched = threading.Event()
+    compute_ready = threading.Event()
+
+    class SlowReset(Env):
+        def reset_only(self):
+            if self.resets == 1:
+                reset_started.set()
+                assert update_dispatched.wait(5), "update did not overlap reset"
+            super().reset_only()
+
+        def start_episode(self):
+            if self.resets == 2:
+                assert compute_ready.is_set(), "initial observation preceded GPU completion"
+            return super().start_episode()
+
+    class DelayedAgent(Agent):
+        def update(self, *args):
+            if self.version == 0:
+                assert reset_started.wait(5), "reset was not launched before updates"
+                update_dispatched.set()
+            return super().update(*args)
+
+        def block_until_ready(self):
+            compute_ready.set()
+            return super().block_until_ready()
+
+    envs = [SlowReset(0, 1, events), Env(1, 1, events)]
+    run_rounds(arguments(max_steps=4, num_updates=1), DelayedAgent(events), Batches(events), envs)
+    first_observations = [i for i, event in enumerate(events)
+                          if event[0] == "observe" and event[1] == 2 and event[3] == 0]
+    assert len(first_observations) == 2
+    assert events.index(("ready", 1)) < min(first_observations)
+    assert all(events.index(("reset_done", 2, slot)) < min(first_observations) for slot in range(2))
+
+
+def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
+    events = []
+    checkpoints = tmp_path / "checkpoints"
+    records = tmp_path / "episodes"
+    checkpoints.mkdir()
+    records.mkdir()
+    saved = []
+
+    class Manager:
+        def all_steps(self):
+            return [int(path.stem) for path in checkpoints.glob("*.json")]
+
+        def wait_until_finished(self):
+            events.append("saved")
+
+    manager = Manager()
+
+    def save_model(manager, agent, step):
+        metadata = json.loads((records / f"step-{step:012d}.json").read_text())
+        assert (records / f"{metadata['round']:08d}.pkl").exists()
+        (checkpoints / f"{step}.json").write_text(json.dumps(dict(version=agent.version)))
+        saved.append(step)
+
+    def restore_model(manager, agent, step):
+        return agent.replace(**json.loads((checkpoints / f"{step}.json").read_text()))
+
+    def persist(round_id, previous, total, batches, args):
+        count = total - previous
+        episodes = [dict(success=bool(slot), rollout_hz=15.0,
+                         transitions=[dict(round=round_id, slot=slot, index=i)
+                                      for i in range(length)])
+                    for slot, length in enumerate((count // 2, count - count // 2))]
+        for episode in episodes:
+            batches.on_episode_start()
+            for transition in episode["transitions"]:
+                batches.insert_transition(transition)
+            batches.on_episode_done(episode["success"])
+        batches.replay_buffer.rng = jax.random.PRNGKey(total + 100)
+        batches.offline_replay_buffer.rng = jax.random.PRNGKey(total + 200)
+        state = dict(round=round_id, steps=total, episodes=2 * round_id,
+                     combine_rng=np.asarray(jax.random.PRNGKey(total + 300)).tolist())
+        save_round(args, manager, Agent(events).replace(version=round_id), batches,
+                   episodes, state, records, save_model)
+        return state
+
+    args = arguments(max_steps=50, checkpoint_interval=10)
+    batches = Batches(events)
+    previous = 0
+    for round_id, total in enumerate((4, 8, 25, 27), 1):
+        state = persist(round_id, previous, total, batches, args)
+        if total == 25:
+            checkpoint_state = copy.deepcopy(state)
+        previous = total
+    assert saved == [25]  # Crossing both 10 and 20 still saves only once.
+
+    restored_batches = Batches(events)
+    agent, state = restore_round(manager, Agent(events), restored_batches, records, restore_model)
+    assert agent.version == 3
+    assert state == checkpoint_state
+    assert len(restored_batches.episodes) == 6
+    assert len(restored_batches.replay_buffer) == 3 + 25
+    assert all(row["round"] <= 3 for row in restored_batches.replay_buffer[3:])
+    np.testing.assert_array_equal(restored_batches.replay_buffer.rng, state["replay_rng"])
+    np.testing.assert_array_equal(restored_batches.offline_replay_buffer.rng, state["offline_rng"])
+
+    # Replace the uncheckpointed round, continue fixed step thresholds, save the final tail.
+    args.max_steps = 37
+    persist(4, 25, 29, restored_batches, args)
+    persist(5, 29, 35, restored_batches, args)
+    persist(6, 35, 37, restored_batches, args)
+    assert saved == [25, 35, 37]
+    final_batches = Batches(events)
+    _, final_state = restore_round(manager, agent, final_batches, records, restore_model)
+    assert (final_state["round"], final_state["steps"], len(final_batches.replay_buffer)) == (6, 37, 40)
+    assert [len(rows) for rows, _ in final_batches.episodes[6:8]] == [2, 2]
+
+
+@pytest.mark.parametrize("fault", ["reset", "update", "persistence"])
+def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, tmp_path, fault):
+    from ml_collections import ConfigDict
+
+    events = []
+    blocked = threading.Event()
+    failure = RuntimeError(f"{fault} failed")
+
+    class FaultEnv(Env):
+        def reset_only(self):
+            target = 0 if fault == "reset" else 1
+            if self.resets == target and self.slot == 0:
+                blocked.set()
+                assert self.closed.wait(5), "reset executor joined before sockets were closed"
+                events.append(("reset_unblocked", self.slot))
+                raise OSError("connection closed")
+            if self.resets == 0 and self.slot == 1 and fault == "reset":
+                assert blocked.wait(5)
+                raise failure
+            super().reset_only()
+
+        def close(self):
+            super().close()
+            if self.slot == 0:
+                raise OSError("close error must not prevent peer cleanup")
+
+    class FaultAgent(Agent):
+        def update(self, *args):
+            if fault == "update":
+                assert blocked.wait(5)
+                raise failure
+            return super().update(*args)
+
+    envs = [FaultEnv(slot, 1, events) for slot in range(2)]
+    batches = Batches(events)
+    manager = SimpleNamespace(close=lambda: events.append("manager_closed"))
+    args = arguments(max_steps=8, num_updates=1, num_robot=2, fsdp_devices=1,
+                     rpc_timeout=1, replay_capacity=32, offline_ratio=0, num_data=0,
+                     output_dir=str(tmp_path), run_name="fault", project_name="test", resume=False,
+                     seed=42, dataset_path="demos", client_host="localhost", client_port=8102,
+                     checkpoint_interval=10,
+                     config=ConfigDict(dict(model_cls="EXPOLearner")),
+                     config_task=ConfigDict(dict(env_type="droid", control_hz=100000,
+                         auto_reset_steps=10, action_space="cartesian_velocity", gripper_action_space="velocity",
+                         language_instruction="test", edit_action_xyzg=None, critic_camera_keys=[])))
+    monkeypatch.setattr(trainer, "FLAGS", args)
+
+    def module(name, **attributes):
+        value = types.ModuleType(name)
+        value.__dict__.update(attributes)
+        monkeypatch.setitem(sys.modules, name, value)
+
+    def make_buffer(**kwargs):
+        buffer = Buffer()
+        buffer.dataset_dict = dict(state=np.zeros((1, 2)), actions=np.zeros((1, 2, 2)))
+        buffer.get_iterator = lambda **kwargs: iter(())
+        buffer.convert_to_critic_format = lambda example: (np.zeros((1, 2, 2, 3)),
+                                                           example["state"], example["actions"])
+        return buffer
+
+    # The real main owns executor/persistence cleanup; only expensive model setup is replaced.
+    module("wandb", config=SimpleNamespace(update=lambda *a, **k: None), log=lambda *a, **k: None)
+    module("expo_ft.agents", initialize_checkpoint_dir=lambda *a, **k: (manager, False))
+    module("expo_ft.agents.alg.batch_utils", CRITIC_CAMERA_KEYS=())
+    module("expo_ft.agents.alg.expo_ft", load_agent=lambda *a: FaultAgent(events),
+           restore_checkpoint=None, save_checkpoint=None)
+    module("expo_ft.agents.vla.pi05", build_pi05=lambda *a: (SimpleNamespace(), None, None, {}, {"action_horizon": 2}))
+    module("expo_ft.data.batch_processor", BatchProcessor=lambda *a: batches)
+    module("expo_ft.data.replay_buffer", create_replay_buffer=make_buffer, _critic_key_to_storage=lambda key: key)
+    module("expo_ft.env.droid_utils", process_droid_dataset=lambda *a, **k: [dict(actions=np.zeros(2))])
+    module("expo_ft.env.env_client", EnvClientWrapper=lambda **kwargs: envs[kwargs["port"] - 8102])
+    module("expo_ft.utils.train_utils", init_logging=lambda: None, init_wandb=lambda *a: None,
+           set_compilation_cache_dir=lambda *a: None)
+    module("openpi")
+    module("openpi.training")
+    module("openpi.training.sharding", DATA_AXIS="data",
+           make_mesh=lambda n: jax.sharding.Mesh(np.asarray(jax.devices()), ("data",)))
+    if fault == "persistence":
+        def fail_write(*args, **kwargs):
+            assert blocked.wait(5)
+            raise failure
+        monkeypatch.setattr(trainer.pickle, "dump", fail_write)
+
+    with pytest.raises(RuntimeError) as raised:
+        trainer.main(None)
+    assert raised.value is failure
+    assert all(env.closed.is_set() for env in envs)
+    assert events.index(("reset_unblocked", 0)) < events.index("manager_closed")

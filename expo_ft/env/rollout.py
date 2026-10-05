@@ -15,18 +15,21 @@ def collect_round(envs, sample_actions, replan_steps, control_hz):
     """Return complete episodes in connection order; discard the round on failure.
 
     Each worker owns its environment and action plan. The caller must serialize
-    sample_actions and its policy/RNG changes, and update only after this returns.
+    sample_actions and its policy/RNG changes, finish resets before entering,
+    and update only after this returns.
     """
     stopped = threading.Event()
 
-    def collect(env):
+    def collect(env_index, env):
         if stopped.is_set():
             return
-        observation = model_inputs(env.reset())
+        observation = model_inputs(env.start_episode())
         plan = deque()
         transitions = []
         action_type = "policy"
         last_dispatch = None
+        first_dispatch = reported_at = None
+        reported_steps = 0
         while not stopped.is_set():
             if not plan and action_type != "human":
                 # Pi05 preprocessing mutates its input; replay keeps the raw observation.
@@ -40,6 +43,12 @@ def collect_round(envs, sample_actions, replan_steps, control_hz):
                 return
             command = plan.popleft() if plan else np.zeros_like(action)
             last_dispatch = time.monotonic()
+            if first_dispatch is None:
+                first_dispatch = reported_at = last_dispatch
+            elif last_dispatch - reported_at >= 1:
+                hz = (len(transitions) - reported_steps) / (last_dispatch - reported_at)
+                logging.info("Robot %d: %.1f Hz (target %.1f)", env_index, hz, control_hz)
+                reported_at, reported_steps = last_dispatch, len(transitions)
             action, action_type = env.step(command)
             if action_type == "human":
                 plan.clear()
@@ -51,11 +60,15 @@ def collect_round(envs, sample_actions, replan_steps, control_hz):
             ))
             observation = next_observation
             if done:
-                return dict(transitions=transitions, success=bool(success))
+                elapsed = last_dispatch - first_dispatch
+                hz = (len(transitions) - 1) / elapsed if elapsed > 0 else None
+                logging.info("Robot %d episode: %s Hz (target %.1f)",
+                             env_index, f"{hz:.1f}" if hz is not None else "—", control_hz)
+                return dict(transitions=transitions, success=bool(success), rollout_hz=hz)
 
     with ThreadPoolExecutor(max_workers=len(envs)) as workers:
         try:
-            episodes = [workers.submit(collect, env) for env in envs]
+            episodes = [workers.submit(collect, env_index, env) for env_index, env in enumerate(envs)]
             for episode in as_completed(episodes):
                 episode.result()
             return [episode.result() for episode in episodes]

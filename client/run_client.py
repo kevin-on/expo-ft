@@ -3,7 +3,7 @@
 Dials the learner/eval host (which listens) and serves environment operations over
 that connection — a direct app-owned socket (no SSH tunnel). We dial because the
 robot workstation can't accept inbound connections while the learner/eval host can.
-Supports operations: create_env, reset, step, get_observation, get_info_for_step, render.
+Supports operations: create_env, reset, reset_only, start_episode, step, get_observation, get_info_for_step, render.
 """
 
 import asyncio
@@ -183,6 +183,21 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                         }
                     await websocket.send(packer.pack(response))
                     
+                elif operation in ("reset_only", "start_episode"):
+                    env_id = request["env_id"]
+                    env = _env_storage.get(env_id)
+                    if env is None:
+                        response = {"status": "error", "message": f"Environment {env_id} not found"}
+                    elif operation == "reset_only":
+                        env.reset(return_observation=False)
+                        response = {"status": "success"}
+                    else:
+                        obs = env.get_observation()
+                        if frame is not None:
+                            obs = frame.observation(obs)
+                        response = {"status": "success", "observation": obs}
+                    await websocket.send(packer.pack(response))
+
                 elif operation == "step":
                     step_rpc_start = time.perf_counter()
                     env_id = request["env_id"]

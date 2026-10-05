@@ -1,5 +1,6 @@
 import threading
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -23,21 +24,21 @@ def step(action, source="policy", reward=0, done=False, success=False):
 
 
 class ScriptedEnv:
-    def __init__(self, episodes, slot=0, reset_barrier=None, step_barrier=None):
+    def __init__(self, episodes, slot=0, start_barrier=None, step_barrier=None):
         self.episodes = episodes
         self.slot = slot
-        self.reset_barrier = reset_barrier
+        self.start_barrier = start_barrier
         self.step_barrier = step_barrier
-        self.resets = 0
+        self.starts = 0
         self.closed = False
         self.commands = []
 
-    def reset(self):
-        if self.reset_barrier is not None:
-            self.reset_barrier.wait(timeout=2)
-        self.script = self.episodes[self.resets]
-        self.base = self.slot * 1000 + self.resets * 100
-        self.resets += 1
+    def start_episode(self):
+        if self.start_barrier is not None:
+            self.start_barrier.wait(timeout=2)
+        self.script = self.episodes[self.starts]
+        self.base = self.slot * 1000 + self.starts * 100
+        self.starts += 1
         self.index = 0
         return observation(self.base)
 
@@ -61,18 +62,19 @@ class ScriptedEnv:
 
 
 class MultiRobotRolloutTest(unittest.TestCase):
-    def test_parallel_resets_steps_and_connection_order(self):
-        resets = threading.Barrier(2)
+    def test_parallel_starts_steps_and_connection_order(self):
+        starts = threading.Barrier(2)
         steps = threading.Barrier(2)
         envs = [ScriptedEnv([[step(i + 10, done=True, success=bool(i))]],
-                            slot=i, reset_barrier=resets, step_barrier=steps)
+                            slot=i, start_barrier=starts, step_barrier=steps)
                 for i in range(2)]
         episodes = collect_round(envs, lambda obs: np.array([[1]]), 1, 100000)
         self.assertEqual([ep["success"] for ep in episodes], [False, True])
+        self.assertTrue(all(ep["rollout_hz"] is None for ep in episodes))
         self.assertEqual([ep["transitions"][0]["actions"].item() for ep in episodes], [10, 11])
         self.assertEqual([ep["transitions"][0]["observations"]["cartesian_position"].item()
                           for ep in episodes], [0, 1000])
-        self.assertTrue(all(env.resets == 1 and not env.closed for env in envs))
+        self.assertTrue(all(env.starts == 1 and not env.closed for env in envs))
 
     def test_executed_action_outcome_pairing_and_human_handoff(self):
         env = ScriptedEnv([[
@@ -141,7 +143,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
             self.assertEqual(obs["exterior_image_1_left"].item(), index)
             self.assertEqual(obs["gripper_position"].item(), index)
 
-    def test_rounds_reset_and_do_not_reuse_action_plans(self):
+    def test_rounds_start_with_fresh_observations_and_action_plans(self):
         env = ScriptedEnv([[step(10, done=True)], [step(110, done=True)]])
         samples = []
 
@@ -154,16 +156,16 @@ class MultiRobotRolloutTest(unittest.TestCase):
             collect_round([env], sample, 2, 100000)
         self.assertEqual(samples, [0, 100])
         self.assertEqual([command.item() for command in env.commands], [10, 110])
-        self.assertEqual(env.resets, 2)
+        self.assertEqual(env.starts, 2)
         self.assertFalse(env.closed)
 
     def test_failure_closes_blocked_peers_before_join_and_preserves_error(self):
         waiting = threading.Event()
         closed = threading.Event()
-        failure = RuntimeError("reset failed")
+        failure = RuntimeError("initial observation failed")
 
         class BlockedEnv:
-            def reset(self):
+            def start_episode(self):
                 waiting.set()
                 if not closed.wait(timeout=2):
                     raise AssertionError("worker joined before its connection was closed")
@@ -176,7 +178,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
         class FailingEnv:
             was_closed = False
 
-            def reset(self):
+            def start_episode(self):
                 if not waiting.wait(timeout=2):
                     raise AssertionError("peer did not start")
                 raise failure
@@ -203,6 +205,36 @@ class MultiRobotRolloutTest(unittest.TestCase):
             collect_round(envs, sample, 1, 100000)
         self.assertIs(raised.exception, failure)
         self.assertTrue(all(env.closed for env in envs))
+
+    def test_hz_measures_dispatch_intervals_including_rpc_and_inference(self):
+        now = [0.0]
+
+        class TimedEnv(ScriptedEnv):
+            def start_episode(self):
+                now[0] += 100  # Waiting before the first action is not rollout time.
+                return super().start_episode()
+
+            def step(self, command):
+                now[0] += 0.05
+                return super().step(command)
+
+            def get_observation(self):
+                now[0] += 0.25
+                return super().get_observation()
+
+        def sample(obs):
+            now[0] += 0.1
+            return np.array([[1]])
+
+        script = [step(1), step(1), step(1), step(1, done=True)]
+        env = TimedEnv([script, script])
+        with patch("expo_ft.env.rollout.time.monotonic", side_effect=lambda: now[0]), \
+                self.assertLogs(level="INFO") as logs:
+            for _ in range(2):
+                episode = collect_round([env], sample, 1, 100000)[0]
+                self.assertAlmostEqual(episode["rollout_hz"], 2.5)
+                now[0] += 500  # Reset/update delay between episodes is excluded too.
+        self.assertTrue(any("Robot 0: 2.5 Hz" in line for line in logs.output))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ paper/
 openpi/
 droid/
 expo_ft/agents/vla/openpi/
-client/droid/
+client/droid
 assets/
 .venv/
 client/.venv/

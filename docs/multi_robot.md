@@ -1,8 +1,8 @@
 # Multi-robot EXPO-FT
 
 `train_multi_robot.py` runs one EXPO-FT learner and one shared online replay
-buffer. Each WS connection collects one episode per round. Robots reset and
-step independently; inference calls share one lock and advance one agent RNG.
+buffer. Each WS connection collects one episode per round. Robots step
+independently; inference calls share one lock and advance one agent RNG.
 All episodes finish before replay insertion, updates, or checkpointing. One
 robot uses the same path as two robots.
 
@@ -21,6 +21,9 @@ real-time chunking mode.
 - The driver alone manages agent state, replay insertion, updates and saving.
   Completed episodes enter replay in connection order, never interleaved by step.
   This preserves the original buffer's action-chunk and episode boundaries.
+  The next physical resets run alongside updates. All resets and GPU updates
+  finish before workers read fresh initial observations for the next round.
+  The final round starts no extra reset.
 
 Camera side/wrist flips and Cartesian reflection are explicit in each robot
 profile, independent of port or connection order. Supplied robot0 uses no
@@ -31,20 +34,25 @@ normalization must use the same convention; this trainer does not convert them.
 ## Workstation setup
 
 Keep the upstream OpenPI setup described in the root README. For the supplied
-two-robot hardware profiles, the DROID dependency must support separate NUC
-ports and camera sets. The compatible source inspected for this implementation
-is `kevin-on/droid` commit `5f9df37cf10153868a2f05eab43d6c32a68801bc`:
+two-robot hardware profiles, use `kevin-on/droid` commit
+`8ca9d74217b02ddc129699de6f3f24f6e3b58133` on `multi-robot-v2`.
+It includes per-camera capture settings and selected-eye retrieval; no patch is needed:
 
 ```bash
 # In a new checkout, before installing client dependencies.
-git clone https://github.com/kevin-on/droid.git client/droid
-git -C client/droid checkout 5f9df37cf10153868a2f05eab43d6c32a68801bc
+git clone -b multi-robot-v2 https://github.com/kevin-on/droid.git client/droid
+git -C client/droid checkout 8ca9d74217b02ddc129699de6f3f24f6e3b58133
 ```
 
-Inspect an existing DROID installation before replacing it. This version uses
-its supported robot/camera arguments, without the old branch's camera-buffer
-extensions. The profiles request both stereo eyes because robot0 uses the side
-right eye and robot1 the wrist right eye. No ROI cropping is applied.
+The commit must be pushed to the fork before cloning it on another machine.
+For local development with the sibling DROID worktree, use
+`ln -s ../../droid-multi-robot-v2 client/droid` instead of cloning.
+The existing client dependency setup installs `client/droid` editable.
+Inspect an existing DROID installation before replacing it.
+The robot JSONs configure side capture at 1080p and wrist at 720p, both at 15 FPS.
+Only the eye named by each `side_camera_id` / `wrist_camera_id` is retrieved:
+robot0 uses side right / wrist left; robot1 uses side left / wrist right.
+No ROI cropping or background camera buffer is enabled.
 
 Check each profile's NUC address/port, serials, SpaceMouse path, bounds and reset
 pose against the actual setup. Start the appropriate DROID servers on the NUCs.
@@ -82,7 +90,7 @@ python train_multi_robot.py \
   --num_robot=2 --client_port=8102 \
   --num_updates=3 --warmup_episodes=10 \
   --batch_size=64 --utd_ratio=20 --replan_steps=8 \
-  --replay_capacity=20000 --max_steps=20000
+  --replay_capacity=20000 --max_steps=20000 --checkpoint_interval=10000
 ```
 
 Use the model config name, weight path and normalization asset ID belonging to
@@ -94,8 +102,9 @@ Scheduling is explicit:
 
 - `num_updates=K` means **K calls per eligible round**, for any robot count.
   `utd_ratio` is handled inside each update; `num_updates=0` disables updates.
-- Warmup counts completed online episodes across all robots. With two robots,
-  `warmup_episodes=10` reaches its threshold after round 5. Updates also require
+- Warmup counts completed online episodes **per robot**, including this round.
+  With two robots, `warmup_episodes=10` permits updates after round 10 (20 total
+  episodes). Values 0 and 1 permit updates after the first round. Updates also require
   at least `batch_size` collected online transitions and more than `replan_steps`
   rows in online replay. No warmup backlog accrues.
 - `max_steps` counts all executed transitions, including zero commands during
@@ -106,21 +115,37 @@ Scheduling is explicit:
 - The iterator keeps no unconsumed sampled batches at round boundaries, so its
   saved RNG identifies the next sample on resume.
 
-WandB receives round/update counts, per-slot success, episode lengths and human
-intervention rates. Set `WANDB_MODE=disabled` for local-only runs. Videos use the
+The terminal reports each robot's measured control Hz roughly once per second
+and at episode end. It measures action-dispatch intervals, including inference,
+observation and RPC time, excluding reset/update waits. A one-action episode has
+no measured interval. WandB receives episode Hz, round/update counts, per-slot
+success, episode lengths and human intervention rates.
+Set `WANDB_MODE=disabled` for local-only runs. Videos use the
 WS-side path supplied by the GPU under `<output_dir>/<run_name>/videos/robotN`.
 That path must be writable on the WS, even if the machines have separate disks.
+Profile clients save separate side/wrist MP4s at their native capture resolutions,
+before policy resize or reflection. Encoding runs in a background worker with
+bounded pending work and two FFmpeg threads; shutdown finishes outstanding saves.
+If encoding falls behind, the next completed episode waits for the prior save
+instead of accumulating an unbounded queue. The video playback
+rate remains 30 FPS and is not the measured control Hz.
 
 ## Checkpoints and failures
 
-Every completed round saves its episode records and counters in `episodes/`.
-Model checkpoints are numbered by **round**, saved every `checkpoint_interval`
-rounds and at the end. Set the interval to zero for final-only saving. Both
-episode records and model checkpoints are required to resume.
+After each round's updates, `episodes/ROUND.pkl` stores that round's complete
+episodes; `episodes/step-STEPS.json` stores counters and sampling RNGs at the
+aggregate transition count. These records are saved even during warmup.
+Model checkpoints are numbered by **aggregate transitions**. With the default
+`checkpoint_interval=10000`, a round crossing 10,000 and ending at 10,180 saves
+checkpoint `10180`. A round crossing multiple thresholds still saves once.
+The final round also saves; zero disables interval saves. Model saves finish
+before the next round. Both episode records and model checkpoints are required
+to resume.
 
 Repeat the training command with `--resume` and the same learning/model/task
-settings. The driver restores the latest model checkpoint, replays complete
-episodes up to that round, and restores replay and batch-mixing RNGs. Records
+settings. The driver reads the latest checkpoint's step metadata, restores the
+model, replays complete episodes through its recorded round, and restores replay
+and batch-mixing RNGs. Records
 after the checkpoint are ignored and replaced by new rounds. Keep the same
 connection-to-robot assignment. `max_steps`, output location, connection address,
 RPC timeout and checkpoint cadence may change.
@@ -142,3 +167,7 @@ JAX_PLATFORMS=cpu python -m pytest tests -q
 Install pytest, the client dependencies and CPU JAX/Flax/Orbax for these checks. The replay
 test supplies only the OpenPI transform fixture in an isolated subprocess; the
 buffer and sampling code under test are the actual upstream implementation.
+Camera integration tests read the pinned DROID commit into a temporary directory
+and check both robot profiles with a fake SDK. They use `client/droid`, or the
+checkout named by `DROID_SOURCE=/path/to/droid`; without either, they are skipped.
+Camera unit tests live in DROID.

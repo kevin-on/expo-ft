@@ -36,12 +36,14 @@
     "hand_camera": {
       "image": true,
       "depth": false,
-      "left_only": false
+      "capture_resolution": "720p",
+      "camera_fps": 15
     },
     "varied_camera": {
       "image": true,
       "depth": false,
-      "left_only": false
+      "capture_resolution": "1080p",
+      "camera_fps": 15
     }
   },
   "model_frame": {

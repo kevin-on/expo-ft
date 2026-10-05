@@ -7,6 +7,7 @@ import numpy as np
 from droid.robot_env import RobotEnv
 from client.envs.utils import process_image_for_obs
 from client.envs.zed_recorder import ZedRecorder, release_unused_zeds, release_zed_from_reader
+from client.real_utils.async_video import EpisodeVideoWriter
 from client.real_utils.vis_utils import raw_frame_from_raw_obs, save_episode_video as save_episode_video_to_disk
 from client.real_utils.detector import PickBlocksDetector
 from client.real_utils.detector import LightPlugDetector
@@ -42,8 +43,15 @@ class DroidEnv(RobotEnv):
             "camera_serials", "wrist_camera_serial",
         ) if key in kwargs}
         # Preserve the original camera defaults when no robot profile is supplied.
-        if "camera_serials" in kwargs and "camera_kwargs" in kwargs:
-            robot_kwargs["camera_kwargs"] = kwargs["camera_kwargs"]
+        if "camera_serials" in kwargs:
+            if "camera_kwargs" in kwargs:
+                robot_kwargs["camera_kwargs"] = kwargs["camera_kwargs"]
+            views = {}
+            for camera_id in (side_camera_id, wrist_camera_id):
+                if camera_id:
+                    serial, eye = camera_id.rsplit("_", 1)
+                    views.setdefault(serial, []).append(eye)
+            robot_kwargs["camera_views"] = views
         super().__init__(
             action_space=action_space,
             gripper_action_space=gripper_action_space,
@@ -78,14 +86,20 @@ class DroidEnv(RobotEnv):
         self._raw_frame_buffer = []
         self._record_frame_buffer = []
         self._ep_count = 0
+        self._video_frames = {"side": [], "wrist": [], "record": []}
+        self._video_writer = EpisodeVideoWriter() if "camera_serials" in kwargs and video_dir else None
 
-    def reset(self):
+    def reset(self, *, return_observation=True):
         self._before_reset()
         self._steps_since_reset = 0
         self._raw_frame_buffer = []
         self._record_frame_buffer = []
+        self._video_frames = {"side": [], "wrist": [], "record": []}
         super().reset(randomize=self.reset_random)
-        return self.get_observation()
+        if not return_observation:
+            self.prev_obs = None
+            self.done, self.success, self.reward, self.info = False, False, 0, {}
+        return self.get_observation() if return_observation else None
 
     def _before_reset(self):
         """Override in subclasses to e.g. reset detector sequence and move_up before reset."""
@@ -110,6 +124,10 @@ class DroidEnv(RobotEnv):
 
         if done:
             print(f"Done! Success: {success}, Time stop: {time_stop}, Manual stop: {manual_stop}, Reached boundary: {reached_boundary}")
+            if self._video_writer is not None and any(self._video_frames.values()):
+                videos = self._video_frames
+                self._video_frames = {"side": [], "wrist": [], "record": []}
+                self._video_writer.submit(videos, self.video_dir, self._ep_count)
             if self.video_dir and self._raw_frame_buffer:
                 save_episode_video_to_disk(
                     self._raw_frame_buffer, self.video_dir, self._ep_count
@@ -168,7 +186,12 @@ class DroidEnv(RobotEnv):
 
     def get_observation(self):
         raw_obs = self.get_raw_observation()
-        if self.video_dir:
+        if self._video_writer is not None:
+            for view, camera_id in (("side", self.side_camera_id), ("wrist", self.wrist_camera_id),
+                                    ("record", self.record_camera)):
+                if camera_id in raw_obs.get("image", {}):
+                    self._video_frames[view].append(np.array(raw_obs["image"][camera_id], copy=True))
+        elif self.video_dir:
             frame = raw_frame_from_raw_obs(raw_obs, self.side_camera_id, self.wrist_camera_id)
             if frame is not None:
                 self._raw_frame_buffer.append(frame)
@@ -234,6 +257,10 @@ class DroidEnv(RobotEnv):
             super().close()
         except Exception:
             pass
+        writer = getattr(self, "_video_writer", None)
+        if writer is not None:
+            self._video_writer = None
+            writer.close()
 
     def __del__(self):
         try:

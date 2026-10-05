@@ -38,15 +38,22 @@ class FakeEnv:
     def __init__(self, **kwargs):
         self.actions = []
         self.close_calls = 0
+        self.resets = 0
+        self.observations = 0
+        self.info_calls = 0
         self.kwargs = kwargs
         self.instances.append(self)
 
-    def reset(self):
+    def reset(self, *, return_observation=True):
+        self.resets += 1
+        return self.get_observation() if return_observation else None
+
+    def get_observation(self):
+        self.observations += 1
         return observation()
 
-    get_observation = reset
-
     def get_info_for_step(self):
+        self.info_calls += 1
         return False, False, 0.0, 1.0
 
     def close(self):
@@ -278,15 +285,18 @@ def test_droid_forwards_supported_hardware_kwargs_without_loading_sdk():
     hardware = dict(robot_server_ip='172.16.0.1', robot_server_port=4243,
                     camera_serials=['a', 'b'], wrist_camera_serial='b',
                     camera_kwargs={'hand_camera': {'left_only': False}})
-    env = namespace['DroidEnv'](**hardware, model_frame=MIRRORED)
+    env = namespace['DroidEnv'](**hardware, side_camera_id='a_right', wrist_camera_id='b_left',
+                                  model_frame=MIRRORED)
     for key, value in hardware.items():
         assert env.received[key] == value
     assert 'model_frame' not in env.received
+    assert env.received['camera_views'] == {'a': ['right'], 'b': ['left']}
     env.close()
     env.close()
     assert env.camera_close_calls == 1
     legacy = namespace['DroidEnv'](camera_kwargs={'hand_camera': {'left_only': True}})
     assert 'camera_kwargs' not in legacy.received
+    assert 'camera_views' not in legacy.received
     legacy.close()
     assert legacy.camera_close_calls == 0
 
@@ -495,3 +505,41 @@ def test_cancelling_profile_session_closes_environment(workstation):
     asyncio.run(run())
     assert not run_client._env_storage
     assert FakeEnv.instances[0].close_calls == 1
+
+
+def test_deferred_reset_reads_fresh_initial_frame_without_termination(workstation, monkeypatch):
+    latest = observation()
+    with serve_workstation(workstation) as env:
+        env.reset_only()
+        robot = FakeEnv.instances[0]
+        assert (robot.resets, robot.observations, robot.info_calls) == (1, 0, 0)
+        latest['cartesian_position'] = np.arange(6, dtype=float) + 10
+        monkeypatch.setattr(robot, 'get_observation', lambda: latest)
+        env.client._last_info = (True, True, 1.0, 0.0)
+        initial = env.start_episode()
+        np.testing.assert_array_equal(initial['cartesian_position'], [10, -11, 12, -13, 14, -15])
+        assert 'camera_intrinsics' not in initial
+        assert robot.info_calls == 0
+        assert env.client._last_info is None
+        assert env.get_info_for_step() == (False, False, 0.0, 1.0)
+        assert robot.info_calls == 1
+
+
+def test_reset_rpc_keeps_returning_initial_observation(workstation):
+    with serve_workstation(workstation) as env:
+        initial = env.reset()
+        assert (FakeEnv.instances[0].resets, FakeEnv.instances[0].observations) == (1, 1)
+        np.testing.assert_array_equal(initial['cartesian_position'], [0, -1, 2, -3, 4, -5])
+
+
+def test_deferred_reset_failure_is_not_retried(workstation, monkeypatch):
+    def fail(self, **kwargs):
+        self.resets += 1
+        raise RuntimeError('reset failed')
+    monkeypatch.setattr(FakeEnv, 'reset', fail)
+    with serve_workstation(workstation) as env:
+        with pytest.raises(RuntimeError, match='reset failed'):
+            env.reset_only()
+        assert len(FakeEnv.instances) == 1
+        assert FakeEnv.instances[0].resets == 1
+        assert env.client._server is None

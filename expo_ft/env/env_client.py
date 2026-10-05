@@ -193,8 +193,19 @@ class EnvClient:
 
     def reset(self, env_id: str) -> Tuple[Dict[str, Any], bool]:
         """Reset an environment."""
+        self._last_info = None
         response = self._call_operation("reset", {"env_id": env_id})
         return response["observation"], response["done"]
+
+    def reset_only(self, env_id: str):
+        """Reset the robot without reading an initial observation."""
+        self._last_info = None
+        self._call_operation("reset_only", {"env_id": env_id})
+
+    def start_episode(self, env_id: str) -> dict:
+        """Read a fresh initial observation without checking termination."""
+        self._last_info = None
+        return self._call_operation("start_episode", {"env_id": env_id})["observation"]
 
     def step(self, env_id: str, action: np.ndarray) -> Tuple[np.ndarray, str]:
         """Step the environment. Returns (real_executed_action, action_type)."""
@@ -314,6 +325,13 @@ class EnvClientWrapper:
         """Reset the environment and return observation."""
         observation, _ = self._call("reset", lambda: self.client.reset(self.env_id))
         return observation
+
+    def reset_only(self):
+        """Used with recover=False while learner updates overlap the robot reset."""
+        self._call("reset_only", lambda: self.client.reset_only(self.env_id))
+
+    def start_episode(self):
+        return self._call("start_episode", lambda: self.client.start_episode(self.env_id))
 
     def step(self, action):
         """Step the environment. Returns (real_executed_action, action_type)."""

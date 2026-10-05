@@ -1,4 +1,5 @@
 """EXPO-FT on parallel robots: collect complete episodes, then update one learner."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
 from pathlib import Path
@@ -25,7 +26,7 @@ flags.DEFINE_integer("client_port", 8102, "First port; each connection uses clie
 flags.DEFINE_float("rpc_timeout", 300.0, "Timeout for connecting or receiving a robot response.")
 flags.DEFINE_integer("replan_steps", 8, "Executed actions per policy chunk.")
 flags.DEFINE_integer("num_updates", 3, "agent.update calls per eligible ROUND, independent of robot count; zero disables updates.")
-flags.DEFINE_integer("warmup_episodes", 10, "Total completed online episodes before updates, across all robots.")
+flags.DEFINE_integer("warmup_episodes", 10, "Completed episodes per robot before updates, including the current round.")
 flags.DEFINE_integer("max_steps", 500_000, "Total executed transitions; finish the round that reaches this limit.")
 flags.DEFINE_integer("replay_capacity", 20_000, "Shared replay capacity, including seeded demonstrations.")
 flags.DEFINE_integer("batch_size", 64, "Global minibatch size.")
@@ -34,16 +35,17 @@ flags.DEFINE_float("offline_ratio", 0.0, "Offline sampling fraction; zero seeds 
 flags.DEFINE_integer("num_data", 0, "Maximum demonstration episodes; zero loads all.")
 flags.DEFINE_integer("seed", 42, "Initial RNG seed.")
 flags.DEFINE_integer("fsdp_devices", 1, "FSDP devices within this single process.")
-flags.DEFINE_integer("checkpoint_interval", 10, "Save every N completed rounds, and at the end; zero saves only at the end.")
+flags.DEFINE_integer("checkpoint_interval", 10_000, "Save when a completed round crosses N total transitions, and at the end; zero saves only at the end.")
 flags.DEFINE_boolean("resume", False, "Resume the latest completed checkpoint in this run.")
 
 
-def training_rounds(args, agent, batches, envs, state, replicated_sharding):
+def training_rounds(args, agent, batches, envs, state, replicated_sharding, reset_workers):
     """Yield only at complete round boundaries; callers handle logs and persistence."""
     import jax
 
     infer_lock = threading.Lock()
     combine_rng = np.asarray(state["combine_rng"], dtype=np.uint32)
+    resets = [reset_workers.submit(env.reset_only) for env in envs] if state["steps"] < args.max_steps else []
 
     def sample(observation):
         nonlocal agent
@@ -52,6 +54,8 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding):
             return np.array(jax.device_get(actions), copy=True)
 
     while state["steps"] < args.max_steps:
+        for reset in as_completed(resets):
+            reset.result()
         episodes = collect_round(envs, sample, args.replan_steps, args.config_task.control_hz)
         round_steps = sum(len(episode["transitions"]) for episode in episodes)
         for episode in episodes:
@@ -62,23 +66,68 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding):
 
         steps = state["steps"] + round_steps
         completed = state["episodes"] + len(episodes)
-        can_update = (completed >= args.warmup_episodes and steps >= args.batch_size
+        resets = [reset_workers.submit(env.reset_only) for env in envs] if steps < args.max_steps else []
+        can_update = (completed >= args.warmup_episodes * len(envs) and steps >= args.batch_size
                       and len(batches.replay_buffer) > args.replan_steps)
         updates = args.num_updates if can_update else 0
         metrics = {"round": state["round"] + 1, "episodes": completed, "updates": updates}
         for _ in range(updates):
+            for reset in resets:
+                if reset.done():
+                    reset.result()
             batch, actor_batch, combine_rng = batches.next_batch(combine_rng)
             agent = agent.replace(rng=jax.device_put(agent.rng, replicated_sharding))
             agent, info = agent.update(agent, batch, args.utd_ratio, actor_batch)
             metrics.update({f"training/{key}": value for key, value in info.items()})
+        if updates:
+            jax.block_until_ready(agent)
         for slot, episode in enumerate(episodes):
             rows = episode["transitions"]
             metrics.update({f"robot{slot}/success": float(episode["success"]),
                             f"robot{slot}/steps": len(rows),
+                            f"robot{slot}/rollout_hz": episode["rollout_hz"],
                             f"robot{slot}/intervention_rate": sum(row["is_hil"] for row in rows) / len(rows)})
         state = dict(round=state["round"] + 1, steps=steps, episodes=completed,
                      combine_rng=np.asarray(combine_rng).tolist())
         yield agent, episodes, state, metrics
+
+
+def save_round(args, manager, agent, batches, episodes, state, records_dir, save_checkpoint):
+    """Save complete episodes and their RNG state before publishing a model checkpoint."""
+    path = records_dir / f"{state['round']:08d}.pkl"
+    with path.with_suffix(".tmp").open("wb") as stream:
+        pickle.dump(episodes, stream, protocol=pickle.HIGHEST_PROTOCOL)
+    path.with_suffix(".tmp").replace(path)
+    for name, buffer in (("replay_rng", batches.replay_buffer), ("offline_rng", batches.offline_replay_buffer)):
+        state[name] = np.asarray(buffer.rng).tolist() if hasattr(buffer, "rng") else None
+    (records_dir / f"step-{state['steps']:012d}.json").write_text(json.dumps(state) + "\n")
+    previous_steps = state["steps"] - sum(len(episode["transitions"]) for episode in episodes)
+    if (state["steps"] >= args.max_steps or args.checkpoint_interval
+            and state["steps"] // args.checkpoint_interval > previous_steps // args.checkpoint_interval):
+        save_checkpoint(manager, agent, state["steps"])
+        manager.wait_until_finished()
+
+
+def restore_round(manager, agent, batches, records_dir, restore_checkpoint):
+    """Restore the replay and counters associated with the latest model's transition count."""
+    import jax
+
+    saved_step = max(manager.all_steps())
+    state = json.loads((records_dir / f"step-{saved_step:012d}.json").read_text())
+    agent = restore_checkpoint(manager, agent, step=saved_step)
+    for round_id in range(1, state["round"] + 1):
+        with (records_dir / f"{round_id:08d}.pkl").open("rb") as stream:
+            episodes = pickle.load(stream)
+        for episode in episodes:
+            batches.on_episode_start()
+            for transition in episode["transitions"]:
+                batches.insert_transition(transition)
+            batches.on_episode_done(episode["success"])
+    for name, buffer in (("replay_rng", batches.replay_buffer), ("offline_rng", batches.offline_replay_buffer)):
+        if state.get(name) is not None:
+            buffer.rng = jax.device_put(np.asarray(state[name], dtype=np.uint32))
+    logging.info("Resuming round %d at %d transitions; later episode records will be replaced", state["round"], saved_step)
+    return agent.cache_infer_params(), state
 
 
 def main(_):
@@ -130,6 +179,7 @@ def main(_):
     checkpoint_dir = run_dir / "checkpoints"
     manager, resuming = initialize_checkpoint_dir(checkpoint_dir, keep_period=None, overwrite=False, resume=args.resume)
     envs = []
+    reset_workers = ThreadPoolExecutor(max_workers=args.num_robot, thread_name_prefix="robot-reset")
     try:
         if args.resume and not resuming:
             raise ValueError("No completed checkpoint to resume")
@@ -179,22 +229,7 @@ def main(_):
                            task_description, args.config_task.edit_action_xyzg)
         state = dict(round=0, steps=0, episodes=0, combine_rng=np.asarray(jax.random.PRNGKey(args.seed + 100)).tolist())
         if resuming:
-            saved_round = max(manager.all_steps())
-            state = json.loads((records_dir / f"{saved_round:08d}.json").read_text())
-            agent = restore_checkpoint(manager, agent, step=saved_round)
-            for round_id in range(1, saved_round + 1):
-                with (records_dir / f"{round_id:08d}.pkl").open("rb") as stream:
-                    episodes = pickle.load(stream)
-                for episode in episodes:
-                    batches.on_episode_start()
-                    for transition in episode["transitions"]:
-                        batches.insert_transition(transition)
-                    batches.on_episode_done(episode["success"])
-            for name, buffer in (("replay_rng", replay), ("offline_rng", offline)):
-                if state.get(name) is not None:
-                    buffer.rng = jax.device_put(np.asarray(state[name], dtype=np.uint32))
-            logging.info("Resuming round %d at %d transitions; later episode records will be replaced", saved_round, state["steps"])
-            agent = agent.cache_infer_params()
+            agent, state = restore_round(manager, agent, batches, records_dir, restore_checkpoint)
         init_wandb(checkpoint_dir, resuming, args.project_name, args.run_name)
         wandb.config.update(settings, allow_val_change=resuming)
         for slot in range(args.num_robot):
@@ -204,25 +239,22 @@ def main(_):
                     expected_task_settings=task_settings(args.config_task)),
                 recover=False, lazy=True, timeout=args.rpc_timeout))
 
-        for agent, episodes, state, metrics in training_rounds(args, agent, batches, envs, state, replicated_sharding):
-            path = records_dir / f"{state['round']:08d}.pkl"
-            with path.with_suffix(".tmp").open("wb") as stream:
-                pickle.dump(episodes, stream, protocol=pickle.HIGHEST_PROTOCOL)
-            path.with_suffix(".tmp").replace(path)
-            for name, buffer in (("replay_rng", replay), ("offline_rng", offline)):
-                state[name] = np.asarray(buffer.rng).tolist() if hasattr(buffer, "rng") else None
-            path.with_suffix(".json").write_text(json.dumps(state) + "\n")
-            if (state["steps"] >= args.max_steps
-                    or args.checkpoint_interval and state["round"] % args.checkpoint_interval == 0):
-                save_checkpoint(manager, agent, state["round"])
-                manager.wait_until_finished()
+        for agent, episodes, state, metrics in training_rounds(
+                args, agent, batches, envs, state, replicated_sharding, reset_workers):
+            save_round(args, manager, agent, batches, episodes, state, records_dir, save_checkpoint)
             wandb.log(metrics, step=state["steps"])
             logging.info("Round %d: %d total steps, %d episodes, %d updates", state["round"],
                          state["steps"], state["episodes"], metrics["updates"])
     finally:
         for env in envs:
-            env.close()
-        manager.close()
+            try:
+                env.close()
+            except Exception:
+                logging.exception("Could not close robot environment")
+        try:
+            reset_workers.shutdown(wait=True, cancel_futures=True)
+        finally:
+            manager.close()
 
 
 if __name__ == "__main__":
