@@ -1,4 +1,5 @@
 import time
+import logging
 
 import cv2
 import numpy as np
@@ -36,13 +37,22 @@ class DroidEnv(RobotEnv):
         record_camera = None,
         **kwargs,
     ):
+        robot_kwargs = {key: kwargs[key] for key in (
+            "robot_server_ip", "robot_server_port", "launch_controller",
+            "camera_serials", "wrist_camera_serial",
+        ) if key in kwargs}
+        # Preserve the original camera defaults when no robot profile is supplied.
+        if "camera_serials" in kwargs and "camera_kwargs" in kwargs:
+            robot_kwargs["camera_kwargs"] = kwargs["camera_kwargs"]
         super().__init__(
             action_space=action_space,
             gripper_action_space=gripper_action_space,
             reset_joints=reset_joints,
             randomize_low=randomize_low,
             randomize_high=randomize_high,
+            **robot_kwargs,
         )
+        self._close_profile_cameras = "camera_serials" in kwargs
         self.camera_reader.set_trajectory_mode()
         
         self.bounds = bounds
@@ -214,6 +224,12 @@ class DroidEnv(RobotEnv):
         return self._steps_since_reset
 
     def close(self):
+        if getattr(self, "_close_profile_cameras", False):
+            self._close_profile_cameras = False
+            try:
+                self.camera_reader.disable_cameras()
+            except Exception as e:
+                logging.getLogger(__name__).warning("Could not close robot cameras: %s", e)
         try:
             super().close()
         except Exception:

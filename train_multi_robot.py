@@ -1,0 +1,229 @@
+"""EXPO-FT on parallel robots: collect complete episodes, then update one learner."""
+import json
+import logging
+from pathlib import Path
+import pickle
+import threading
+
+from absl import app, flags
+from ml_collections import config_flags
+import numpy as np
+
+from expo_ft.env.contract import task_settings
+from expo_ft.env.rollout import collect_round
+
+FLAGS = flags.FLAGS
+config_flags.DEFINE_config_file("config", "configs/model/expo_ft_pi_config.py", "EXPO-FT model config.", lock_config=False)
+config_flags.DEFINE_config_file("config_task", "configs/task/pick.py", "Shared task config.", lock_config=False)
+flags.DEFINE_string("dataset_path", None, "Demonstrations in the model coordinate frame.", required=True)
+flags.DEFINE_string("run_name", None, "Run directory name.", required=True)
+flags.DEFINE_string("output_dir", "logs", "Run directory parent.")
+flags.DEFINE_string("project_name", "expo-ft", "WandB project; WANDB_MODE=disabled disables upload.")
+flags.DEFINE_integer("num_robot", 2, "Concurrent rollout connections; also supports one.")
+flags.DEFINE_string("client_host", "0.0.0.0", "Listen address.")
+flags.DEFINE_integer("client_port", 8102, "First port; each connection uses client_port + slot.")
+flags.DEFINE_float("rpc_timeout", 300.0, "Timeout for connecting or receiving a robot response.")
+flags.DEFINE_integer("replan_steps", 8, "Executed actions per policy chunk.")
+flags.DEFINE_integer("num_updates", 3, "agent.update calls per eligible ROUND, independent of robot count; zero disables updates.")
+flags.DEFINE_integer("warmup_episodes", 10, "Total completed online episodes before updates, across all robots.")
+flags.DEFINE_integer("max_steps", 500_000, "Total executed transitions; finish the round that reaches this limit.")
+flags.DEFINE_integer("replay_capacity", 20_000, "Shared replay capacity, including seeded demonstrations.")
+flags.DEFINE_integer("batch_size", 64, "Global minibatch size.")
+flags.DEFINE_integer("utd_ratio", 20, "Critic minibatches inside each agent.update call.")
+flags.DEFINE_float("offline_ratio", 0.0, "Offline sampling fraction; zero seeds demos once into online replay.")
+flags.DEFINE_integer("num_data", 0, "Maximum demonstration episodes; zero loads all.")
+flags.DEFINE_integer("seed", 42, "Initial RNG seed.")
+flags.DEFINE_integer("fsdp_devices", 1, "FSDP devices within this single process.")
+flags.DEFINE_integer("checkpoint_interval", 10, "Save every N completed rounds, and at the end; zero saves only at the end.")
+flags.DEFINE_boolean("resume", False, "Resume the latest completed checkpoint in this run.")
+
+
+def training_rounds(args, agent, batches, envs, state, replicated_sharding):
+    """Yield only at complete round boundaries; callers handle logs and persistence."""
+    import jax
+
+    infer_lock = threading.Lock()
+    combine_rng = np.asarray(state["combine_rng"], dtype=np.uint32)
+
+    def sample(observation):
+        nonlocal agent
+        with infer_lock:
+            actions, agent, _ = agent.sample_actions(observation)
+            return np.array(jax.device_get(actions), copy=True)
+
+    while state["steps"] < args.max_steps:
+        episodes = collect_round(envs, sample, args.replan_steps, args.config_task.control_hz)
+        round_steps = sum(len(episode["transitions"]) for episode in episodes)
+        for episode in episodes:
+            batches.on_episode_start()
+            for transition in episode["transitions"]:
+                batches.insert_transition(transition)
+            batches.on_episode_done(episode["success"])
+
+        steps = state["steps"] + round_steps
+        completed = state["episodes"] + len(episodes)
+        can_update = (completed >= args.warmup_episodes and steps >= args.batch_size
+                      and len(batches.replay_buffer) > args.replan_steps)
+        updates = args.num_updates if can_update else 0
+        metrics = {"round": state["round"] + 1, "episodes": completed, "updates": updates}
+        for _ in range(updates):
+            batch, actor_batch, combine_rng = batches.next_batch(combine_rng)
+            agent = agent.replace(rng=jax.device_put(agent.rng, replicated_sharding))
+            agent, info = agent.update(agent, batch, args.utd_ratio, actor_batch)
+            metrics.update({f"training/{key}": value for key, value in info.items()})
+        for slot, episode in enumerate(episodes):
+            rows = episode["transitions"]
+            metrics.update({f"robot{slot}/success": float(episode["success"]),
+                            f"robot{slot}/steps": len(rows),
+                            f"robot{slot}/intervention_rate": sum(row["is_hil"] for row in rows) / len(rows)})
+        state = dict(round=state["round"] + 1, steps=steps, episodes=completed,
+                     combine_rng=np.asarray(combine_rng).tolist())
+        yield agent, episodes, state, metrics
+
+
+def main(_):
+    import jax
+    import wandb
+    from expo_ft.agents import initialize_checkpoint_dir
+    from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
+    from expo_ft.agents.alg.expo_ft import load_agent, restore_checkpoint, save_checkpoint
+    from expo_ft.agents.vla.pi05 import build_pi05
+    from expo_ft.data.batch_processor import BatchProcessor
+    from expo_ft.data.replay_buffer import create_replay_buffer, _critic_key_to_storage
+    from expo_ft.env.droid_utils import process_droid_dataset
+    from expo_ft.env.env_client import EnvClientWrapper
+    from expo_ft.utils.train_utils import init_logging, init_wandb, set_compilation_cache_dir
+    import openpi.training.sharding as sharding
+
+    init_logging()
+    args = FLAGS
+    if jax.process_count() != 1 or args.config.model_cls != "EXPOLearner":
+        raise ValueError("This entrypoint supports single-process EXPO-FT only")
+    if (min(args.num_robot, args.replan_steps, args.max_steps, args.replay_capacity,
+            args.batch_size, args.utd_ratio, args.fsdp_devices) < 1
+            or min(args.num_updates, args.warmup_episodes, args.checkpoint_interval, args.num_data) < 0
+            or not 0 <= args.offline_ratio <= 1 or args.rpc_timeout <= 0
+            or args.config_task.control_hz <= 0):
+        raise ValueError("Invalid rollout or training settings")
+    if args.batch_size % jax.device_count():
+        raise ValueError("batch_size must be divisible by the number of devices")
+    batch_rows = args.batch_size * args.utd_ratio
+    if int(batch_rows * (1 - args.offline_ratio)) + int(batch_rows * args.offline_ratio) != batch_rows:
+        raise ValueError("offline_ratio must split the critic batch into whole numbers of samples")
+    if args.config_task.env_type != "droid":
+        raise ValueError("This entrypoint supports the DROID task format")
+    run_dir = Path(args.output_dir).resolve() / args.run_name
+    settings = dict(model=json.loads(args.config.to_json_best_effort()),
+                    task=dict(task_settings(args.config_task), edit_action_xyzg=args.config_task.edit_action_xyzg,
+                              critic_camera_keys=list(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))))
+    settings.update({key: getattr(args, key) for key in (
+        "num_robot", "replan_steps", "num_updates", "warmup_episodes", "replay_capacity",
+        "batch_size", "utd_ratio", "offline_ratio", "num_data", "seed", "dataset_path")})
+    if args.resume:
+        if json.loads((run_dir / "settings.json").read_text()) != settings:
+            raise ValueError("Resume requires the same model, task, replay and learning settings")
+    else:
+        run_dir.mkdir(parents=True, exist_ok=False)
+        (run_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    records_dir = run_dir / "episodes"
+    records_dir.mkdir(exist_ok=True)
+    checkpoint_dir = run_dir / "checkpoints"
+    manager, resuming = initialize_checkpoint_dir(checkpoint_dir, keep_period=None, overwrite=False, resume=args.resume)
+    envs = []
+    try:
+        if args.resume and not resuming:
+            raise ValueError("No completed checkpoint to resume")
+        mesh = sharding.make_mesh(args.fsdp_devices)
+        data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
+        replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        set_compilation_cache_dir("multi-robot-expo")
+        dataset = process_droid_dataset(args.dataset_path, args.config_task, num_data=args.num_data)
+        if not dataset:
+            raise ValueError("No demonstrations found")
+        example_action = dataset[0]["actions"][np.newaxis]
+        task_description = args.config_task.language_instruction
+        actor, actor_state, target_params, agent_kwargs, metadata = build_pi05(
+            args.config, args.seed, mesh, data_sharding, replicated_sharding, resuming, task_description)
+        if not 0 < args.replan_steps <= metadata["action_horizon"] < args.replay_capacity:
+            raise ValueError("Require replan_steps <= model action horizon < replay_capacity")
+        if args.replay_capacity <= args.config_task.auto_reset_steps:
+            raise ValueError("Replay must hold more than one complete robot episode")
+        camera_keys = tuple(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
+        rb_args = dict(config=args.config, example_action=example_action, capacity=args.replay_capacity,
+                       task_description=task_description, replan_steps=args.replan_steps,
+                       seed=args.seed, delay=0, critic_camera_keys=camera_keys)
+        replay = create_replay_buffer(**rb_args)
+        offline = create_replay_buffer(**rb_args)
+        batches = BatchProcessor(replay, offline, data_sharding, args.batch_size, args.utd_ratio,
+                                 args.offline_ratio, args.config.get("actor_success_only", False), False, dataset)
+        if args.offline_ratio and len(offline) <= args.replan_steps:
+            raise ValueError("Offline replay needs more transitions than replan_steps")
+        # A one-item iterator has no unconsumed prefetched batches at a round boundary.
+        # This lets the saved replay RNG resume the next sample without changing upstream code.
+        for buffer, name, fraction in ((replay, "replay_iterator", 1 - args.offline_ratio),
+                                       (offline, "offline_iterator", args.offline_ratio)):
+            if name == "replay_iterator" or fraction:
+                setattr(batches, name, buffer.get_iterator(queue_size=1,
+                    sample_args={"batch_size": int(args.batch_size * args.utd_ratio * fraction)},
+                    data_sharding=data_sharding))
+        example_buffer = replay if args.offline_ratio == 0 else offline
+        example = {_critic_key_to_storage(key): example_buffer.dataset_dict[_critic_key_to_storage(key)][0][np.newaxis]
+                   for key in camera_keys}
+        example.update({key: example_buffer.dataset_dict[key][0][np.newaxis] for key in ("state", "actions")})
+        observation, robot_state, action = example_buffer.convert_to_critic_format(example)
+        actor.action_dim, actor.state_dim = action.squeeze().shape[-1], robot_state.squeeze().shape[-1]
+        agent_kwargs["critic_camera_keys"] = camera_keys
+        agent = load_agent(args.seed, observation.squeeze(), action.squeeze(), robot_state.squeeze(),
+                           actor, actor_state, target_params, agent_kwargs, metadata,
+                           mesh, data_sharding, replicated_sharding, resuming, args.replan_steps,
+                           task_description, args.config_task.edit_action_xyzg)
+        state = dict(round=0, steps=0, episodes=0, combine_rng=np.asarray(jax.random.PRNGKey(args.seed + 100)).tolist())
+        if resuming:
+            saved_round = max(manager.all_steps())
+            state = json.loads((records_dir / f"{saved_round:08d}.json").read_text())
+            agent = restore_checkpoint(manager, agent, step=saved_round)
+            for round_id in range(1, saved_round + 1):
+                with (records_dir / f"{round_id:08d}.pkl").open("rb") as stream:
+                    episodes = pickle.load(stream)
+                for episode in episodes:
+                    batches.on_episode_start()
+                    for transition in episode["transitions"]:
+                        batches.insert_transition(transition)
+                    batches.on_episode_done(episode["success"])
+            for name, buffer in (("replay_rng", replay), ("offline_rng", offline)):
+                if state.get(name) is not None:
+                    buffer.rng = jax.device_put(np.asarray(state[name], dtype=np.uint32))
+            logging.info("Resuming round %d at %d transitions; later episode records will be replaced", saved_round, state["steps"])
+            agent = agent.cache_infer_params()
+        init_wandb(checkpoint_dir, resuming, args.project_name, args.run_name)
+        wandb.config.update(settings, allow_val_change=resuming)
+        for slot in range(args.num_robot):
+            envs.append(EnvClientWrapper(host=args.client_host, port=args.client_port + slot,
+                env_creation_request=dict(env_usage="train", example_action=example_action,
+                    video_dir=str(run_dir / "videos" / f"robot{slot}"),
+                    expected_task_settings=task_settings(args.config_task)),
+                recover=False, lazy=True, timeout=args.rpc_timeout))
+
+        for agent, episodes, state, metrics in training_rounds(args, agent, batches, envs, state, replicated_sharding):
+            path = records_dir / f"{state['round']:08d}.pkl"
+            with path.with_suffix(".tmp").open("wb") as stream:
+                pickle.dump(episodes, stream, protocol=pickle.HIGHEST_PROTOCOL)
+            path.with_suffix(".tmp").replace(path)
+            for name, buffer in (("replay_rng", replay), ("offline_rng", offline)):
+                state[name] = np.asarray(buffer.rng).tolist() if hasattr(buffer, "rng") else None
+            path.with_suffix(".json").write_text(json.dumps(state) + "\n")
+            if (state["steps"] >= args.max_steps
+                    or args.checkpoint_interval and state["round"] % args.checkpoint_interval == 0):
+                save_checkpoint(manager, agent, state["round"])
+                manager.wait_until_finished()
+            wandb.log(metrics, step=state["steps"])
+            logging.info("Round %d: %d total steps, %d episodes, %d updates", state["round"],
+                         state["steps"], state["episodes"], metrics["updates"])
+    finally:
+        for env in envs:
+            env.close()
+        manager.close()
+
+
+if __name__ == "__main__":
+    app.run(main)

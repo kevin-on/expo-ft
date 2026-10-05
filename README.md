@@ -9,6 +9,9 @@ Real-Time EXPO-FT: **[Project Website](https://pd-perry.github.io/real-time-expo
 
 EXPO-FT is the original framework for sample-efficient RL finetuning for VLAs. Real-Time EXPO-FT finetunes real-time VLA policies for high-frequency control.
 
+This fork also provides [multi-robot EXPO-FT](docs/multi_robot.md): parallel robot
+episodes with one learner, one shared replay buffer, and updates between rounds.
+
 To determine which is best for your task, use the following criteria:
 - If your forward pass time fits inside the control step or your environment is static, use [EXPO-FT](#running-expo-ft).
 - If your forward pass does not fit inside a control step and your task needs the policy to be reactive to changes in the environment, use [Real-Time EXPO-FT](#running-real-time-expo-ft).

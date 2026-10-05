@@ -31,7 +31,10 @@ class EnvClient:
     if the connection drops.
     """
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 8102):
+    def __init__(self, host: str = "0.0.0.0", port: int = 8102, *, recover=True, timeout=None):
+        self.recover = recover
+        self.timeout = timeout
+        self._closed = False
         self.host = host
         self.port = port
         self._packer = msgpack_numpy.Packer()
@@ -59,77 +62,96 @@ class EnvClient:
             logging.warning("Could not set TCP_NODELAY: %s", e)
 
     def _ensure_server(self):
-        if self._server is not None:
-            return
-
         def _handler(conn):
             self._set_nodelay(conn)
             done = threading.Event()
             with self._cond:
+                if self._closed or self._pending is not None or self._conn is not None:
+                    return
                 self._pending = (conn, done)
                 self._cond.notify_all()
-            done.wait()  # hold the connection open until the loop releases it
+            done.wait()
 
-        self._server = websockets.sync.server.serve(
-            _handler,
-            self.host,
-            self.port,
-            compression=None,
-            max_size=None,
-            close_timeout=100,
-        )
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("EnvClient is closed")
+            if self._server is not None:
+                return
+            self._server = websockets.sync.server.serve(
+                _handler,
+                self.host,
+                self.port,
+                compression=None,
+                max_size=None,
+                close_timeout=100 if self.recover else 1,
+            )
+            threading.Thread(target=self._server.serve_forever, daemon=True).start()
         logging.info("EnvClient listening for rollout client on %s:%s", self.host, self.port)
 
-    def _accept(self):
-        """Block until the rollout client dials in; return its connection."""
-        self._ensure_server()
-        with self._cond:
-            while self._pending is None:
-                self._cond.wait()
-            conn, done = self._pending
-            self._pending = None
-        self._active_done = done
-        return conn
-
     def _get_connection(self):
-        """Return the current connection, accepting one if needed (persistent)."""
-        if self._conn is None:
-            self._conn = self._accept()
-        return self._conn
+        """Accept one rollout connection, interruptible by close() or timeout."""
+        self._ensure_server()
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        with self._cond:
+            while self._conn is None:
+                if self._closed:
+                    raise RuntimeError("EnvClient is closed")
+                if self._pending is not None:
+                    self._conn, self._active_done = self._pending
+                    self._pending = None
+                    break
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError("Timed out waiting for rollout client")
+                self._cond.wait(remaining)
+            return self._conn
+
+    @staticmethod
+    def _stop_connection(conn, done):
+        # Socket shutdown interrupts a blocked recv without waiting for a peer's
+        # close handshake (which may itself be blocked in a hardware operation).
+        try:
+            conn.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        done.set()
+        try:
+            conn.close()
+        except Exception:
+            logging.debug("Error closing rollout connection", exc_info=True)
 
     def _close_connection(self):
-        """Drop the current connection so the next call re-accepts."""
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
-        # Release the handler thread so the connection is torn down server-side and
-        # a fresh dial-in can be accepted.
-        if self._active_done is not None:
-            self._active_done.set()
-            self._active_done = None
+        with self._cond:
+            conn, done = self._conn, self._active_done
+            self._conn = self._active_done = None
+        if conn is not None:
+            self._stop_connection(conn, done)
 
     def close(self):
-        """Drop the connection and stop the accept server (used on env recovery)."""
+        """Stop listening and unblock an outstanding accept or response wait."""
+        with self._cond:
+            self._closed = True
+            pending, self._pending = self._pending, None
+            server, self._server = self._server, None
+            self._cond.notify_all()
         self._close_connection()
-        if self._server is not None:
+        if pending is not None:
+            self._stop_connection(*pending)
+        if server is not None:
             try:
-                self._server.shutdown()
+                server.shutdown()
             except Exception:
-                pass
-            self._server = None
+                logging.debug("Error stopping rollout listener", exc_info=True)
 
     def _call_operation(self, operation: str, request: dict) -> dict:
         last_exc = None
-        for attempt in range(3):
+        attempts = 3 if self.recover else 1
+        for attempt in range(attempts):
             try:
                 conn = self._get_connection()
                 conn.send(self._packer.pack({"operation": operation, **request}))
                 recv_start = time.time()
-                raw = conn.recv()
+                raw = conn.recv(timeout=self.timeout)
                 self.network_ms += (time.time() - recv_start) * 1000.0
                 response = msgpack_numpy.unpackb(raw)
                 if response.get("status", response.get("stats")) == "error":
@@ -139,15 +161,21 @@ class EnvClient:
                 return response
             except _RETRY_EXC as e:
                 last_exc = e
+                if not self.recover or self._closed:
+                    self.close()
+                    raise RuntimeError(f"EnvClient {operation} failed: {e}") from e
                 self._close_connection()
-                if attempt < 2:
+                if attempt < attempts - 1:
                     logging.debug(
                         "EnvClient %s connection dropped (attempt %s), re-accepting...",
                         operation, attempt + 1,
                     )
                     time.sleep(2)
             except Exception as e:
-                self._close_connection()
+                if self.recover:
+                    self._close_connection()
+                else:
+                    self.close()
                 raise RuntimeError(f"EnvClient {operation} failed: {e}") from e
         raise RuntimeError(f"EnvClient {operation} failed after retries: {last_exc}") from last_exc
 
@@ -208,23 +236,56 @@ class EnvClient:
 class EnvClientWrapper:
     """Gym-like interface around EnvClient."""
 
-    def __init__(self, env_creation_request: dict, host: str = "0.0.0.0", port: int = 8102):
-        """Initialize the wrapper. Binds host:port and waits for the rollout client
-        to dial in (see EnvClient)."""
+    def __init__(self, env_creation_request: dict, host: str = "0.0.0.0", port: int = 8102,
+                 *, recover=True, lazy=False, timeout=None):
+        """Bind immediately; lazy mode defers create_env until the first operation.
+
+        Multi-robot training uses recover=False so a failed action is never
+        replayed on a reconnected or recreated environment.
+        """
         self.host = host
         self.port = port
-        self.client = EnvClient(host=host, port=port)
-        self.env_id, self.task_description = self.client.create_env(env_creation_request)
+        self.recover = recover
+        self.timeout = timeout
+        self._closed = False
         self.env_creation_request = env_creation_request
+        self.env_id = self.task_description = None
+        self.client = EnvClient(host=host, port=port, recover=recover, timeout=timeout)
+        try:
+            self.client._ensure_server()
+            if not lazy:
+                self._create_env()
+        except Exception:
+            self.client.close()
+            raise
+
+    def _create_env(self):
+        self.env_id, self.task_description = self.client.create_env(self.env_creation_request)
+
+    def close(self):
+        self._closed = True
+        self.client.close()
 
     def _call(self, op_name: str, thunk):
         """Run an op; if the server returns an error, recreate env + reset, then retry."""
+        if self._closed:
+            raise RuntimeError("Environment is closed")
+        if self.env_id is None:
+            try:
+                self._create_env()
+            except Exception:
+                self.close()
+                raise
+        if not self.recover:
+            return thunk()
         status = "normal"
-        while True:
+        while not self._closed:
             if status == "normal":
                 try:
                     return thunk()
                 except RuntimeError as e:
+                    if self._closed:
+                        raise
                     logging.warning(f"{op_name} failed ({e}); will recreate env and retry...")
                     status = "recover"
                     time.sleep(10)
@@ -234,16 +295,20 @@ class EnvClientWrapper:
                         self.client.close()
                     except Exception:
                         pass
-                    self.client = EnvClient(host=self.host, port=self.port)
-                    self.env_id, self.task_description = self.client.create_env(self.env_creation_request)
+                    self.client = EnvClient(host=self.host, port=self.port,
+                                            recover=self.recover, timeout=self.timeout)
+                    self._create_env()
                     if op_name != "reset":
                         self.client.reset(self.env_id)
                     self.client.reset(self.env_id)
                     time.sleep(60)
                     status = "normal"
                 except RuntimeError as e:
+                    if self._closed:
+                        raise
                     logging.warning(f"{op_name} recovery failed ({e}); retrying recovery...")
                     time.sleep(10)
+        raise RuntimeError("Environment is closed")
 
     def reset(self):
         """Reset the environment and return observation."""
