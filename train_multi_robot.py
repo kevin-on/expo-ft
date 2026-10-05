@@ -81,12 +81,24 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
             metrics.update({f"training/{key}": value for key, value in info.items()})
         if updates:
             jax.block_until_ready(agent)
+        human_steps = intervened = unassisted_successes = 0
         for slot, episode in enumerate(episodes):
             rows = episode["transitions"]
+            human = sum(row["is_hil"] for row in rows)
+            had_intervention = human > 0
+            unassisted_success = episode["success"] and not had_intervention
+            human_steps += human
+            intervened += had_intervention
+            unassisted_successes += unassisted_success
             metrics.update({f"robot{slot}/success": float(episode["success"]),
                             f"robot{slot}/steps": len(rows),
                             f"robot{slot}/rollout_hz": episode["rollout_hz"],
-                            f"robot{slot}/intervention_rate": sum(row["is_hil"] for row in rows) / len(rows)})
+                            f"robot{slot}/intervention_rate": human / len(rows),
+                            f"robot{slot}/had_intervention": float(had_intervention),
+                            f"robot{slot}/success_without_intervention": float(unassisted_success)})
+        metrics.update({"training/intervention_rate": human_steps / round_steps,
+                        "training/had_intervention": intervened / len(episodes),
+                        "training/success_without_intervention": unassisted_successes / len(episodes)})
         state = dict(round=state["round"] + 1, steps=steps, episodes=completed,
                      combine_rng=np.asarray(combine_rng).tolist())
         yield agent, episodes, state, metrics
@@ -102,10 +114,15 @@ def save_round(args, manager, agent, batches, episodes, state, records_dir, save
         state[name] = np.asarray(buffer.rng).tolist() if hasattr(buffer, "rng") else None
     (records_dir / f"step-{state['steps']:012d}.json").write_text(json.dumps(state) + "\n")
     previous_steps = state["steps"] - sum(len(episode["transitions"]) for episode in episodes)
-    if (state["steps"] >= args.max_steps or args.checkpoint_interval
+    save_request = records_dir.parent / "checkpoints" / "save.request"
+    manual_save = save_request.is_file()
+    if (manual_save or state["steps"] >= args.max_steps or args.checkpoint_interval
             and state["steps"] // args.checkpoint_interval > previous_steps // args.checkpoint_interval):
         save_checkpoint(manager, agent, state["steps"])
         manager.wait_until_finished()
+        if manual_save:
+            save_request.unlink(missing_ok=True)
+            logging.info("Manual checkpoint saved at step %d in %s", state["steps"], save_request.parent)
 
 
 def restore_round(manager, agent, batches, records_dir, restore_checkpoint):

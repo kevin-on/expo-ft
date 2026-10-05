@@ -280,6 +280,30 @@ def test_zero_updates_keeps_collecting_without_sampling_batches():
     assert rounds[-1][0].version == 0
 
 
+@pytest.mark.parametrize("successes,human_indices,expected", [
+    ((True, True), ((), ()), (0, 0, 1, 1, 0, 0, 1)),
+    ((True, True), ((0,), ()), (1, 0, 0, 1, 1 / 6, 0.5, 0.5)),
+    ((False, True), ((), (1, 3)), (0, 1, 0, 0, 2 / 6, 0.5, 0)),
+])
+def test_round_interventions_include_warmup_and_weight_steps_by_episode_length(
+        monkeypatch, successes, human_indices, expected):
+    events = []
+    episodes = [dict(success=success, rollout_hz=15,
+                     transitions=[dict(is_hil=i in human) for i in range(length)])
+                for success, human, length in zip(successes, human_indices, (2, 4))]
+    monkeypatch.setattr(trainer, "collect_round", lambda *args: episodes)
+    envs = [Env(slot, length, events) for slot, length in enumerate((2, 4))]
+    metrics = run_rounds(arguments(max_steps=6, warmup_episodes=10),
+                         Agent(events), Batches(events), envs)[0][3]
+
+    assert metrics["updates"] == 0
+    keys = ("robot0/had_intervention", "robot1/had_intervention",
+            "robot0/success_without_intervention", "robot1/success_without_intervention",
+            "training/intervention_rate", "training/had_intervention",
+            "training/success_without_intervention")
+    assert tuple(metrics[key] for key in keys) == pytest.approx(expected)
+
+
 def test_reset_overlaps_updates_but_initial_observation_waits_for_both():
     events = []
     reset_started = threading.Event()
@@ -324,6 +348,7 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     records = tmp_path / "episodes"
     checkpoints.mkdir()
     records.mkdir()
+    save_request = checkpoints / "save.request"
     saved = []
 
     class Manager:
@@ -331,6 +356,8 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
             return [int(path.stem) for path in checkpoints.glob("*.json")]
 
         def wait_until_finished(self):
+            if saved[-1] in (8, 25):
+                assert save_request.is_file()  # Acknowledge only after the model finishes saving.
             events.append("saved")
 
     manager = Manager()
@@ -367,11 +394,15 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     batches = Batches(events)
     previous = 0
     for round_id, total in enumerate((4, 8, 25, 27), 1):
+        if total in (8, 25):
+            save_request.touch()
+            args.checkpoint_interval = 0 if total == 8 else 10
         state = persist(round_id, previous, total, batches, args)
+        assert not save_request.exists()
         if total == 25:
             checkpoint_state = copy.deepcopy(state)
         previous = total
-    assert saved == [25]  # Crossing both 10 and 20 still saves only once.
+    assert saved == [8, 25]  # Manual saves work with interval=0 and coalesce with interval saves.
 
     restored_batches = Batches(events)
     agent, state = restore_round(manager, Agent(events), restored_batches, records, restore_model)
@@ -388,11 +419,34 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     persist(4, 25, 29, restored_batches, args)
     persist(5, 29, 35, restored_batches, args)
     persist(6, 35, 37, restored_batches, args)
-    assert saved == [25, 35, 37]
+    assert saved == [8, 25, 35, 37]
     final_batches = Batches(events)
     _, final_state = restore_round(manager, agent, final_batches, records, restore_model)
     assert (final_state["round"], final_state["steps"], len(final_batches.replay_buffer)) == (6, 37, 40)
     assert [len(rows) for rows, _ in final_batches.episodes[6:8]] == [2, 2]
+
+
+@pytest.mark.parametrize("fault", ["save", "wait"])
+def test_failed_manual_checkpoint_keeps_request(tmp_path, fault):
+    records = tmp_path / "episodes"
+    records.mkdir()
+    request = tmp_path / "checkpoints" / "save.request"
+    request.parent.mkdir()
+    request.touch()
+
+    def save_model(*args):
+        if fault == "save":
+            raise RuntimeError("save failed")
+
+    def wait():
+        raise RuntimeError("wait failed")
+
+    episodes = [dict(success=False, transitions=[dict(is_hil=False)])]
+    state = initial_state() | dict(round=1, steps=1, episodes=1)
+    with pytest.raises(RuntimeError, match=f"{fault} failed"):
+        save_round(arguments(checkpoint_interval=0), SimpleNamespace(wait_until_finished=wait),
+                   Agent([]), Batches([]), episodes, state, records, save_model)
+    assert request.is_file()
 
 
 @pytest.mark.parametrize("fault", ["reset", "update", "persistence"])

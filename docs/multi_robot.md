@@ -11,6 +11,10 @@ available. This entrypoint supports ordinary EXPO-FT (`delay=0`) on one process,
 including multiple local GPUs. It has no remote learner, policy transfer, or
 real-time chunking mode.
 
+The EXPO inference cache omits optimizer state and reuses frozen actor weights
+after updates. Trainable actor weights and the other inference parameters are
+refreshed; parameter dtypes and compute precision are unchanged.
+
 ## Responsibility and data flow
 
 - WS owns hardware selection, camera eyes, bounds, reset joints, SpaceMouse and
@@ -120,6 +124,10 @@ and at episode end. It measures action-dispatch intervals, including inference,
 observation and RPC time, excluding reset/update waits. A one-action episode has
 no measured interval. WandB receives episode Hz, round/update counts, per-slot
 success, episode lengths and human intervention rates.
+`robotN/had_intervention` and `robotN/success_without_intervention` are episode
+0/1 indicators. Their `training/` counterparts average those indicators across
+the current round (0, 0.5 or 1 with two robots). `training/intervention_rate`
+is total human-controlled steps divided by total steps in that round.
 Set `WANDB_MODE=disabled` for local-only runs. Videos use the
 WS-side path supplied by the GPU under `<output_dir>/<run_name>/videos/robotN`.
 That path must be writable on the WS, even if the machines have separate disks.
@@ -141,6 +149,17 @@ checkpoint `10180`. A round crossing multiple thresholds still saves once.
 The final round also saves; zero disables interval saves. Model saves finish
 before the next round. Both episode records and model checkpoints are required
 to resume.
+
+To request a checkpoint after the current round's updates, create
+`<output_dir>/<run_name>/checkpoints/save.request`. For the example above:
+
+```bash
+touch /path/to/runs/pick-two/checkpoints/save.request
+```
+
+This also works with `checkpoint_interval=0`. The trainer removes the request
+and logs confirmation only after saving completes, then continues training.
+Manual saves do not shift the periodic transition thresholds.
 
 Repeat the training command with `--resume` and the same learning/model/task
 settings. The driver reads the latest checkpoint's step metadata, restores the
