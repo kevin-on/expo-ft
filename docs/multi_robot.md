@@ -37,8 +37,7 @@ normalization must use the same convention; this trainer does not convert them.
 
 ## Workstation setup
 
-Keep the upstream OpenPI setup described in the root README. The supplied
-profiles require the accompanying `droid-multi-robot-v2` worktree at
+The supplied profiles require the accompanying `droid-multi-robot-v2` worktree at
 `kevin-on/droid` commit `685f19e08619ad23b82ee287d2bd63b4376ba1e5`, which
 includes per-camera settings, selected-eye retrieval and background capture.
 
@@ -88,16 +87,23 @@ single-robot commands without a robot profile retain their original behavior.
 
 ## Training
 
+Use the accompanying `openpi-multi-robot-v2` worktree on the learner at
+`kevin-on/openpi` commit `d681c9923e587229b065338bd00126a852f77e21`.
+This includes SFT config recipe saving and restoration. Before installing the
+learner dependencies from the root README, link it if OpenPI is not installed:
+
+```bash
+ln -s ../../../../openpi-multi-robot-v2 expo_ft/agents/vla/openpi
+```
+
 Run from the repository root in the learner environment:
 
 ```bash
 python train_multi_robot.py \
   --run_name=pick-two --output_dir=/path/to/runs \
   --dataset_path=/path/to/model-space-demonstrations \
-  --config=configs/model/expo_ft_pi_config.py \
-  --config.pi05_weight_loader_path=/path/to/sft/checkpoint/params \
-  --config.pi05_assets_dir=/path/to/sft/assets \
-  --config.pi05_asset_id=droid \
+  --config=configs/model/multi_robot_pi_config.py \
+  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
   --config_task=configs/task/pick.py \
   --num_robot=2 --client_port=8102 \
   --num_updates=3 --warmup_episodes=10 \
@@ -105,8 +111,22 @@ python train_multi_robot.py \
   --replay_capacity=20000 --max_steps=20000 --checkpoint_interval=10000
 ```
 
-Use the model config name, weight path and normalization asset ID belonging to
-your SFT model. GPU binds `client_port + slot`; it never infers physical robot
+`initial_sft_checkpoint` is a full SFT step directory containing `params/`,
+`assets/config.json` (the SFT config recipe), and
+`assets/<asset_id>/norm_stats.json`. Actor and replay use the saved model,
+action horizon, freeze filter, image settings, preprocessing and normalization.
+The recipe must reproduce the saved settings with the installed OpenPI source.
+Bare weight directories and compact checkpoints are not supported by this config.
+
+Online Pi optimization is configured separately in `multi_robot_pi_config.py`:
+constant `pi05_learning_rate=2.5e-5`, AdamW with b1=0.9, b2=0.95, eps=1e-8,
+weight decay=1e-10 and gradient clipping=1.0, without EMA. These are the previous
+EXPO defaults; the SFT optimizer and schedule are not inherited. The saved model
+dtype and existing frozen/trainable parameter dtype handling are preserved.
+The original `expo_ft_pi_config.py` and its
+single-robot commands still use the separate preset/weight/assets settings.
+
+GPU binds `client_port + slot`; it never infers physical robot
 identity from the slot. To run only robot1 with the WS commands above, use
 `--num_robot=1 --client_port=8103`.
 
@@ -185,7 +205,8 @@ profile-based session disconnects. In-flight physical RPCs cannot be recalled.
 
 ## Focused checks
 
-The tests use fake hardware and local sockets, not a robot or model weights:
+The tests use fake hardware, local sockets and tiny synthetic checkpoints, not
+robots or pretrained model weights:
 
 ```bash
 JAX_PLATFORMS=cpu python -m pytest tests -q
@@ -194,6 +215,8 @@ JAX_PLATFORMS=cpu python -m pytest tests -q
 Install pytest, the client dependencies and CPU JAX/Flax/Orbax for these checks. The replay
 test supplies only the OpenPI transform fixture in an isolated subprocess; the
 buffer and sampling code under test are the actual upstream implementation.
+SFT config tests use the installed OpenPI recipe and checkpoint code; without
+OpenPI they are skipped.
 Camera integration tests check both robot profiles against `client/droid`, or
 the checkout named by `DROID_SOURCE=/path/to/droid`, including its uncommitted
 changes. Without either checkout, they are skipped. Camera-buffer unit tests

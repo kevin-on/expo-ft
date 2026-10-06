@@ -14,7 +14,7 @@ from expo_ft.env.contract import task_settings
 from expo_ft.env.rollout import collect_round
 
 FLAGS = flags.FLAGS
-config_flags.DEFINE_config_file("config", "configs/model/expo_ft_pi_config.py", "EXPO-FT model config.", lock_config=False)
+config_flags.DEFINE_config_file("config", "configs/model/multi_robot_pi_config.py", "EXPO-FT model config.", lock_config=False)
 config_flags.DEFINE_config_file("config_task", "configs/task/pick.py", "Shared task config.", lock_config=False)
 flags.DEFINE_string("dataset_path", None, "Demonstrations in the model coordinate frame.", required=True)
 flags.DEFINE_string("run_name", None, "Run directory name.", required=True)

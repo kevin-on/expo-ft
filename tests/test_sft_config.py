@@ -1,0 +1,101 @@
+"""Exercise saved SFT recipes and real checkpoint IO without constructing a model."""
+import dataclasses
+import json
+import shutil
+
+import jax.numpy as jnp
+import numpy as np
+import orbax.checkpoint as ocp
+import pytest
+
+openpi_config = pytest.importorskip("openpi.training.config")
+from openpi.shared import normalize
+from openpi.training import checkpoint_config, optimizer
+
+from configs.model import multi_robot_pi_config
+from expo_ft.utils.train_utils import build_pi05_config
+
+
+@pytest.fixture
+def sft_checkpoint(tmp_path):
+    args = [
+        "expo_pi05_droid_full_finetune_sft_cartesian_state", "--exp-name", "test",
+        "--model.action-horizon", "5", "--model.dtype", "float32",
+        "--model.omit-image-keys", "right_wrist_0_rgb", "--data.model-image-resize", "96",
+        "--data.repo-id", "test/robot", "--data.assets.asset-id", "robot",
+        "--data.assets.assets-dir", str(tmp_path / "original-assets-no-longer-present"),
+        "--optimizer.b1", "0.7", "--optimizer.b2", "0.8", "--optimizer.eps", "1e-6",
+        "--optimizer.weight-decay", "0.1", "--optimizer.clip-gradient-norm", "4",
+        "--lr-schedule.peak-lr", "0.001", "--ema-decay", "0.99",
+    ]
+    source = openpi_config.cli(args)
+    root = tmp_path / "step-100"
+    norm = normalize.NormStats(mean=np.arange(7), std=np.ones(7),
+                               q01=-np.ones(7), q99=np.ones(7))
+    normalize.save(root / "assets/robot", {"state": norm, "actions": norm})
+    (root / "assets/config.json").write_text(json.dumps(checkpoint_config.make_record(source, args)))
+    params = {"dense": {"kernel": np.array([1.000123, -0.33331], dtype=np.float32),
+                        "bias": np.array([0.5, 2], dtype=jnp.bfloat16)}}
+    with ocp.PyTreeCheckpointer() as checkpointer:
+        checkpointer.save(root / "params", {"params": params})
+    config = multi_robot_pi_config.get_config()
+    config.initial_sft_checkpoint = str(root)
+    return config, source, root, params
+
+
+def test_sft_model_transforms_norm_and_exact_weights_survive_loading(sft_checkpoint):
+    config, source, root, params = sft_checkpoint
+    kwargs, restored, resize, model_cls = build_pi05_config(config)
+
+    assert restored.model == source.model
+    assert (restored.model.action_horizon, restored.model.dtype,
+            restored.model.omit_image_keys, resize) == (5, "float32", ("right_wrist_0_rgb",), 96)
+    assert checkpoint_config.describe(restored.freeze_filter) == checkpoint_config.describe(source.freeze_filter)
+    assert restored.data == dataclasses.replace(source.data,
+        assets=dataclasses.replace(source.data.assets, assets_dir=str(root / "assets")))
+    data = restored.data.create_base_config(root / "unused", restored.model)
+    np.testing.assert_array_equal(data.norm_stats["state"].mean, np.arange(7))
+    assert data.use_quantile_norm
+    assert model_cls == "EXPOLearner"
+    assert kwargs["actor_lr"] == config.actor_lr
+    assert "initial_sft_checkpoint" not in kwargs and "model_cls" not in kwargs
+    assert not any(key.startswith("pi05_") for key in kwargs)
+
+    reference = {"dense": {name: np.zeros_like(value) for name, value in params["dense"].items()}}
+    loaded = restored.weight_loader.load(reference)
+    assert loaded.keys() == params.keys()
+    for name, expected in params["dense"].items():
+        np.testing.assert_array_equal(loaded["dense"][name], expected)
+        assert loaded["dense"][name].dtype == expected.dtype
+
+
+def test_online_optimizer_overrides_sft_recipe(sft_checkpoint):
+    config, source, _, _ = sft_checkpoint
+    config.pi05_learning_rate = 7e-5
+    config.pi05_adam_b1, config.pi05_adam_b2 = 0.85, 0.97
+    config.pi05_adam_eps, config.pi05_weight_decay, config.pi05_clip_gradient_norm = 2e-8, 0.02, 2.0
+    _, restored, _, _ = build_pi05_config(config)
+
+    assert restored.optimizer == optimizer.AdamW(b1=0.85, b2=0.97, eps=2e-8,
+                                                 weight_decay=0.02, clip_gradient_norm=2.0)
+    np.testing.assert_allclose(restored.lr_schedule.create()(jnp.array([0, 1, 100_000, 200_000])), 7e-5)
+    assert restored.optimizer != source.optimizer
+    assert restored.ema_decay is None and source.ema_decay == 0.99
+
+
+def test_default_online_optimizer_matches_previous_expo_preset(sft_checkpoint):
+    config, _, _, _ = sft_checkpoint
+    previous = openpi_config.get_config("expo_pi05_droid_lora_finetune_sft_cartesian_state")
+    _, restored, _, _ = build_pi05_config(config)
+    assert restored.optimizer == previous.optimizer
+    assert restored.lr_schedule == previous.lr_schedule
+    assert restored.ema_decay == previous.ema_decay
+
+
+@pytest.mark.parametrize("missing", ["params", "assets/robot/norm_stats.json"])
+def test_incomplete_sft_checkpoint_fails_before_model_setup(sft_checkpoint, missing):
+    config, _, root, _ = sft_checkpoint
+    path = root / missing
+    shutil.rmtree(path) if path.is_dir() else path.unlink()
+    with pytest.raises(ValueError, match="params/.*normalization"):
+        build_pi05_config(config)

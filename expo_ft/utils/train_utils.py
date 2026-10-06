@@ -153,6 +153,39 @@ def build_pi05_config(config):
     ``agent_kwargs`` is a plain dict with pi05-specific keys removed.
     """
     agent_kwargs = dict(config)
+    if "initial_sft_checkpoint" in agent_kwargs:
+        from openpi.training import checkpoint_config, optimizer
+
+        checkpoint = agent_kwargs.pop("initial_sft_checkpoint")
+        if not checkpoint:
+            raise ValueError("Set initial_sft_checkpoint to a full SFT step directory")
+        root = pathlib.Path(checkpoint).expanduser().resolve()
+        pi05_train_config = checkpoint_config.with_assets(checkpoint_config.load(root), root)
+        data = pi05_train_config.data
+        if not data.use_cartesian_state or data.output_action_dim != 7:
+            raise ValueError("Multi-robot EXPO requires Cartesian state and 7D velocity actions")
+        asset_id = data.assets.asset_id or data.repo_id
+        if not (root / "params").is_dir() or not (root / "assets" / asset_id / "norm_stats.json").is_file():
+            raise ValueError("SFT checkpoint must contain params/ and its declared normalization asset")
+
+        # SFT owns the model and transforms; EXPO owns the online optimizer.
+        learning_rate = agent_kwargs.pop("pi05_learning_rate")
+        pi05_train_config = dataclasses.replace(
+            pi05_train_config,
+            weight_loader=FlexibleCheckpointWeightLoader(str(root / "params")),
+            lr_schedule=optimizer.CosineDecaySchedule(
+                warmup_steps=0, peak_lr=learning_rate, decay_steps=100_000, decay_lr=learning_rate,
+            ),
+            optimizer=optimizer.AdamW(
+                b1=agent_kwargs.pop("pi05_adam_b1"), b2=agent_kwargs.pop("pi05_adam_b2"),
+                eps=agent_kwargs.pop("pi05_adam_eps"), weight_decay=agent_kwargs.pop("pi05_weight_decay"),
+                clip_gradient_norm=agent_kwargs.pop("pi05_clip_gradient_norm"),
+            ),
+            ema_decay=None,
+        )
+        model_cls = agent_kwargs.pop("model_cls")
+        return agent_kwargs, pi05_train_config, data.model_image_resize, model_cls
+
     pi05_config_name = agent_kwargs.pop("pi05_config_name")
     pi05_resize_size = agent_kwargs.pop("pi05_resize_size")
     pi05_weight_loader_path = agent_kwargs.pop("pi05_weight_loader_path", "") or None
