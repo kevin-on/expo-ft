@@ -60,7 +60,7 @@ class DroidEnv(RobotEnv):
             randomize_high=randomize_high,
             **robot_kwargs,
         )
-        self._close_profile_cameras = "camera_serials" in kwargs
+        self._cameras_closed = False
         self.camera_reader.set_trajectory_mode()
         
         self.bounds = bounds
@@ -96,6 +96,7 @@ class DroidEnv(RobotEnv):
         self._record_frame_buffer = []
         self._video_frames = {"side": [], "wrist": [], "record": []}
         super().reset(randomize=self.reset_random)
+        self.camera_reader.require_fresh(time.time_ns() / 1e6)
         if not return_observation:
             self.prev_obs = None
             self.done, self.success, self.reward, self.info = False, False, 0, {}
@@ -247,10 +248,10 @@ class DroidEnv(RobotEnv):
         return self._steps_since_reset
 
     def close(self):
-        if getattr(self, "_close_profile_cameras", False):
-            self._close_profile_cameras = False
+        if not getattr(self, "_cameras_closed", True):
             try:
                 self.camera_reader.disable_cameras()
+                self._cameras_closed = True
             except Exception as e:
                 logging.getLogger(__name__).warning("Could not close robot cameras: %s", e)
         try:

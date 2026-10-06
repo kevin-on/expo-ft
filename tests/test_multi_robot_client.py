@@ -298,7 +298,7 @@ def test_droid_forwards_supported_hardware_kwargs_without_loading_sdk():
     assert 'camera_kwargs' not in legacy.received
     assert 'camera_views' not in legacy.received
     legacy.close()
-    assert legacy.camera_close_calls == 0
+    assert legacy.camera_close_calls == 1
 
 
 def test_spacemouse_device_path_and_gripper_release(monkeypatch):

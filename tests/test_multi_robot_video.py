@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
 import threading
+import time
 from types import SimpleNamespace
 
 import cv2
@@ -22,7 +23,9 @@ def robot_env(tmp_path):
 
     class RobotEnv:
         def __init__(self, **kwargs):
-            self.camera_reader = SimpleNamespace(set_trajectory_mode=lambda: None, disable_cameras=lambda: None)
+            self.camera_reader = SimpleNamespace(
+                set_trajectory_mode=lambda: None, disable_cameras=lambda: None,
+                require_fresh=lambda after: setattr(self, 'fresh_after', after))
             self.reads = self.resets = 0
             self.raw = {'image': {'side_right': np.full((18, 34, 4), [3, 7, 11, 255], dtype=np.uint8),
                                   'wrist_left': np.full((10, 22, 4), [5, 9, 13, 255], dtype=np.uint8)},
@@ -30,6 +33,7 @@ def robot_env(tmp_path):
 
         def reset(self, randomize):
             self.resets += 1
+            self.reset_finished = time.time_ns() / 1e6
 
         def get_observation(self):
             self.reads += 1
@@ -38,7 +42,7 @@ def robot_env(tmp_path):
         def close(self):
             pass
 
-    namespace = dict(RobotEnv=RobotEnv, np=np, cv2=cv2, logging=logging,
+    namespace = dict(RobotEnv=RobotEnv, np=np, cv2=cv2, logging=logging, time=time,
                      EpisodeVideoWriter=async_video.EpisodeVideoWriter,
                      process_image_for_obs=process_image_for_obs,
                      success_detector_manual=lambda: None,
@@ -65,11 +69,40 @@ def test_reset_only_clears_episode_without_camera_or_video_frame(robot_env):
     assert env.prev_obs is None and not env.done and not env.success
     assert env._steps_since_reset == 0
     assert not any(env._video_frames.values())
+    assert env.reset_finished <= env.fresh_after <= time.time_ns() / 1e6
     obs = env.get_observation()
     assert env.reads == 2
     assert obs['exterior_image_1_left'].shape[:2] == (4, 6)
     assert env._video_frames['side'][0].shape == (18, 34, 4)
     assert env._video_frames['wrist'][0].shape == (10, 22, 4)
+
+
+def test_reset_freshness_and_camera_cleanup_need_no_robot_profile(robot_env):
+    env = type(robot_env)()
+    try:
+        env.reset(return_observation=False)
+        assert env.reset_finished <= env.fresh_after <= time.time_ns() / 1e6
+    finally:
+        env.close()
+    assert env._cameras_closed
+
+
+def test_release_stops_capture_before_removing_camera(monkeypatch):
+    from client.envs import zed_recorder
+
+    events = []
+    reader = SimpleNamespace(camera_dict={
+        '123': SimpleNamespace(disable_camera=lambda: events.append('closed'))})
+
+    def stop():
+        assert '123' in reader.camera_dict
+        events.append('stopped')
+
+    reader.stop_background_reading = stop
+    monkeypatch.setattr(zed_recorder.time, 'sleep', lambda _: None)
+    assert zed_recorder.release_zed_from_reader(reader, '123_left')
+    assert events == ['stopped', 'closed']
+    assert not reader.camera_dict
 
 
 @pytest.mark.parametrize('close_fails', [False, True])
@@ -107,6 +140,11 @@ def test_delayed_encoder_owns_native_frames_across_reset_and_close(robot_env, mo
                 closing.result(timeout=0.05)
             release.set()
             closing.result(timeout=2)
+        if close_fails:
+            assert not env._cameras_closed
+            monkeypatch.setattr(env.camera_reader, 'disable_cameras', lambda: None)
+            env.close()
+            assert env._cameras_closed
     finally:
         release.set()
     assert [(view, episode) for view, episode, _ in saved] == [('side', 0), ('wrist', 0)]

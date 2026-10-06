@@ -1,4 +1,4 @@
-"""Check the robot profiles against the pinned DROID commit with a fake ZED SDK.
+"""Check the robot profiles against the selected DROID checkout with a fake ZED SDK.
 
 Use DROID_SOURCE=/path/to/droid when client/droid is not installed. No cameras,
 robot connections, network access, or modifications to that checkout are needed.
@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -16,7 +15,6 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "8ca9d74217b02ddc129699de6f3f24f6e3b58133"
 FILES = (
     "droid/camera_utils/camera_readers/zed_camera.py",
     "droid/camera_utils/wrappers/multi_camera_wrapper.py",
@@ -25,20 +23,15 @@ FILES = (
 
 
 @pytest.fixture(scope="module")
-def pinned_droid(tmp_path_factory):
+def droid_source():
     source = Path(os.environ.get("DROID_SOURCE", ROOT / "client/droid"))
     if not source.is_dir():
-        pytest.skip("Set DROID_SOURCE to a DROID checkout containing the pinned revision")
-    target = tmp_path_factory.mktemp("droid-camera-config")
-    for name in FILES:
-        path = target / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(subprocess.check_output(["git", "-C", str(source), "show", f"{REVISION}:{name}"]))
-    return target
+        pytest.skip("Set DROID_SOURCE to the DROID checkout used by the client")
+    return source
 
 
 @pytest.fixture
-def cameras(monkeypatch, pinned_droid):
+def cameras(monkeypatch, droid_source):
     def module(name, **values):
         result = ModuleType(name)
         result.__dict__.update(values)
@@ -109,7 +102,7 @@ def cameras(monkeypatch, pinned_droid):
     loaded = []
     for path in FILES:
         name = path[:-3].replace("/", ".")
-        spec = importlib.util.spec_from_file_location(name, pinned_droid / path)
+        spec = importlib.util.spec_from_file_location(name, droid_source / path)
         actual = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, actual)
         spec.loader.exec_module(actual)
@@ -127,6 +120,7 @@ def test_profiles_open_requested_resolution_fps_and_retrieve_only_selected_eyes(
                    camera_serials=profile["camera_serials"], wrist_camera_serial=profile["wrist_camera_serial"],
                    launch_controller=False)
     observations, _ = env.read_cameras()
+    env.camera_reader.disable_cameras()
     assert set(observations["image"]) == {profile["side_camera_id"], profile["wrist_camera_id"]}
     assert len(SDK.opened) == 2
     for camera in SDK.opened:
@@ -135,8 +129,7 @@ def test_profiles_open_requested_resolution_fps_and_retrieve_only_selected_eyes(
         assert camera.params.camera_fps == 15
         assert camera.params.depth_mode == "none"
         assert camera.params.enable_right_side_measure is False
-        assert camera.retrieved == [views[serial][0].upper()]
+        assert set(camera.retrieved) == {views[serial][0].upper()}
         expected_pixel = 17 if views[serial] == ["left"] else 29
         np.testing.assert_array_equal(observations["image"][serial + "_" + views[serial][0]], expected_pixel)
-    env.camera_reader.disable_cameras()
     assert all(camera.closed for camera in SDK.opened)

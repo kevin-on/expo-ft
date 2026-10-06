@@ -37,26 +37,34 @@ normalization must use the same convention; this trainer does not convert them.
 
 ## Workstation setup
 
-Keep the upstream OpenPI setup described in the root README. For the supplied
-two-robot hardware profiles, use `kevin-on/droid` commit
-`8ca9d74217b02ddc129699de6f3f24f6e3b58133` on `multi-robot-v2`.
-It includes per-camera capture settings and selected-eye retrieval; no patch is needed:
+Keep the upstream OpenPI setup described in the root README. The supplied
+profiles require the accompanying `droid-multi-robot-v2` worktree at
+`kevin-on/droid` commit `685f19e08619ad23b82ee287d2bd63b4376ba1e5`, which
+includes per-camera settings, selected-eye retrieval and background capture.
 
 ```bash
-# In a new checkout, before installing client dependencies.
-git clone -b multi-robot-v2 https://github.com/kevin-on/droid.git client/droid
-git -C client/droid checkout 8ca9d74217b02ddc129699de6f3f24f6e3b58133
+# If client/droid is absent, link the sibling worktree before installing dependencies.
+ln -s ../../droid-multi-robot-v2 client/droid
 ```
 
-The commit must be pushed to the fork before cloning it on another machine.
-For local development with the sibling DROID worktree, use
-`ln -s ../../droid-multi-robot-v2 client/droid` instead of cloning.
 The existing client dependency setup installs `client/droid` editable.
-Inspect an existing DROID installation before replacing it.
+Push both repositories' commits before fetching them on another workstation.
 The robot JSONs configure side capture at 1080p and wrist at 720p, both at 15 FPS.
 Only the eye named by each `side_camera_id` / `wrist_camera_id` is retrieved:
 robot0 uses side right / wrist left; robot1 uses side left / wrist right.
-No ROI cropping or background camera buffer is enabled.
+No ROI cropping is enabled.
+
+Camera reads always use background capture, retaining one latest complete
+camera snapshot without a frame queue. DROID fixes the maximum frame age at
+250ms and the wait timeout at 10 seconds; there are no robot-profile buffer
+settings or enable/disable options. After physical reset, every camera's SDK
+frame timestamp must also be later than reset completion. Reads wait for a
+fresh snapshot until the timeout; capture errors propagate.
+Freshness uses the SDK's `*_frame_received` timestamps in host epoch time,
+not buffer publication time or the heuristic `*_estimated_capture`. This checks
+SDK frame reception after reset, not the sensor's exposure time.
+Robot-state reads, preprocessing and episode-video collection stay in the
+observation path. Camera reconfiguration and closure wait for in-flight reads.
 
 Check each profile's NUC address/port, serials, SpaceMouse path, bounds and reset
 pose against the actual setup. Start the appropriate DROID servers on the NUCs.
@@ -186,7 +194,7 @@ JAX_PLATFORMS=cpu python -m pytest tests -q
 Install pytest, the client dependencies and CPU JAX/Flax/Orbax for these checks. The replay
 test supplies only the OpenPI transform fixture in an isolated subprocess; the
 buffer and sampling code under test are the actual upstream implementation.
-Camera integration tests read the pinned DROID commit into a temporary directory
-and check both robot profiles with a fake SDK. They use `client/droid`, or the
-checkout named by `DROID_SOURCE=/path/to/droid`; without either, they are skipped.
-Camera unit tests live in DROID.
+Camera integration tests check both robot profiles against `client/droid`, or
+the checkout named by `DROID_SOURCE=/path/to/droid`, including its uncommitted
+changes. Without either checkout, they are skipped. Camera-buffer unit tests
+live in DROID; run `python -m pytest tests -q` from that worktree too.
