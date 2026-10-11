@@ -22,6 +22,7 @@ from typing import Dict, Any, Optional
 import numpy as np
 from expo_ft.env.model_frame import ModelFrame
 from client.real_utils.frame_timing import action_frame_timing
+from client.real_utils.reset_guard import check_episode_start, reset_for_episode
 import websockets
 import websockets.asyncio.client as _client
 from websockets.protocol import State
@@ -342,13 +343,15 @@ async def _handle_environment_request(websocket):
                     elif operation == "reset_only":
                         # Runs on the existing RPC thread, just like ordinary reset.
                         # No camera frame/episode video frame is captured while waiting.
-                        env.reset(return_observation=False)
-                        response = {"status": "success"}
+                        response = {"status": "success", "reset_guard": reset_for_episode(env)}
                     else:
                         # Fresh initial frame; no success detector or terminal handling
                         # before the first action. get_observation records this frame.
-                        response = {"status": "success", "observation": _model_observation(env, env.get_observation()),
-                                    "observation_metadata": getattr(env, "observation_metadata", {})}
+                        guard = check_episode_start(env)
+                        response = {"status": "success", "reset_guard": guard}
+                        if guard['state'] == 'ready':
+                            response.update(observation=_model_observation(env, env.get_observation()),
+                                            observation_metadata=getattr(env, "observation_metadata", {}))
                     await websocket.send(packer.pack(response))
 
                 elif operation == "discard_last_episode":

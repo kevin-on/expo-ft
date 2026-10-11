@@ -13,13 +13,14 @@ from contextlib import redirect_stdout
 import io
 
 from test_split_reset_overlap_isolated import ROOT, load_definitions, timing_helpers
+from expo_ft.env.reset_guard import EpisodeStartCancelled
 
 Dashboard = runpy.run_path(str(ROOT / 'expo_ft/utils/rollout_dashboard.py'))['RolloutDashboard']
 Progress = runpy.run_path(str(ROOT / 'expo_ft/utils/rollout_dashboard.py'))['RolloutProgress']
 namespace = dict(deque=deque, Future=Future, ThreadPoolExecutor=ThreadPoolExecutor,
                  deepcopy=deepcopy, queue=queue, threading=threading, time=time,
                  step_timing=timing_helpers['step_timing'], log_step_timing=timing_helpers['log_step_timing'],
-                 np=NS(asarray=lambda x: x))
+                 np=NS(asarray=lambda x: x), EpisodeStartCancelled=EpisodeStartCancelled)
 load_definitions('expo_ft/utils/robot_round.py', ['collect_round'], namespace)
 collect_round = namespace['collect_round']
 

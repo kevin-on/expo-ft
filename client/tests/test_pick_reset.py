@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from client.envs import droid_env
+from client.real_utils.reset_guard import reset_for_episode
 from configs.task import dynamic_pick, pick
 
 
@@ -104,6 +105,32 @@ class PickResetTests(unittest.TestCase):
         self.rpc.get_ee_pose.assert_not_called()
         self.lift.assert_not_called()
         self.assertEqual(self.rpc.update_joints.call_count, 2)
+
+    def test_deferred_failed_home_blocks_before_drop_pose_or_gripper(self):
+        env = self.env()
+        self.success(env)
+        self.rpc.get_joint_positions.return_value = self.joints + .2
+        result = reset_for_episode(env)
+        self.assertEqual(result['state'], 'blocked')
+        self.assertEqual(self.rpc.update_joints.call_count, 2)  # home + one retry
+        self.rpc.get_ee_pose.assert_not_called()
+        self.rpc.update_pose.assert_not_called()
+        self.rpc.update_gripper.assert_not_called()
+        self.lift.assert_not_called()
+        # The previous success remains consumed; explicit recovery cannot drop twice.
+        self.rpc.get_joint_positions.return_value = self.joints
+        self.assertEqual(reset_for_episode(env)['state'], 'ready')
+        self.rpc.update_pose.assert_not_called()
+
+    def test_deferred_recovered_home_reads_drop_pose_only_after_verification(self):
+        env = self.env()
+        self.success(env)
+        self.rpc.get_joint_positions.side_effect = [self.joints + .2, self.joints, self.joints]
+        self.assertEqual(reset_for_episode(env)['state'], 'ready')
+        methods = [call[0] for call in self.rpc.method_calls]
+        self.assertEqual(methods[:5], ['update_joints', 'get_joint_positions',
+                                      'update_joints', 'get_joint_positions', 'get_ee_pose'])
+        self.rpc.update_pose.assert_called_once()
 
     def test_motion_failure_does_not_release_or_repeat_the_drop_on_retry(self):
         env = self.env()

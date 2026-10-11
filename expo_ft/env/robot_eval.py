@@ -8,6 +8,7 @@ import time
 import numpy as np
 from expo_ft.env.model_frame import model_inputs
 from expo_ft.env.rollout_timing import RolloutMetrics, step_timing, log_step_timing
+from expo_ft.env.reset_guard import EpisodeStartCancelled, guard_notice
 
 
 class _DiscardEpisode(Exception):
@@ -63,9 +64,10 @@ class RobotEvaluation:
         try:
             self.check()
             self.state(robot, status='resetting')
-            self.envs[robot].reset_only()
+            result = self.envs[robot].reset_only() or {'state': 'ready'}
             self.check()
-            self.state(robot, status='ready')
+            self.state(robot, status='blocked' if result['state'] == 'blocked' else 'ready',
+                       notice=guard_notice(result))
         except BaseException:
             self.fail(robot)
             raise
@@ -90,6 +92,9 @@ class RobotEvaluation:
         if not robots or len(set(robots)) != len(robots) or not set(robots) <= self.envs.keys():
             return False
         states = self.snapshot()
+        robots = [r for r in robots if states[r]['status'] != 'blocked']
+        if not robots:
+            return False
         if any(states[r]['status'] != 'ready' or r not in self.by_robot or not self.by_robot[r].done() for r in robots):
             return False
         barrier = threading.Barrier(len(robots))
@@ -149,7 +154,7 @@ class RobotEvaluation:
         self.check()
         self.poll()
         with self.lock:
-            if (robot not in self.states or self.states[robot]['status'] != 'ready'
+            if (robot not in self.states or self.states[robot]['status'] not in ('ready', 'blocked')
                     or robot not in self.by_robot or not self.by_robot[robot].done()):
                 return False
             self.states[robot]['status'] = 'resetting'
@@ -172,7 +177,16 @@ class RobotEvaluation:
         env = self.envs[robot]
         try:
             self.check()
-            observation = env.start_episode()  # Fresh after Space, not a frame from reset.
+            try:
+                observation = env.start_episode()  # Fresh after Space, not a frame from reset.
+            except EpisodeStartCancelled as exc:
+                # Still release the peer's first-plan gate. A cancelled robot
+                # contributes no inference, action, result, or episode count.
+                barrier.wait()
+                self.check()
+                self.state(robot, status='blocked' if exc.result['state'] == 'blocked' else 'ready',
+                           steps=0, notice=guard_notice(exc.result))
+                return None
             observed = time.monotonic()
             plan_metadata = getattr(env, "get_observation_metadata", lambda: None)()
             plan, plan_ms = self.plan(robot, observation)

@@ -18,6 +18,7 @@ import numpy as np
 import websockets.sync.server
 import websockets.exceptions
 from openpi_client import msgpack_numpy
+from expo_ft.env.reset_guard import EpisodeStartCancelled
 
 # Errors during an operation that just mean the connection dropped: close it and
 # wait for the rollout client to redial, then retry.
@@ -230,12 +231,17 @@ class EnvClient:
     def reset_only(self, env_id: str):
         """Complete reset without capturing or returning the first observation."""
         self._last_info = None
-        self._call_operation("reset_only", {"env_id": env_id})
+        response = self._call_operation("reset_only", {"env_id": env_id})
+        return response.get('reset_guard', {'state': 'ready'})
 
     def start_episode(self, env_id: str) -> dict:
         """Read the fresh initial observation without running termination checks."""
         self._last_info = None
         response = self._call_operation("start_episode", {"env_id": env_id})
+        guard = response.get('reset_guard', {'state': 'ready'})
+        if guard['state'] != 'ready':
+            # Outside _call_operation: preserve the connection and environment.
+            raise EpisodeStartCancelled(guard)
         return response["observation"]
 
     def discard_last_episode(self, env_id: str):
@@ -338,7 +344,7 @@ class EnvClientWrapper:
             raise ValueError("Deferred reset requires recover=False")
         if self.env_id is None:
             self.env_id, self.task_description = self.client.create_env(self.env_creation_request)
-        self.client.reset_only(self.env_id)
+        return self.client.reset_only(self.env_id)
 
     def start_episode(self):
         if self.recover or self.env_id is None:

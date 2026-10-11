@@ -27,7 +27,7 @@ def keyboard():
 
 
 def display(session, episodes):
-    lines = ['Policy evaluation | Space: start when ALL ready | r/t: reset READY robot0/1 | q: quit',
+    lines = ['Policy evaluation | 0/1: start robot | Space: start READY robots | r/t: reset READY/BLOCKED robot0/1 | q: quit',
              'D/F: discard active / undo last READY episode, robot0/1']
     for robot, state in session.snapshot().items():
         last = '-' if state['last'] is None else ('SUCCESS' if state['last'] else 'FAIL')
@@ -44,7 +44,7 @@ def drive(session, episodes, records, fd):
     session.prepare()
     try:
         while True:
-            ready = session.poll()
+            session.poll()
             records.drain(session.results)
             display(session, episodes)
             states = session.snapshot()
@@ -59,8 +59,9 @@ def drive(session, episodes, records, fd):
                 session.discard(0 if b'd' in key.lower() else 1)
             elif b'r' in key or b't' in key:
                 session.reset_ready(0 if b'r' in key else 1)
-            elif b' ' in key and ready:
-                selected = [r for r,s in states.items() if s['episodes'] < episodes]
+            elif b' ' in key or key in (b'0', b'1'):
+                selected = [r for r,s in states.items() if s['status'] == 'ready'
+                            and s['episodes'] < episodes and (b' ' in key or str(r).encode() == key)]
                 session.start({r:states[r]['episodes']+1 for r in selected}, selected)
     finally:
         session.close()

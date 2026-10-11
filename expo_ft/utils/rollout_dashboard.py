@@ -10,6 +10,7 @@ import time
 import tty
 
 from expo_ft.env.rollout_timing import RolloutMetrics, format_rollout_metrics
+from expo_ft.env.reset_guard import guard_notice
 
 
 class RolloutProgress:
@@ -77,9 +78,17 @@ class RolloutDashboard:
         with self.condition:
             self.states[robot].update(status="resetting", started=None)
 
-    def reset_done(self, robot):
+    def reset_done(self, robot, result=None):
         with self.condition:
-            self.states[robot]["status"] = "waiting policy"
+            result = result or {'state': 'ready'}
+            self.states[robot].update(status='blocked' if result['state'] == 'blocked' else 'waiting policy',
+                                      notice=guard_notice(result))
+
+    def start_cancelled(self, robot, result):
+        with self.condition:
+            self.states[robot].update(status='blocked' if result['state'] == 'blocked' else 'ready',
+                                      steps=0, started=None, notice=guard_notice(result))
+            self.condition.notify_all()
 
     def ready(self, round_id, policy):
         with self.condition:
@@ -89,7 +98,8 @@ class RolloutDashboard:
             self.round, self.policy = round_id + 1, policy
             self.phase = "Rollout"
             for state in self.states:
-                state.update(status="ready", steps=0, seconds=0., started=None, human=0)
+                state.update(status='blocked' if state['status'] == 'blocked' else 'ready',
+                             steps=0, seconds=0., started=None, human=0)
             for rate in self.metrics:
                 rate.reset()
             self.condition.notify_all()
@@ -103,11 +113,12 @@ class RolloutDashboard:
                 self.quit_requested = True
             elif key in (b"r", b"t"):
                 robot = 0 if key == b"r" else 1
-                if self.mode == "manual" and robot < len(self.states) and self.states[robot]["status"] == "ready":
+                if (robot < len(self.states) and (self.states[robot]['status'] == 'blocked'
+                        or (self.mode == 'manual' and self.states[robot]['status'] == 'ready'))):
                     self.states[robot]["status"] = "resetting"
                     self.message = f"Reset robot {robot}; press start after READY"
                 else:
-                    self.message = "Reset ignored: requires a READY robot in manual mode"
+                    self.message = "Reset ignored: requires a BLOCKED robot or manual READY robot"
             elif key in (b"0", b"1", b" "):
                 robots = range(len(self.states)) if key == b" " else [int(key)]
                 started = []
@@ -133,7 +144,7 @@ class RolloutDashboard:
             try:
                 if reset is None:
                     raise RuntimeError("Manual reset callback is unavailable")
-                reset()
+                result = reset() or {'state': 'ready'}
             except BaseException:
                 with self.condition:
                     self.states[robot]["status"] = "error"
@@ -141,7 +152,8 @@ class RolloutDashboard:
             with self.condition:
                 if stopped.is_set() or self.quit_requested:
                     return False
-                self.states[robot]["status"] = "ready"
+                self.states[robot].update(status='blocked' if result['state'] == 'blocked' else 'ready',
+                                          notice=guard_notice(result))
                 self.condition.notify_all()
         return False
 
@@ -166,7 +178,7 @@ class RolloutDashboard:
         with self.condition:
             rows = [f"Online FT | {self.mode.upper()} | Round {self.round} | Policy {self.policy} | {self.phase}",
                     f"Total transitions: {self.total_transitions:,} (online replay; excludes demos and handoff polls)",
-                    "0/1: start robot  Space: start READY robots  r/t: reset robot0/1 (manual READY)  m: auto/manual  q: stop",
+                    "0/1: start robot  Space: start READY robots  r/t: reset robot0/1 (manual READY or BLOCKED)  m: auto/manual  q: stop",
                     "Robot  Status          Step     Episodes   Success       Last       Seconds  Human  Transitions"]
             for robot, state in enumerate(self.states):
                 count = state["completed"]
@@ -177,6 +189,8 @@ class RolloutDashboard:
                             f"  {count:>4}     {state['successes']:>3} ({rate:>4.0%})"
                             f"  {state['last']:<9} {seconds:>6.1f}s  {state['human']:>4}  {state['transitions']:>8,}")
                 rows.append('       ' + format_rollout_metrics(metrics))
+                if state.get('notice'):
+                    rows.append('       ' + state['notice'])
             rows.append(self.message)
         if self.lines:
             print(f"\033[{self.lines}F", end="")

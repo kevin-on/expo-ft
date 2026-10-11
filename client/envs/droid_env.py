@@ -34,6 +34,7 @@ class DroidEnv(RobotEnv):
         ignore_auto_reset = False,
         bounds = None,
         reset_joints = None,
+        reset_joint_tolerance_rad = 0.1,
         reset_random = False,
         randomize_low = None,
         randomize_high = None,
@@ -55,6 +56,9 @@ class DroidEnv(RobotEnv):
     ):
         if video_encoder_threads < 1:
             raise ValueError("video_encoder_threads must be positive")
+        self.reset_joint_tolerance_rad = float(reset_joint_tolerance_rad)
+        if not np.isfinite(self.reset_joint_tolerance_rad) or self.reset_joint_tolerance_rad <= 0:
+            raise ValueError('reset_joint_tolerance_rad must be finite and positive')
         self.video_encoder_threads = video_encoder_threads
         robot_kwargs = {key: kwargs[key] for key in (
             "robot_server_ip", "robot_server_port", "launch_controller", "camera_serials",
@@ -150,6 +154,10 @@ class DroidEnv(RobotEnv):
             self.camera_reader.require_fresh(time.time_ns()/1e6)
         # Deferred rollout reads its first camera frame only after learner updates.
         observation = self.get_observation() if return_observation else None
+        if getattr(self, '_deferred_reset_guard', False):
+            # Deferred RPCs perform the authoritative fresh-joint check and
+            # return a robot-local blocked result if telemetry is unavailable.
+            return observation
         logger = logging.getLogger(__name__)
         try:
             actual = np.asarray(self.prev_obs["robot_state"]["joint_positions"]
@@ -489,6 +497,12 @@ class PickBlocksEnv(DroidEnv):
             # Keep holding the cube while homing. Read that pose to retain reset Z
             # and orientation, then send an absolute target through the existing RPC.
             self._robot.update_joints(self.reset_joints, velocity=False, blocking=True)
+            if getattr(self, '_deferred_reset_guard', False):
+                from client.real_utils.reset_guard import verify_joint_home
+                from expo_ft.env.reset_guard import EpisodeStartCancelled
+                guard = verify_joint_home(self)
+                if guard['state'] == 'blocked':
+                    raise EpisodeStartCancelled(guard)
             target = np.asarray(self._robot.get_ee_pose(), dtype=np.float64).copy()
             if target.shape != (6,) or not np.isfinite(target).all():
                 raise ValueError("Drop requires a finite six-value reset pose")

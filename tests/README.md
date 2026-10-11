@@ -40,6 +40,21 @@ The full remote eval suite requires an interpreter with Linux `fcntl.F_ADD_SEALS
 and `F_SEAL_*` support; the WS client interpreter currently lacks these constants.
 Run its RAM transport/persistence tests in the matching compute runtime.
 
+Reset-guard checks use fake joints, loopback WebSockets, and in-memory robots:
+
+```bash
+PYTHONPATH="$PWD:$PWD/tests" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  PYTHONDONTWRITEBYTECODE=1 client/.venv/bin/python -m unittest \
+  client.tests.test_reset_guard client.tests.test_pick_reset \
+  tests.test_reset_guard_flow tests.test_robot_eval \
+  tests.test_rollout_dashboard_isolated tests.test_split_reset_overlap_isolated
+```
+
+These cover the configured joint tolerance, one joint-only retry, blocked
+telemetry, connection preservation, explicit reset recovery, manual/auto start
+gates, and peer progress when one start is cancelled. They never construct a real
+robot environment or open a camera/HID device.
+
 `cpu/test_robot_round.py` checks handoff exclusion, including terminal
 handoffs, without dropping intentional zero actions. `distributed/test_runner.py`
 checks old/new checkpoint progress restore and handoff transport/replay cursors.

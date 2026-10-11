@@ -18,6 +18,7 @@ import threading
 import time
 from types import SimpleNamespace as NS
 import unittest
+from expo_ft.env.reset_guard import EpisodeStartCancelled
 
 ROOT = Path(__file__).resolve().parents[1]
 timing_helpers = runpy.run_path(str(ROOT / 'expo_ft/env/rollout_timing.py'))
@@ -83,6 +84,7 @@ class SplitOverlapTests(unittest.TestCase):
                 pass
         ns = dict(deque=deque, Future=Future, ThreadPoolExecutor=ThreadPoolExecutor, deepcopy=deepcopy,
                   queue=queue, threading=threading, time=time, np=NS(asarray=lambda x: x),
+                  EpisodeStartCancelled=EpisodeStartCancelled,
                   step_timing=timing_helpers['step_timing'], log_step_timing=timing_helpers['log_step_timing'],
                   model_inputs=lambda obs: obs,
                   physical_action=lambda action, mirror: [-a for a in action] if mirror else action)

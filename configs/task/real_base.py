@@ -13,6 +13,7 @@ def get_config():
     # Cartesian workspace bounds and nominal joint reset pose; override per task.
     config.bounds = None
     config.reset_joints = None
+    config.reset_joint_tolerance_rad = 0.1
     
     # Robot initial position randomization around reset_joints.
     config.reset_random = False
@@ -40,4 +41,3 @@ def get_config():
     config.edit_action_xyzg = False
 
     return config
-

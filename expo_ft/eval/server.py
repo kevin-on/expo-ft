@@ -263,7 +263,7 @@ def lines(session, worker, episodes):
                           f"   {state['successes']}/{state['episodes']} ({rate})   last {last}")
             result.append('       ' + format_rollout_metrics(state))
             if state.get('notice'): result.append('       ' + state['notice'])
-        result += ['','[0/1] Start robot  [Space] Start both  [r/t] Reset READY robot 0/1',
+        result += ['','[0/1] Start robot  [Space] Start READY robots  [r/t] Reset READY/BLOCKED robot 0/1',
                    '[D/F] Discard active / undo last READY episode, robot 0/1  [Esc] End eval']
     else:
         gpu = 'Starting eval' if s['mode']=='eval' else 'GPU released'

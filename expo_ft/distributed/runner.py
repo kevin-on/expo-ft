@@ -330,9 +330,9 @@ def run_inference(flags, agent=None, env_factory=None, *, channel=None,
     def reset_robot(robot, env):
         if dashboard is not None:
             dashboard.resetting(robot)
-        env.reset_only()
+        result = env.reset_only()
         if dashboard is not None:
-            dashboard.reset_done(robot)
+            dashboard.reset_done(robot, result)
 
     def begin_resets():
         check_session()
@@ -438,7 +438,8 @@ def run_inference(flags, agent=None, env_factory=None, *, channel=None,
                           mirror_robot=mirror_robot, on_transition=transition, on_episode_end=end,
                           check_session=check_session, reset_done=True, canonical_frame=True, mark_handoff=True,
                           round_id=round_id,
-                          **({'wait_for_start': wait_for_start} if dashboard is not None else {}))
+                          **({'wait_for_start': wait_for_start,
+                              'on_start_cancel': dashboard.start_cancelled} if dashboard is not None else {}))
             if dashboard is not None:
                 dashboard.set_phase('Round complete; waiting for learner / replay')
             channel.send('round_finished', key(session, round_id), {

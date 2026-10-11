@@ -664,6 +664,32 @@ as server preflight. Enumeration/hardware checks require appropriate authorizati
 The current robot0 wrist setting is 720p/15fps/no crop; side is 1080p/15fps.
 Future run requirements take precedence over this dated example.
 
+Deferred online/eval starts verify fresh physical joint telemetry against each
+robot's `reset_joints`, both after `reset_only` and immediately before the first
+camera observation/inference. `reset_joint_tolerance_rad` defaults to `0.1` in
+`configs/task/real_base.py` and can be overridden in the robot JSON. Equality is
+accepted; a larger maximum absolute joint error triggers exactly one joint-home
+retry. The retry does not run the success-drop hook, move-up, or a gripper command.
+For the bounds success-drop reset, the initial home is also verified before
+reading reset Z/orientation or sending the drop target.
+
+If a start needed that retry, the start is cancelled without an episode, frame,
+or replay transition. Manual mode returns that robot to READY and requires a new
+start key; auto mode rechecks the recovered pose and proceeds. A repeated error
+or invalid/unavailable joint telemetry leaves only that robot BLOCKED, preserving
+the client connection. Start keys do not retry a BLOCKED robot. Use `r`/`t` to
+explicitly reset it; this also works for BLOCKED robots in auto mode. The other
+robot can start and finish independently. Online rounds still wait for both
+robots before learner updates; a headless auto run without a dashboard reports a
+blocked round after the healthy peer finishes. Direct and receiver eval show the
+same notice and permit starting the remaining READY robot.
+
+The guard requires fixed joint-home resets (`reset_random=False`). Legacy
+`reset` RPCs retain their existing behavior; the guard applies to the deferred
+`reset_only` / `start_episode` protocol. Logs include `RESET_GUARD` with target,
+fresh joints, maximum error, tolerance, and retry outcome. Mock tests validate
+control flow; physical reset timing and motion still require an authorized run.
+
 When authorized to start **robot0** (otherwise leave this typed, without Enter):
 
 ```bash

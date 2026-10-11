@@ -10,11 +10,13 @@ import numpy as np
 
 from expo_ft.env.model_frame import model_inputs
 from expo_ft.env.rollout_timing import step_timing, log_step_timing
+from expo_ft.env.reset_guard import EpisodeStartCancelled
 
 
 def collect_round(envs, sample_actions, replan_steps, control_hz, mirror_robot=None,
                   on_transition=None, on_episode_end=None, check_session=None, *, reset_done=False,
-                  wait_for_start=None, canonical_frame=False, mark_handoff=False, round_id=None):
+                  wait_for_start=None, canonical_frame=False, mark_handoff=False, round_id=None,
+                  on_start_cancel=None):
     """Return episodes in robot order. No reset or inference survives this barrier.
 
     Workers perform RPCs concurrently and submit inference requests to one queue.
@@ -46,11 +48,25 @@ def collect_round(envs, sample_actions, replan_steps, control_hz, mirror_robot=N
         if stopped.is_set():
             return None
         canonical = canonical_frame or mirror_robot is not None
-        if wait_for_start is not None and not wait_for_start(index, stopped):
+        while not stopped.is_set():
+            if wait_for_start is not None and not wait_for_start(index, stopped):
+                return None
+            if stopped.is_set():
+                return None
+            try:
+                observation = env.start_episode() if reset_done else env.reset()
+                break
+            except EpisodeStartCancelled as exc:
+                if on_start_cancel is not None:
+                    on_start_cancel(index, exc.result)
+                elif exc.result['state'] == 'blocked':
+                    # Headless auto cannot request an explicit reset. Let the
+                    # healthy peer complete before surfacing this round error.
+                    return exc
+                # A UI re-arms this robot's manual start gate. Headless auto
+                # rechecks a recovered pose immediately, without a second reset.
+        else:
             return None
-        if stopped.is_set():
-            return None
-        observation = env.start_episode() if reset_done else env.reset()
         observed = time.monotonic()
         policy_observed = None
         if canonical:
@@ -134,7 +150,11 @@ def collect_round(envs, sample_actions, replan_steps, control_hz, mirror_robot=N
                 check(force=True)  # sampling/JIT may have blocked since the last check
                 response.set_result(actions)
             check(force=True)
-            return [episode.result() for episode in episodes]
+            results = [episode.result() for episode in episodes]
+            for result in results:
+                if isinstance(result, EpisodeStartCancelled):
+                    raise result
+            return results
         except BaseException:
             stopped.set()
             for env in envs:

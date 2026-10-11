@@ -11,6 +11,7 @@ from expo_ft.env.robot_eval import RobotEvaluation
 from expo_ft.env.rollout_timing import RolloutMetrics
 from expo_ft.env.sft_eval import validate_eval_task
 from expo_ft.env.eval_records import EvaluationLog
+from expo_ft.env.reset_guard import EpisodeStartCancelled
 
 
 def observation():
@@ -39,6 +40,59 @@ def wait_for(test):
 
 
 class EvalTest(unittest.TestCase):
+    def test_reset_guard_cancels_one_start_without_stranding_peer_barrier(self):
+        for outcome in ('recovered', 'blocked'):
+            with self.subTest(outcome=outcome):
+                class GuardedEnv(Env):
+                    cancelled = False
+                    def start_episode(self):
+                        if not self.cancelled:
+                            self.cancelled = True
+                            raise EpisodeStartCancelled(dict(state=outcome))
+                        return super().start_episode()
+                envs = {0: GuardedEnv(1), 1: Env(1)}
+                session = RobotEvaluation(envs, lambda _: np.zeros((1,7)),
+                    replan_steps=1, control_hz=1000, max_steps=1)
+                try:
+                    session.prepare(); wait_for(session.poll)
+                    self.assertTrue(session.start(1))
+                    wait_for(lambda: all(f.done() for f in session.pending))
+                    session.poll()
+                    self.assertEqual(session.snapshot()[0]['status'], 'blocked' if outcome=='blocked' else 'ready')
+                    self.assertEqual(session.snapshot()[0]['episodes'], 0)
+                    self.assertFalse(envs[0].steps)
+                    self.assertEqual(len(envs[1].steps), 1)
+                    self.assertEqual(session.results.get_nowait()['robot'], 1)
+                    self.assertTrue(session.results.empty())
+                    self.assertFalse(session.stop.is_set())
+                    if outcome == 'blocked':
+                        self.assertFalse(session.start({0:1}, [0]))
+                        self.assertTrue(session.reset_ready(0)); wait_for(session.poll)
+                    self.assertTrue(session.start({0:1}, [0])); wait_for(session.poll)
+                    self.assertEqual(session.results.get_nowait()['episode'], 1)
+                finally:
+                    session.close()
+
+    def test_blocked_initial_reset_does_not_prevent_healthy_robot_start(self):
+        class GuardedEnv(Env):
+            def reset_only(self):
+                super().reset_only()
+                return dict(state='blocked' if self.resets == 1 else 'ready')
+        envs = {0: GuardedEnv(1), 1: Env(1)}
+        session = RobotEvaluation(envs, lambda _: np.zeros((1,7)),
+            replan_steps=1, control_hz=1000, max_steps=1)
+        try:
+            session.prepare(); wait_for(lambda: all(f.done() for f in session.pending))
+            self.assertFalse(session.poll())
+            self.assertEqual(session.snapshot()[0]['status'], 'blocked')
+            self.assertTrue(session.start(1))
+            wait_for(lambda: session.by_robot[1].done())
+            self.assertFalse(envs[0].steps)
+            self.assertEqual(len(envs[1].steps), 1)
+            self.assertTrue(session.reset_ready(0)); wait_for(session.poll)
+        finally:
+            session.close()
+
     def test_ready_undo_waits_for_video_then_rewrites_results_and_restores_counts(self):
         class SavingEnv(Env):
             saved = False
