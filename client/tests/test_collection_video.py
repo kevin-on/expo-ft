@@ -15,7 +15,7 @@ class CollectionVideoTests(unittest.TestCase):
         env, controller, hdf5, video = Mock(), Mock(), Mock(), Mock()
         hdf5.attrs = {}
         env.side_camera_id = 'side_right'
-        env.control_hz = 10
+        env.control_hz = 12.5
         # Deliberately different pixels from the saved observation to detect upscaling.
         full = np.full((1080,1920,3), [10,20,30], np.uint8)
         raw = {'image': {'side_left': full}, 'timestamp': {}}
@@ -42,6 +42,7 @@ class CollectionVideoTests(unittest.TestCase):
         self.assertEqual(collect.FLAGS["video_save_width"].default, 320)
         self.assertEqual(collect.FLAGS["video_save_height"].default, 180)
         self.assertEqual(get_writer.call_args.kwargs['macro_block_size'],1)
+        self.assertEqual(get_writer.call_args.kwargs['fps'], env.control_hz)
         video.close.assert_called_once()
 
 

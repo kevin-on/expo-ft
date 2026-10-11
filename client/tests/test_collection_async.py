@@ -33,7 +33,7 @@ class AsyncCollectionTests(unittest.TestCase):
              patch.object(collect, 'collection_observation', side_effect=transform), \
              patch.object(collect.imageio, 'get_writer', return_value=video):
             path = str(Path(tmp) / 'traj.hdf5')
-            recorder = collect.CollectionRecorder(None, path, str(Path(tmp) / 'images'),
+            recorder = collect.CollectionRecorder(SimpleNamespace(control_hz=10), path, str(Path(tmp) / 'images'),
                                                    True, (4, 2), max_pending=2)
             obs = {'image': {'wrist': np.zeros((2, 4, 3), dtype=np.uint8)},
                    'robot_state': {'cartesian_position': np.zeros(6)}}
@@ -87,7 +87,7 @@ class AsyncCollectionTests(unittest.TestCase):
              patch.object(collect, 'write_dict_to_hdf5', side_effect=OSError('disk full')), \
              patch.object(collect.imageio, 'get_writer', return_value=video), \
              patch.object(collect.os, 'makedirs'):
-            recorder = collect.CollectionRecorder(None, '/unused/traj.hdf5', '/unused/images', True, (4, 2))
+            recorder = collect.CollectionRecorder(SimpleNamespace(control_hz=10), '/unused/traj.hdf5', '/unused/images', True, (4, 2))
             recorder.submit({}, {})
             try:
                 with self.assertRaisesRegex(OSError, 'disk full'):

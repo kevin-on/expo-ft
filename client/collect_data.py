@@ -201,7 +201,7 @@ class CollectionRecorder:
                     if isinstance(val, np.ndarray) and val.ndim == 3 and val.shape[-1] == 3:
                         self.videos[key] = imageio.get_writer(
                             os.path.join(self.video_dir, f"{key}.mp4"),
-                            fps=30, format="ffmpeg", codec="libx264", macro_block_size=1,
+                            fps=self.env.control_hz, format="ffmpeg", codec="libx264", macro_block_size=1,
                             output_params=["-preset", "ultrafast", "-crf", "28",
                                            "-threads", str(self.video_encoder_threads)],
                         )

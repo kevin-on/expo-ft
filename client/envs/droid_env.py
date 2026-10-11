@@ -113,7 +113,8 @@ class DroidEnv(RobotEnv):
         self._last_episode_video = None
         self._video_writer = (
             EpisodeVideoWriter(
-                partial(save_episode_video_to_disk, encoder_threads=self.video_encoder_threads),
+                partial(save_episode_video_to_disk, fps=self.control_hz,
+                        encoder_threads=self.video_encoder_threads),
                 _prepare_video_frame,
             ) if async_video and video_dir else None
         )
@@ -197,6 +198,7 @@ class DroidEnv(RobotEnv):
                 else:
                     for prefix, frames in videos:
                         path = save_episode_video_to_disk(frames, self.video_dir, self._ep_count, prefix=prefix,
+                                                          fps=self.control_hz,
                                                           encoder_threads=self.video_encoder_threads)
                         if path is not None:
                             paths.append(path)

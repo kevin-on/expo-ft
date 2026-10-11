@@ -24,7 +24,7 @@ class BlankCameraTests(unittest.TestCase):
         self.config = dict(camera_serials=['side', 'wrist'], wrist_camera_serial='wrist',
                            side_camera_id='side_left', wrist_camera_id='wrist_left',
                            image_size=(180, 320), language_instruction='test',
-                           launch_controller=False)
+                           launch_controller=False, control_hz=12.5)
 
     def test_async_video_defers_preparation_and_preserves_frames_across_episodes(self):
         preparing, release = threading.Event(), threading.Event()
@@ -33,7 +33,8 @@ class BlankCameraTests(unittest.TestCase):
             preparing.set()
             if not release.wait(2): raise RuntimeError('test preparation blocked')
             return _prepare_video_frame(prefix, frame)
-        def save(frames, directory, episode, *, prefix, encoder_threads=2):
+        def save(frames, directory, episode, *, prefix, fps, encoder_threads=2):
+            self.assertEqual(fps, self.config['control_hz'])
             saved[(episode, prefix)] = [frame.copy() for frame in frames]
         with patch('client.envs.droid_env._prepare_video_frame', side_effect=prepare), \
              patch('client.envs.droid_env.save_episode_video_to_disk', side_effect=save):
@@ -90,6 +91,7 @@ class BlankCameraTests(unittest.TestCase):
             self.assertEqual([c.kwargs['prefix'] for c in save.call_args_list], ['side', 'wrist'])
             for call, original in zip(save.call_args_list, (side, wrist)):
                 self.assertEqual(call.args[2], 0)
+                self.assertEqual(call.kwargs['fps'], self.config['control_hz'])
                 np.testing.assert_array_equal(call.args[0][0], original[:, :, ::-1])
         finally:
             env.close()

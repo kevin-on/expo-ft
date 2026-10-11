@@ -33,6 +33,7 @@ def terminal_env(writer):
     env.detect = lambda obs: (False, False)
     env.video_dir = "unused"
     env.video_encoder_threads = 2
+    env.control_hz = 12.5
     env._video_frames = {view: [object()] for view in ("side", "wrist", "record")}
     env._ep_count = 3
     env._video_writer = writer
@@ -130,6 +131,7 @@ class AsyncVideoTests(unittest.TestCase):
             env.get_info_for_step()
         self.assertEqual(len(saves), 3)
         self.assertEqual([kwargs["prefix"] for _, kwargs in saves], ["side", "wrist", "record"])
+        self.assertEqual([kwargs["fps"] for _, kwargs in saves], [env.control_hz] * 3)
 
     def test_backlog_is_bounded_and_close_drains(self):
         started, release, submitted, closing, closed = (threading.Event() for _ in range(5))
