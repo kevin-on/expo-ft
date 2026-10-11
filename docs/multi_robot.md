@@ -161,6 +161,15 @@ Cartesian bounds during two-robot teleop. Bounds are XYZ meters in each physical
 base frame; reset joints are radians. Bounds do not constrain reset trajectories
 or implement collision checking. Teleop does not require cameras.
 
+Pick uses `success_reset_mode="bounds"`: only the reset after a successful episode
+drops the cube, once. It first homes with the gripper unchanged, then samples XY
+uniformly from the middle 50% of each robot JSON's physical bounds, preserving
+the reset pose's Z and orientation. It releases, performs the existing lift, and
+homes again. Startup, failed episodes and repeated READY resets do not randomize
+the drop. `reset(allow_success_drop=False)` consumes a pending success without
+dropping, for stop/drain callers. Dynamic pick explicitly uses `"offset"` to keep
+its configured minimum/maximum XY offsets and drop-height offset after success.
+
 Collection uses the same robot JSONs:
 
 

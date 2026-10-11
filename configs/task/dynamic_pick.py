@@ -31,6 +31,7 @@ def get_config():
 
     # Re-randomize the drop pose after each success: |offset| drawn in [min, max] per axis with
     # a random sign, and released 8 cm below the reset pose so the cube is not dropped from height.
+    config.success_reset_mode = "offset"
     config.success_reset_randomize_magnitude = 0.055
     config.success_reset_randomize_min_magnitude = 0.02
     config.success_reset_drop_height_offset = -0.08

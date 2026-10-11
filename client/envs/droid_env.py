@@ -137,8 +137,12 @@ class DroidEnv(RobotEnv):
         images, intrinsics = prepare_images(raw, ids, self.camera_crops, self.camera_resolutions, self.image_size)
         return dict(data, prepared_images=images, prepared_intrinsics=intrinsics)
 
-    def reset(self, *, return_observation=True):
+    def reset(self, *, return_observation=True, allow_success_drop=True):
+        if not allow_success_drop:
+            # Stop/drain resets must consume the previous result without dropping.
+            self.done, self.success = False, False
         self._before_reset()
+        self.done, self.success, self.reward, self.info = False, False, 0, {}
         self._steps_since_reset = 0
         self._video_frames = {"side": [], "wrist": [], "record": []}
         super().reset(randomize=self.reset_random)
@@ -409,6 +413,7 @@ class PickBlocksEnv(DroidEnv):
         self,
         move_up_steps=2,
         move_up_velocity=1,
+        success_reset_mode="offset",
         success_reset_randomize_magnitude=0.02,
         success_reset_randomize_min_magnitude=0.0,
         success_reset_drop_height_offset=0.0,
@@ -423,6 +428,17 @@ class PickBlocksEnv(DroidEnv):
         release_unused_cameras=True,
         **kwargs,
     ):
+        if success_reset_mode not in ("bounds", "offset"):
+            raise ValueError("success_reset_mode must be 'bounds' or 'offset'")
+        self.success_reset_mode = success_reset_mode
+        if success_reset_mode == "bounds":
+            bounds = np.asarray(kwargs.get("bounds"), dtype=np.float64)
+            if (bounds.shape != (3, 2) or not np.isfinite(bounds).all()
+                    or np.any(bounds[:, 0] >= bounds[:, 1])):
+                raise ValueError("Bounds drop requires finite, increasing XYZ bounds")
+            # Middle half of each physical-base XY interval, before model mirroring.
+            margin = (bounds[:2, 1] - bounds[:2, 0]) * .25
+            self._success_drop_xy_bounds = bounds[:2] + np.column_stack((margin, -margin))
         # Set before super().__init__, which may read cameras.
         self._recorder = None
         self._recording_pending = False
@@ -457,26 +473,42 @@ class PickBlocksEnv(DroidEnv):
                                          encoder_threads=self.video_encoder_threads)
 
     def _before_reset(self):
+        drop = self.done and self.success
+        # Consume the result before any RPC: a failed reset or repeated READY reset
+        # must never replay a previous successful episode's drop.
+        self.done, self.success = False, False
         if self.pick_detector is not None:
             self.pick_detector.reset_sequence()
         if self._recorder is not None:
             self._recorder.stop()  # close out the clip of the episode that just ended
             self._recording_pending = True
         self._held_after_done = False
-        # Success: go to reset position with random x/y offset via cartesian_noise (non-blocking).
-        # The magnitude is drawn in [min, max] with a random sign per axis, so a minimum can be
-        # required; the z offset lowers the drop height below reset_joints (negative = lower).
-        lo = self.success_reset_randomize_min_magnitude
-        hi = self.success_reset_randomize_magnitude
-        mags = np.random.uniform(lo, hi, size=2)
-        signs = np.random.choice([-1.0, 1.0], size=2)
-        cartesian_noise = np.array([
-            signs[0] * mags[0],
-            signs[1] * mags[1],
-            self.success_reset_drop_height_offset, 0.0, 0.0, 0.0,
-        ], dtype=np.float64)
-        self._robot.update_joints(self.reset_joints, velocity=False, blocking=True, cartesian_noise=cartesian_noise)
-        print("reset with random x/y offset (and z drop offset): ", cartesian_noise)
+        if not drop:
+            return
+        if self.success_reset_mode == "bounds":
+            # Keep holding the cube while homing. Read that pose to retain reset Z
+            # and orientation, then send an absolute target through the existing RPC.
+            self._robot.update_joints(self.reset_joints, velocity=False, blocking=True)
+            target = np.asarray(self._robot.get_ee_pose(), dtype=np.float64).copy()
+            if target.shape != (6,) or not np.isfinite(target).all():
+                raise ValueError("Drop requires a finite six-value reset pose")
+            target[:2] = np.random.uniform(self._success_drop_xy_bounds[:, 0],
+                                           self._success_drop_xy_bounds[:, 1])
+            self._robot.update_pose(target, velocity=False, blocking=True)
+            print("success drop target in physical base frame: ", target)
+        else:
+            # Legacy dynamic-pick offsets retain their minimum magnitude and Z offset.
+            lo = self.success_reset_randomize_min_magnitude
+            hi = self.success_reset_randomize_magnitude
+            mags = np.random.uniform(lo, hi, size=2)
+            signs = np.random.choice([-1.0, 1.0], size=2)
+            cartesian_noise = np.array([
+                signs[0] * mags[0], signs[1] * mags[1],
+                self.success_reset_drop_height_offset, 0.0, 0.0, 0.0,
+            ], dtype=np.float64)
+            self._robot.update_joints(self.reset_joints, velocity=False, blocking=True,
+                                      cartesian_noise=cartesian_noise)
+            print("success drop with random x/y offset (and z drop offset): ", cartesian_noise)
 
         # open gripper
         self._robot.update_gripper(0, velocity=False, blocking=True)
