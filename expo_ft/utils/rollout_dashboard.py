@@ -48,7 +48,8 @@ class RolloutDashboard:
         self.message = ""
         self.total_transitions = 0
         self.states = [dict(status="connecting", steps=0, completed=0, successes=0,
-                            last="-", transitions=0, seconds=0., started=None, human=0) for _ in range(num_robot)]
+                            last="-", transitions=0, seconds=0., started=None, human=0,
+                            attempt_transitions=0) for _ in range(num_robot)]
         self.metrics = [RolloutMetrics() for _ in range(num_robot)]
         self.fd = None
         self.thread = None
@@ -99,7 +100,7 @@ class RolloutDashboard:
             self.phase = "Rollout"
             for state in self.states:
                 state.update(status='blocked' if state['status'] == 'blocked' else 'ready',
-                             steps=0, seconds=0., started=None, human=0)
+                             steps=0, seconds=0., started=None, human=0, attempt_transitions=0)
             for rate in self.metrics:
                 rate.reset()
             self.condition.notify_all()
@@ -111,6 +112,14 @@ class RolloutDashboard:
                 self.message = f"Mode: {self.mode}; running episodes continue"
             elif key == b"q":
                 self.quit_requested = True
+            elif key.lower() in (b'd', b'f'):
+                robot = 0 if key.lower() == b'd' else 1
+                if (robot < len(self.states) and self.states[robot]['status'] in
+                        ('starting', 'running', 'human')):
+                    self.states[robot]['status'] = 'discarding'
+                    self.message = f'Discard robot {robot}: stop actions, release stream, then reset'
+                else:
+                    self.message = 'Discard ignored: requires an active episode'
             elif key in (b"r", b"t"):
                 robot = 0 if key == b"r" else 1
                 if (robot < len(self.states) and (self.states[robot]['status'] == 'blocked'
@@ -133,8 +142,10 @@ class RolloutDashboard:
         while not stopped.is_set() and not self.quit_requested:
             with self.condition:
                 state = self.states[robot]
+                if state['status'] == 'discarding':
+                    return True  # Let the collector discard even before its first observation.
                 if state["status"] == "starting" or (state["status"] == "ready" and self.mode == "auto"):
-                    state.update(status="starting", started=time.monotonic())
+                    state.update(status="starting", started=time.monotonic(), notice='')
                     return True
                 if state["status"] != "resetting":
                     self.condition.wait(.1)
@@ -161,24 +172,51 @@ class RolloutDashboard:
         with self.condition:
             state = self.states[robot]
             self.metrics[robot].step(timing=timing)
-            state.update(status="human" if is_hil else "running", steps=steps)
+            state.update(status='discarding' if state['status'] == 'discarding'
+                         else ('human' if is_hil else 'running'), steps=steps)
             state["human"] += int(bool(is_hil))
             state['transitions'] += int(trainable)
+            state['attempt_transitions'] += int(trainable)
             self.total_transitions += int(trainable)
 
     def episode_done(self, robot, success):
         with self.condition:
             state = self.states[robot]
+            if state['status'] == 'discarding':
+                return False
             state["seconds"] = time.monotonic() - state["started"]
             state.update(status="done", last="success" if success else "failure", started=None)
             state["completed"] += 1
             state["successes"] += int(bool(success))
+            return True
+
+    def discard_requested(self, robot):
+        with self.condition:
+            return self.states[robot]['status'] == 'discarding'
+
+    def discard_started(self, robot):
+        with self.condition:
+            self.states[robot].update(status='discarding', notice='Waiting for discarded stream cleanup')
+
+    def discard_reset_done(self, robot, result=None):
+        with self.condition:
+            state = self.states[robot]
+            removed = state['attempt_transitions']
+            state['transitions'] -= removed
+            self.total_transitions -= removed
+            result = result or {'state': 'ready'}
+            state.update(status='blocked' if result['state'] == 'blocked' else 'ready',
+                         steps=0, human=0, seconds=0., started=None, attempt_transitions=0,
+                         notice=guard_notice(result) or 'Attempt discarded; ready for a new rollout')
+            self.metrics[robot].reset()
+            self.condition.notify_all()
 
     def draw(self):
         with self.condition:
             rows = [f"Online FT | {self.mode.upper()} | Round {self.round} | Policy {self.policy} | {self.phase}",
                     f"Total transitions: {self.total_transitions:,} (online replay; excludes demos and handoff polls)",
                     "0/1: start robot  Space: start READY robots  r/t: reset robot0/1 (manual READY or BLOCKED)  m: auto/manual  q: stop",
+                    "D/F: discard active episode for robot0/1 (no replay/update; reset then READY)",
                     "Robot  Status          Step     Episodes   Success       Last       Seconds  Human  Transitions"]
             for robot, state in enumerate(self.states):
                 count = state["completed"]

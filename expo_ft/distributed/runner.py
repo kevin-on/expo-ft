@@ -143,11 +143,11 @@ def run_learner(flags, agent, buffers, batch_processor, checkpoint_manager, chec
                     wandb.log({f'split/{k}': v for k, v in policy_metrics.items()}, step=step)
                 policy_started = None
             def receive():
-                episodes = receive_round(channel, session, round_id, version, flags.num_robot)
+                episodes, attempts = receive_round(channel, session, round_id, version, flags.num_robot)
                 finished = channel.receive('round_finished', key(session, round_id))
-                return episodes, finished
+                return episodes, attempts, finished
 
-            received_episodes, finished = group.call(receive)
+            received_episodes, accepted_attempts, finished = group.call(receive)
             if finished['version'] != version:
                 raise ValueError('round completion version mismatch')
             inference_rng = finished['inference_rng']
@@ -168,7 +168,7 @@ def run_learner(flags, agent, buffers, batch_processor, checkpoint_manager, chec
                 # checkpointing disabled, persistence is deliberately skipped.
                 for robot, (records, _) in enumerate(received_episodes):
                     for index in range(len(records)):
-                        channel.release('transition', key(session, round_id, robot, index))
+                        channel.release('transition', key(session, round_id, robot, accepted_attempts[robot], index))
                     channel.release('episode_end', key(session, round_id, robot))
                 channel.release('installed', key(session, round_id))
                 channel.release('round_finished', key(session, round_id))
@@ -419,19 +419,33 @@ def run_inference(flags, agent=None, env_factory=None, *, channel=None,
             resets = []
             if dashboard is not None:
                 dashboard.ready(admit.get('completed_rounds', round_id), version)
+            attempts = [0] * len(envs)
             def sample(observation):
                 nonlocal agent
                 actions, agent, _ = agent.sample_actions(observation)
                 return np.asarray(jax.device_get(actions))
             def transition(robot, step, record, timing):
-                channel.send('transition', key(session, round_id, robot, step), {'version': version, 'transition': record})
+                channel.send('transition', key(session, round_id, robot, attempts[robot], step),
+                             {'version': version, 'transition': record})
                 if dashboard is not None:
                     dashboard.step(robot, step + 1, record['is_hil'], trainable=not record.get('is_handoff', False),
                                    timing=timing)
             def end(robot, length, success):
-                channel.send('episode_end', key(session, round_id, robot), {'version': version, 'length': length, 'success': bool(success)})
-                if dashboard is not None:
-                    dashboard.episode_done(robot, success)
+                if dashboard is not None and dashboard.episode_done(robot, success) is False:
+                    return False
+                channel.send('episode_end', key(session, round_id, robot),
+                             {'version': version, 'attempt': attempts[robot], 'length': length, 'success': bool(success)})
+                return True
+            def discard(robot, length):
+                dashboard.discard_started(robot)
+                attempt_key = key(session, round_id, robot, attempts[robot])
+                boundary = dict(version=version, robot=robot, attempt=attempts[robot], length=length)
+                channel.send('episode_discard', attempt_key, boundary)
+                ack = channel.receive('discard_ack', attempt_key, check=check_session)
+                if ack != boundary:
+                    raise ValueError('discard acknowledgement does not match the attempt')
+                channel.release('discard_ack', attempt_key)
+                attempts[robot] += 1
             def wait_for_start(robot, stopped):
                 return dashboard.wait_for_start(robot, stopped, reset=envs[robot].reset_only)
             collect_round(envs, sample, flags.replan_steps, flags.config_task.control_hz,
@@ -439,7 +453,10 @@ def run_inference(flags, agent=None, env_factory=None, *, channel=None,
                           check_session=check_session, reset_done=True, canonical_frame=True, mark_handoff=True,
                           round_id=round_id,
                           **({'wait_for_start': wait_for_start,
-                              'on_start_cancel': dashboard.start_cancelled} if dashboard is not None else {}))
+                              'on_start_cancel': dashboard.start_cancelled,
+                              'discard_requested': dashboard.discard_requested,
+                              'on_discard': discard,
+                              'on_attempt_reset': dashboard.discard_reset_done} if dashboard is not None else {}))
             if dashboard is not None:
                 dashboard.set_phase('Round complete; waiting for learner / replay')
             channel.send('round_finished', key(session, round_id), {

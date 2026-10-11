@@ -25,14 +25,49 @@ def task_contract(flags, mirror_robot):
 
 
 def receive_round(channel, session, round_id, version, num_robot):
-    result = []
+    """Receive accepted episodes while draining discarded attempts in RAM.
+
+    Accepted payloads stay owned until round persistence. Waiting for one robot
+    also services discard boundaries from its peer, without a receiver thread.
+    """
+    result, attempts = [], [0] * num_robot
+    accepted = set()
+
+    def drain_discards():
+        while True:
+            message = channel.poll('episode_discard')
+            if message is None:
+                return
+            boundary_key, boundary = message
+            robot, attempt, length = (boundary.get(name) for name in ('robot', 'attempt', 'length'))
+            if (boundary.get('version') != version
+                    or type(robot) is not int or not 0 <= robot < num_robot
+                    or type(attempt) is not int or attempt != attempts[robot]
+                    or robot in accepted
+                    or type(length) is not int or not 0 <= length <= 100000
+                    or boundary_key != key(session, round_id, robot, attempt)):
+                raise ValueError('invalid discarded attempt boundary/version')
+            for step in range(length):
+                transition_key = key(session, round_id, robot, attempt, step)
+                # A small boundary may overtake image payloads. Complete receipt
+                # precedes release; shared transport and the peer keep running.
+                record = channel.receive('transition', transition_key)
+                if record['version'] != version:
+                    raise ValueError('mixed policy versions within a discarded attempt')
+                channel.release('transition', transition_key)
+            channel.send('discard_ack', boundary_key, boundary)
+            attempts[robot] += 1
+
     for robot in range(num_robot):
-        end = channel.receive('episode_end', key(session, round_id, robot))
-        if end['version'] != version or not isinstance(end['length'], int) or not 0 < end['length'] <= 100000:
+        end = channel.receive('episode_end', key(session, round_id, robot), check=drain_discards)
+        if (end['version'] != version or type(end['length']) is not int or not 0 < end['length'] <= 100000
+                or type(end.get('attempt')) is not int or end['attempt'] != attempts[robot]):
             raise ValueError('invalid episode boundary/version')
+        accepted.add(robot)
         records = []
         for step in range(end['length']):
-            message = channel.receive('transition', key(session, round_id, robot, step))
+            message = channel.receive('transition', key(session, round_id, robot, attempts[robot], step),
+                                      check=drain_discards)
             if message['version'] != version:
                 raise ValueError('mixed policy versions within a round')
             record = message['transition']
@@ -42,7 +77,7 @@ def receive_round(channel, session, round_id, version, num_robot):
                 raise ValueError('nonfinite executed action')
             records.append(record)
         result.append((records, bool(end['success'])))
-    return result
+    return result, attempts
 
 
 def training_round(episodes):

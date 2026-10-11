@@ -21,7 +21,8 @@ def terminal_env(writer):
     tree = ast.parse((ROOT / "client/envs/droid_env.py").read_text())
     klass = next(n for n in tree.body if getattr(n, "name", None) == "DroidEnv")
     klass.bases = []
-    klass.body = [n for n in klass.body if getattr(n, "name", None) in ("get_info_for_step", "discard_last_episode")]
+    klass.body = [n for n in klass.body if getattr(n, "name", None) in (
+        "get_info_for_step", "begin_episode", "discard_episode", "discard_last_episode")]
     saves = []
     ns = {"Path": Path, "success_detector_manual": lambda: None,
           "save_episode_video_to_disk": lambda *a, **kw: saves.append((a, kw))}
@@ -37,10 +38,83 @@ def terminal_env(writer):
     env._video_frames = {view: [object()] for view in ("side", "wrist", "record")}
     env._ep_count = 3
     env._video_writer = writer
+    env._active_episode = False
+    env._active_episode_video = None
+    env._last_episode_video = None
     return env, saves
 
 
 class AsyncVideoTests(unittest.TestCase):
+    def test_partial_attempt_discard_preserves_previous_completed_video(self):
+        with tempfile.TemporaryDirectory() as directory:
+            keep = Path(directory) / 'previous.mp4'; keep.write_bytes(b'previous')
+            env, saves = terminal_env(None)
+            completed = (None, [keep])
+            env._last_episode_video = completed
+            self.assertFalse(env.discard_episode())
+            env.begin_episode()
+            env.done, env.success = True, True
+            self.assertTrue(env.discard_episode())
+            self.assertFalse(env.discard_episode())
+            self.assertFalse(env.done or env.success)
+            self.assertEqual(env._video_frames, dict(side=[], wrist=[], record=[]))
+            self.assertIs(env._last_episode_video, completed)
+            self.assertEqual(env._ep_count, 3)
+            self.assertEqual(keep.read_bytes(), b'previous')
+            self.assertFalse(saves)
+
+    def test_terminal_race_discard_waits_for_encoder_then_removes_only_owned_files(self):
+        entered, release, discarded = (threading.Event() for _ in range(3))
+        failures = []
+        with tempfile.TemporaryDirectory() as directory:
+            keep = Path(directory) / 'previous.mp4'; keep.write_bytes(b'previous')
+            def save(frames, video_dir, episode, prefix):
+                path = Path(directory) / (prefix + '.mp4')
+                path.write_bytes(b'partial')
+                entered.set()
+                if not release.wait(3): raise TimeoutError('test encoder not released')
+                path.write_bytes(b'complete')
+                return path
+            writer = EpisodeVideoWriter(save)
+            env, _ = terminal_env(writer)
+            env.begin_episode()
+            def discard():
+                try:
+                    self.assertTrue(env.discard_episode())
+                    discarded.set()
+                except BaseException as exc:
+                    failures.append(exc)
+            thread = threading.Thread(target=discard)
+            try:
+                with redirect_stdout(io.StringIO()):
+                    env.get_info_for_step(manual_override='success')
+                    env.get_info_for_step(manual_override='success')
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(env._ep_count, 4)
+                thread.start()
+                self.assertFalse(discarded.wait(.05))
+                self.assertFalse(env.done or env.success)
+                release.set(); thread.join(2)
+                self.assertTrue(discarded.is_set())
+                self.assertEqual(failures, [])
+                self.assertEqual(env._ep_count, 3)
+                self.assertIsNone(env._last_episode_video)
+                self.assertEqual(list(Path(directory).iterdir()), [keep])
+                self.assertFalse(env.discard_episode())
+            finally:
+                release.set()
+                if thread.ident is not None: thread.join(2)
+                writer.close()
+
+    def test_active_discard_does_not_claim_unsupported_hq_recordings(self):
+        env, _ = terminal_env(None)
+        env.begin_episode()
+        env._recorder = object()
+        with self.assertRaisesRegex(RuntimeError, 'separate record_camera'):
+            env.discard_episode()
+        self.assertEqual(env._ep_count, 3)
+        self.assertTrue(env._active_episode)
+
     def test_completed_discard_only_deletes_owned_files_after_all_encoders_finish(self):
         entered, release = threading.Event(), threading.Event()
         with tempfile.TemporaryDirectory() as directory:

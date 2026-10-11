@@ -55,6 +55,20 @@ telemetry, connection preservation, explicit reset recovery, manual/auto start
 gates, and peer progress when one start is cancelled. They never construct a real
 robot environment or open a camera/HID device.
 
+Online Drain can be checked with the same client interpreter, without hardware:
+
+```bash
+PYTHONPATH="$PWD:$PWD/tests" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  PYTHONDONTWRITEBYTECODE=1 client/.venv/bin/python -m unittest \
+  tests.test_online_drain tests.test_attempt_protocol_isolated \
+  client.tests.test_discard_episode tests.test_async_video_isolated \
+  tests.test_robot_eval tests.test_colocated_isolated
+```
+
+These cover independent robot retries, discard/terminal races, prefix receipt
+before ACK, video ownership, and counter rollback. The RAM transport variant
+remains a compute-runtime test; these checks use in-memory channels/fake robots.
+
 `cpu/test_robot_round.py` checks handoff exclusion, including terminal
 handoffs, without dropping intentional zero actions. `distributed/test_runner.py`
 checks old/new checkpoint progress restore and handoff transport/replay cursors.

@@ -94,6 +94,18 @@ class LocalChannel:
         with self.session.condition:
             self.session.messages[self.role].pop((topic, key), None)
 
+    def poll(self, topic):
+        """Consume one control message, matching Channel.poll ownership."""
+        with self.session.condition:
+            self.session.check()
+            messages = self.session.messages[self.role]
+            for message_topic, key in messages:
+                if message_topic == topic:
+                    return key, messages.pop((topic, key))
+            if self.session.closed[1 - self.role]:
+                raise LocalPeerError('Colocated peer closed')
+            return None
+
     def flush(self):
         with self.session.condition:
             if not self.aborting:

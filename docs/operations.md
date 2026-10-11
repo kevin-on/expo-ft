@@ -744,7 +744,16 @@ recording directories and images intact.
 
 The inference/eval TUI controls rollout. In online manual mode, `0`/`1` starts a
 READY robot, Space starts READY robots, `m` switches auto/manual, `r`/`t` retries
-reset for a READY robot, and `q` stops inference. Robot reset can happen on client
+reset for a READY or BLOCKED robot, and `q` stops inference. In online split or
+colocated mode, `D` drains robot0's active attempt and `F` drains robot1's
+(lowercase also works). The in-flight RPC/model call finishes, no further actions
+are dispatched, and the streamed attempt is discarded before reset. Its video,
+replay data and training counters are discarded; the other robot continues.
+Manual mode waits for a new start; auto mode retries after the reset guard passes.
+READY or already accepted episodes cannot be drained in online training. Cube
+web records are independent: remove an unwanted capture there separately.
+Deploy learner, inference and WS client code together for this protocol.
+Robot reset can happen on client
 connection even in manual mode. Let the user operate these controls. Timing/Hz
 and frame-age displays are described in the implementation docs.
 

@@ -350,8 +350,21 @@ async def _handle_environment_request(websocket):
                         guard = check_episode_start(env)
                         response = {"status": "success", "reset_guard": guard}
                         if guard['state'] == 'ready':
+                            begin_episode = getattr(env, 'begin_episode', None)
+                            if begin_episode is not None:
+                                begin_episode()
                             response.update(observation=_model_observation(env, env.get_observation()),
                                             observation_metadata=getattr(env, "observation_metadata", {}))
+                    await websocket.send(packer.pack(response))
+
+                elif operation == "discard_episode":
+                    env = _env_storage.get(request["env_id"])
+                    if env is None:
+                        response = {"status": "error", "message": "Environment not found"}
+                    elif not hasattr(env, 'discard_episode'):
+                        response = {"status": "error", "message": "Active episode discard is unsupported"}
+                    else:
+                        response = {"status": "success", "discarded": env.discard_episode()}
                     await websocket.send(packer.pack(response))
 
                 elif operation == "discard_last_episode":

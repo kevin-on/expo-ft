@@ -19,6 +19,17 @@ class ColocatedRounds(overlap.SplitOverlapTests):
 
 
 class LocalMailboxTests(unittest.TestCase):
+    def test_poll_consumes_only_matching_control_messages(self):
+        session = LocalSession(1)
+        sender, receiver = session.endpoint(0), session.endpoint(1)
+        sender.send('transition', 'keep', {'frame': 1})
+        for attempt in (0, 1):
+            sender.send('episode_discard', str(attempt), {'attempt': attempt})
+        self.assertEqual(receiver.poll('episode_discard'), ('0', {'attempt': 0}))
+        self.assertEqual(receiver.poll('episode_discard'), ('1', {'attempt': 1}))
+        self.assertIsNone(receiver.poll('episode_discard'))
+        self.assertEqual(receiver.receive('transition', 'keep'), {'frame': 1})
+
     def test_records_are_owned_until_release(self):
         session = LocalSession(1)
         sender, receiver = session.endpoint(0), session.endpoint(1)

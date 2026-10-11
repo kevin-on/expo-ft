@@ -73,6 +73,31 @@ inference application's existing WS listener is a separate connection.
    resumed admission restores them and the completed-round count. Older ledgers
    reconstruct these totals from replay while loading it.
 
+### Discarding an active online attempt
+
+Split and colocated rollout dashboards support D/F for robot0/1. Each robot has
+an attempt counter within the round. Transition keys include
+`session/round/robot/attempt/step`; only an accepted attempt sends `episode_end`,
+including its attempt number. A drain races completion through one dashboard
+lock: whichever wins determines whether the attempt is discarded or accepted.
+Completed online episodes cannot be undone.
+
+The collector finishes its in-flight operation and sends `episode_discard` with
+the version, robot, attempt and number of transitions already sent. While waiting
+for either robot, the learner polls these boundaries, receives/releases that
+attempt's complete prefix, then replies with `discard_ack`. This also handles a
+small boundary arriving before its image payloads. No discarded attempt reaches
+replay, batch PKL persistence, training counters or updates. The other robot can
+continue and its accepted episode remains available for the round.
+
+After the ACK, the collector clears the WS attempt (waiting for any terminal
+video save before deleting its owned files), resets and re-arms that robot. It
+retries with a new attempt number in the same round and policy version. Manual
+mode requires another start; auto mode retries after the reset guard passes.
+Policy RNG may advance for inference already performed on the discarded attempt.
+Persistent checkpoint/replay formats are unchanged; deploy both runner roles
+and WS clients together. Legacy `role=local` does not use this protocol.
+
 ### Reset during learner updates
 
 ```text

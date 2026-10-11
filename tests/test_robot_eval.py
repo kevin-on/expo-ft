@@ -29,6 +29,7 @@ class Env:
     def get_observation(self): return observation()
     def get_info_for_step(self): return self.n>=self.done_at, True, 1., 0.
     def close(self): self.closed=True
+    def discard_episode(self): return True
     def discard_last_episode(self): return True
 
 
@@ -189,6 +190,14 @@ class EvalTest(unittest.TestCase):
     def test_discard_wins_over_inflight_terminal_reply(self):
         entered, release = threading.Event(), threading.Event()
         class TerminalReply(Env):
+            discarded = False
+            def discard_episode(self):
+                self.discarded = True
+                return True
+            def reset_only(self):
+                if self.starts:
+                    self.assert_discarded_before_reset = self.discarded
+                super().reset_only()
             def get_info_for_step(self):
                 entered.set(); release.wait(3)
                 return True, True, 1., 0.
@@ -200,6 +209,7 @@ class EvalTest(unittest.TestCase):
             release.set(); wait_for(session.poll)
             self.assertTrue(session.results.empty())
             self.assertEqual(session.snapshot()[1]['episodes'], 0)
+            self.assertTrue(session.envs[1].assert_discarded_before_reset)
         finally:
             release.set(); session.close()
 

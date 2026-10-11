@@ -247,6 +247,10 @@ class EnvClient:
     def discard_last_episode(self, env_id: str):
         return self._call_operation("discard_last_episode", {"env_id": env_id})['discarded']
 
+    def discard_episode(self, env_id: str):
+        self._last_info = None
+        return self._call_operation("discard_episode", {"env_id": env_id})['discarded']
+
     def step(self, env_id: str, action: np.ndarray, observation_metadata=None) -> Tuple[np.ndarray, str]:
         """Step the environment. Returns (real_executed_action, action_type)."""
         response = self._call_operation("step", {"env_id": env_id, "action": action, "observation_metadata": observation_metadata})
@@ -355,6 +359,11 @@ class EnvClientWrapper:
         if self.recover or self.env_id is None:
             raise ValueError('Discard requires connected coordinated eval')
         return self.client.discard_last_episode(self.env_id)
+
+    def discard_episode(self):
+        if self.recover or self.env_id is None:
+            raise ValueError('Active episode discard requires connected deferred rollout with recover=False')
+        return self.client.discard_episode(self.env_id)
 
     def close(self):
         self.client.close()

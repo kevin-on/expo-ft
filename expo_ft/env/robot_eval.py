@@ -251,6 +251,7 @@ class RobotEvaluation:
         except _DiscardEpisode:
             self.state(robot, status='resetting', steps=0)
             try:
+                env.discard_episode()
                 self.reset(robot)
             except BaseException:
                 self.fail(robot)

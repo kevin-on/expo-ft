@@ -1,5 +1,6 @@
 """Run on a test machine, never alongside live workstation robot experiments."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import socket
 import tempfile
@@ -81,20 +82,58 @@ class TransportTest(unittest.TestCase):
     def test_reordered_duplicate_records_and_episode_barrier(self):
         a, b = self.channels
         for robot in range(2):
-            a.send('episode_end', key('s', 0, robot), {'version': 3, 'length': 2, 'success': robot == 1})
+            a.send('episode_end', key('s', 0, robot), {'version': 3, 'attempt': 0, 'length': 2, 'success': robot == 1})
             for step in (1, 0):
                 record = {'actions': np.zeros(7), 'observations': {'state': np.ones(6)},
                           'rewards': float(step), 'masks': 1 - step, 'dones': step == 1, 'is_hil': False}
-                a.send('transition', key('s', 0, robot, step), {'version': 3, 'transition': record})
+                a.send('transition', key('s', 0, robot, 0, step), {'version': 3, 'transition': record})
         a.flush()
-        episodes = receive_round(b, 's', 0, 3, 2)
+        episodes, attempts = receive_round(b, 's', 0, 3, 2)
+        self.assertEqual(attempts, [0, 0])
         self.assertEqual([e[1] for e in episodes], [False, True])
         self.assertEqual([r['rewards'] for r in episodes[0][0]], [0., 1.])
         # Delivery duplicates are accepted only if content is identical.
-        value = {'version': 3, 'length': 2, 'success': False}
+        value = {'version': 3, 'attempt': 0, 'length': 2, 'success': False}
         a.send('episode_end', key('s', 0, 0), value)
         a.flush()
         self.assertEqual(b.receive('episode_end', key('s', 0, 0)), value)
+
+    def test_discard_drains_prefix_before_ack_while_other_robot_has_not_started(self):
+        inference, learner = self.channels
+        boundary_key = key('s', 0, 1, 0)
+        boundary = dict(version=3, robot=1, attempt=0, length=1)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(receive_round, learner, 's', 0, 3, 2)
+            inference.send('episode_discard', boundary_key, boundary)
+            inference.flush()
+            # The boundary overtakes its image payload; ACK must wait for it.
+            with self.assertRaises(TimeoutError):
+                inference.receive('discard_ack', boundary_key, timeout=.05)
+            inference.send('transition', key('s', 0, 1, 0, 0),
+                           dict(version=3, transition={'discarded_image': np.zeros((180, 320, 3), np.uint8)}))
+            self.assertEqual(inference.receive('discard_ack', boundary_key), boundary)
+            inference.release('discard_ack', boundary_key)
+            self.assertFalse(pending.done())
+            with self.assertRaisesRegex(RuntimeError, 'already released'):
+                learner.receive('transition', key('s', 0, 1, 0, 0))
+            for robot, attempt in ((1, 1), (0, 0)):
+                inference.send('episode_end', key('s', 0, robot),
+                               dict(version=3, attempt=attempt, length=1, success=True))
+                inference.send('transition', key('s', 0, robot, attempt, 0),
+                               dict(version=3, transition=dict(actions=np.zeros(7), dones=True)))
+            episodes, attempts = pending.result(timeout=5)
+        self.assertEqual(attempts, [0, 1])
+        self.assertEqual([len(rows) for rows, _ in episodes], [1, 1])
+        for robot, attempt in enumerate(attempts):
+            transition_key = key('s', 0, robot, attempt, 0)
+            inference.wait_sent('transition', transition_key)
+            inference.wait_sent('episode_end', key('s', 0, robot))
+            learner.release('transition', transition_key)
+            learner.release('episode_end', key('s', 0, robot))
+        inference.wait_sent('episode_discard', boundary_key)
+        inference.wait_sent('transition', key('s', 0, 1, 0, 0))
+        learner.wait_sent('discard_ack', boundary_key)
+        self.assertEqual([t.store.tx_bytes + t.store.rx_bytes for t in self.transports], [0, 0])
 
     def test_socket_reconnect_preserves_ram_session(self):
         self.channels[0].send('control', 'before', {'value': 1})
@@ -262,9 +301,13 @@ class ValidationTest(unittest.TestCase):
 
     def test_missing_transition_and_wrong_version_abort_round(self):
         class Peer:
-            def receive(self, topic, key):
+            def poll(self, topic):
+                return None
+            def receive(self, topic, key, *, check=None):
+                if check is not None:
+                    check()
                 if topic == 'episode_end':
-                    return dict(version=4, length=1, success=True)
+                    return dict(version=4, attempt=0, length=1, success=True)
                 raise TimeoutError('missing transition')
         with self.assertRaisesRegex(ValueError, 'version'):
             receive_round(Peer(), 's', 0, 3, 1)

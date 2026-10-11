@@ -103,7 +103,7 @@ class SplitOverlapTests(unittest.TestCase):
     def run_pair(self, *, slow_reset=False, fail_reset=False, fail_update=False,
                  num_robot=2, start_step=0, max_steps=24, warmup=10,
                  checkpoint_buffer=False, fail_save=False, manual_save=False,
-                 checkpoint_interval=2000, local_delivery=False):
+                 checkpoint_interval=2000, local_delivery=False, discard_prefix=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         checkpoint_dir = Path(tmp.name)
@@ -111,6 +111,7 @@ class SplitOverlapTests(unittest.TestCase):
         messages = [{}, {}]
         lock = threading.Condition()
         events = []
+        discarded_keys = set()
         reset_started = [threading.Event() for _ in range(num_robot)]
         installed_new = threading.Event()
         update_entered = threading.Event()
@@ -154,9 +155,16 @@ class SplitOverlapTests(unittest.TestCase):
             def check_session(self):
                 if ('abort', 'test') in messages[self.index]:
                     raise RuntimeError('peer aborted')
+            def poll(self, topic):
+                with lock:
+                    self.check_session()
+                    for message_topic, message_key in messages[self.index]:
+                        if message_topic == topic:
+                            return message_key, messages[self.index].pop((topic, message_key))
+                    return None
             def release(self, topic, key):
                 with lock:
-                    if checkpoint_buffer and self.index == 0:
+                    if checkpoint_buffer and self.index == 0 and (topic, key) not in discarded_keys:
                         round_number = int(key.split('/')[1])
                         test.assertTrue(all(n > round_number for n in saved))
                     events.append(('release', self.index, topic, key))
@@ -229,28 +237,32 @@ class SplitOverlapTests(unittest.TestCase):
                 return [self.version], self, {}
 
         def collect(envs, sample, replan, hz, *, mirror_robot, on_transition, on_episode_end,
-                    check_session, reset_done, canonical_frame, mark_handoff, round_id):
+                    check_session, reset_done, canonical_frame, mark_handoff, round_id, **controls):
             test.assertTrue(mark_handoff)
             test.assertTrue(canonical_frame)
             test.assertTrue(reset_done)
             test.assertEqual(mirror_robot, 1 if num_robot == 2 else None)
+            if discard_prefix and round_id == 0:
+                robot = num_robot - 1
+                test.assertTrue(controls['wait_for_start'](robot, threading.Event()))
+                discarded_keys.add(('transition', f'test/0/{robot}/0/0'))
+                on_transition(robot, 0, dict(observations={'frame': 0}, actions=[-999],
+                                            rewards=0., dones=True, is_hil=False), None)
+                ui.handle_key(b'd' if robot == 0 else b'f')
+                test.assertFalse(on_episode_end(robot, 1, True))
+                controls['on_discard'](robot, 1)
+                test.assertFalse(any(event[0] in ('insert', 'update', 'saved_batch') for event in events))
+                controls['on_attempt_reset'](robot, {'state': 'ready'})
+                test.assertEqual(ui.total_transitions, 0)
             for env in envs:
                 check_session()
+                if controls:
+                    test.assertTrue(controls['wait_for_start'](env.index, threading.Event()))
                 obs = env.start_episode()
                 action = sample(obs)
-                record = dict(observations=obs, actions=action, rewards=0., dones=True)
+                record = dict(observations=obs, actions=action, rewards=0., dones=True, is_hil=False)
                 on_transition(env.index, 0, record, None)
                 on_episode_end(env.index, 1, False)
-
-        def receive_round(channel, session, round_id, version, count):
-            episodes = []
-            for index in range(count):
-                end = channel.receive('episode_end', '{}/{}/{}'.format(session, round_id, index))
-                record = channel.receive('transition', '{}/{}/{}/0'.format(session, round_id, index))
-                test.assertEqual(end['version'], version)
-                test.assertEqual(record['version'], version)
-                episodes.append(([record['transition']], end['success']))
-            return episodes
 
         def import_policy(agent, snapshot, identity, version):
             test.assertEqual(snapshot.version, version)
@@ -268,6 +280,7 @@ class SplitOverlapTests(unittest.TestCase):
             if fail_save and robot == num_robot - 1:
                 raise RuntimeError('save failed')
             test.assertTrue(all('is_success' in record for record in records))
+            test.assertTrue(all(record['actions'] != [-999] for record in records))
             saved[robot] += 1
             events.append(('saved_batch', robot, start_step, len(records)))
 
@@ -286,14 +299,20 @@ class SplitOverlapTests(unittest.TestCase):
             identity=lambda *a: contract, task_contract=lambda *a: None,
             key=lambda *parts: '/'.join(map(str, parts)),
             export_policy=lambda agent, contract, version: nullcontext(NS(version=version, size=0)),
-            import_policy=import_policy, receive_round=receive_round, collect_round=collect,
+            import_policy=import_policy, collect_round=collect,
             save_replay_buffer_batch=save_batch,
             atomic_json=lambda path, value: events.append(('checkpoint_ledger',)),
             wandb=NS(log=lambda *a, **kw: None), EnvClientWrapper=None,
+            sys=NS(stdin=NS(isatty=lambda: True), stdout=NS(isatty=lambda: True)),
         )
         load_definitions('expo_ft/utils/robot_round.py', ['updates_for_round'], namespace)
-        load_definitions('expo_ft/distributed/protocol.py', ['training_round'], namespace)
-        namespace['RolloutProgress'] = runpy.run_path(str(ROOT / 'expo_ft/utils/rollout_dashboard.py'))['RolloutProgress']
+        load_definitions('expo_ft/distributed/protocol.py', ['receive_round', 'training_round'], namespace)
+        dashboard_module = runpy.run_path(str(ROOT / 'expo_ft/utils/rollout_dashboard.py'))
+        namespace['RolloutProgress'] = dashboard_module['RolloutProgress']
+        ui = dashboard_module['RolloutDashboard'](num_robot, 1, mode='auto')
+        ui.start = lambda _: None
+        ui.close = lambda: None
+        namespace['RolloutDashboard'] = lambda *args: ui
         load_definitions('expo_ft/utils/log_utils.py', ['log_round_interventions'], namespace)
         load_definitions('expo_ft/distributed/runner.py', ['_abort', 'run_learner', 'run_inference'], namespace)
         peers = [Peer(0), Peer(1)]
@@ -307,7 +326,7 @@ class SplitOverlapTests(unittest.TestCase):
                     events.append(('send', self.role, topic, key))
                     return super().send(topic, key, value)
                 def release(self, topic, key):
-                    if checkpoint_buffer and self.role == 0:
+                    if checkpoint_buffer and self.role == 0 and (topic, key) not in discarded_keys:
                         round_number = int(key.split('/')[1])
                         test.assertTrue(all(n > round_number for n in saved))
                     events.append(('release', self.role, topic, key))
@@ -326,7 +345,8 @@ class SplitOverlapTests(unittest.TestCase):
                      output_dir='unused', run_name='test', resume=False, max_steps=max_steps,
                      batch_size=1, split_warmup_episodes=warmup, num_updates=3, step_interval=1, utd_ratio=20, replan_steps=8,
                      checkpoint_buffer=checkpoint_buffer, checkpoint_model=checkpoint_buffer, checkpoint_interval=checkpoint_interval,
-                     config_task=NS(example_action=[], control_hz=10))
+                     rollout_dashboard=discard_prefix, rollout_mode='auto', rollout_log='unused',
+                     config_task=NS(example_action=[], control_hz=10, auto_reset_steps=1))
         learner_flags, inference_flags = NS(role=0, **flags), NS(role=1, **flags)
         learner_agent, inference_agent = Agent(), Agent()
         def env_factory(**kwargs):
@@ -383,6 +403,18 @@ class SplitOverlapTests(unittest.TestCase):
 
     def test_reset_overlaps_update_and_policy_wait(self):
         self.run_pair()
+
+    def test_runner_discard_callbacks_drain_before_accepting_same_round_retry(self):
+        events = self.run_pair(max_steps=2, checkpoint_buffer=True, discard_prefix=True)
+        discard_ack = events.index(('send', 0, 'discard_ack', 'test/0/1/0'))
+        released = events.index(('release', 0, 'transition', 'test/0/1/0/0'))
+        retry = events.index(('send', 1, 'transition', 'test/0/1/1/0'))
+        self.assertLess(released, discard_ack)
+        self.assertLess(discard_ack, retry)
+        self.assertEqual(sum(event[0] == 'insert' for event in events), 2)
+        self.assertEqual(sum(event[:3] == ('send', 1, 'episode_end') for event in events), 2)
+        self.assertIn(('release', 0, 'transition', 'test/0/1/1/0'), events)
+        self.assertIn(('model_checkpoint', 2), events)
 
     def test_one_warmup_round_then_updates(self):
         self.run_pair(warmup=1, max_steps=6)

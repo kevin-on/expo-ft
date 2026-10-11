@@ -115,6 +115,8 @@ class DroidEnv(RobotEnv):
         self._video_frames = {"side": [], "wrist": [], "record": []}
         self._ep_count = 0
         self._last_episode_video = None
+        self._active_episode = False
+        self._active_episode_video = None
         self._video_writer = (
             EpisodeVideoWriter(
                 partial(save_episode_video_to_disk, fps=self.control_hz,
@@ -142,6 +144,10 @@ class DroidEnv(RobotEnv):
         return dict(data, prepared_images=images, prepared_intrinsics=intrinsics)
 
     def reset(self, *, return_observation=True, allow_success_drop=True):
+        # A normal reset accepts the preceding result; completed-episode undo
+        # remains separate. A cancelled attempt must be discarded before reset.
+        self._active_episode = False
+        self._active_episode_video = None
         if not allow_success_drop:
             # Stop/drain resets must consume the previous result without dropping.
             self.done, self.success = False, False
@@ -179,7 +185,18 @@ class DroidEnv(RobotEnv):
         """Override in subclasses to e.g. reset detector sequence and move_up before reset."""
         pass
 
+    def begin_episode(self):
+        """Own only the deferred attempt whose start guard just passed."""
+        if self._active_episode:
+            raise RuntimeError('Episode already started; reset before starting again')
+        self._active_episode = True
+        self._active_episode_video = None
+
     def get_info_for_step(self, raw_obs=None, *, manual_override=None):
+        if (getattr(self, '_active_episode', False)
+                and self._active_episode_video is not None):
+            # A repeated terminal poll must not save/count this attempt twice.
+            return self.done, self.success, self.reward, 0.0
         if raw_obs is None:
             raw_obs = self.prev_obs
         time_stop = self.auto_reset_due()
@@ -215,12 +232,41 @@ class DroidEnv(RobotEnv):
                         if path is not None:
                             paths.append(path)
             self._last_episode_video = (pending, paths)
+            if getattr(self, '_active_episode', False):
+                self._active_episode_video = self._last_episode_video
             if self.video_dir:
                 self._ep_count += 1
         self.done, self.success, self.reward, self.info = done, success, 1.0 if success else 0.0, {}
         reward = 1.0 if success else 0.0
         mask = 0.0 if done else 1.0
         return done, success, reward, mask
+
+    def discard_episode(self):
+        """Discard this active attempt, including a terminal save racing cancellation.
+
+        No reset, robot command, or camera read runs here. The RPC caller owns
+        the following reset. Wait for its encoder before deleting owned files.
+        """
+        if not self._active_episode:
+            return False
+        if getattr(self, '_recorder', None) is not None:
+            raise RuntimeError('Active episode discard does not support a separate record_camera')
+        self.done, self.success, self.reward, self.info = False, False, 0, {}
+        self._video_frames = {"side": [], "wrist": [], "record": []}
+        video = self._active_episode_video
+        if video is not None:
+            pending, paths = video
+            if pending is not None:
+                paths = pending.result()
+            for path in paths:
+                Path(path).unlink(missing_ok=True)
+            if self._last_episode_video is video:
+                self._last_episode_video = None
+            if self.video_dir:
+                self._ep_count -= 1
+        self._active_episode = False
+        self._active_episode_video = None
+        return True
 
     def discard_last_episode(self):
         """Delete only the latest completed attempt's owned files, once saved."""
@@ -230,7 +276,8 @@ class DroidEnv(RobotEnv):
         # claim deletion of a clip we do not own here.
         if getattr(self, '_recorder', None) is not None:
             raise RuntimeError('Episode discard does not support a separate record_camera')
-        pending, paths = self._last_episode_video
+        video = self._last_episode_video
+        pending, paths = video
         if pending is not None:
             if not pending.done():
                 return False
@@ -238,6 +285,9 @@ class DroidEnv(RobotEnv):
         for path in paths:
             Path(path).unlink(missing_ok=True)
         self._last_episode_video = None
+        if getattr(self, '_active_episode_video', None) is video:
+            self._active_episode_video = None
+            self._active_episode = False
         if self.video_dir:
             self._ep_count -= 1
         return True

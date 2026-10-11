@@ -54,11 +54,15 @@ class ResumeTest(unittest.TestCase):
                 pass
             def release(self, topic, key):
                 releases.append((topic, key))
-            def receive(self, topic, key):
+            def poll(self, topic):
+                return None
+            def receive(self, topic, key, *, check=None):
+                if check is not None:
+                    check()
                 if topic == 'installed':
                     return {'version': 44}
                 if topic == 'episode_end':
-                    return dict(version=44, length=3, success=True)
+                    return dict(version=44, attempt=0, length=3, success=True)
                 if topic == 'transition':
                     index = int(key.rsplit('/', 1)[1])
                     row = record(index == 2)
