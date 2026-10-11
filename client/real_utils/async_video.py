@@ -31,9 +31,11 @@ class EpisodeVideoWriter:
                 )
             self._pending.result()
         self._pending = self._executor.submit(self._save, videos, video_dir, episode)
+        return self._pending
 
     def _save(self, videos, video_dir, episode):
         started = time.monotonic()
+        paths = []
         for prefix, frames in videos:
             try:
                 if self._prepare_frame is not None:
@@ -46,7 +48,9 @@ class EpisodeVideoWriter:
                         "VIDEO_PREPARE_FINISHED episode=%d prefix=%s elapsed_seconds=%.3f",
                         episode, prefix, time.monotonic() - prepared_at,
                     )
-                self._save_video(frames, video_dir, episode, prefix=prefix)
+                path = self._save_video(frames, video_dir, episode, prefix=prefix)
+                if path is not None:
+                    paths.append(path)
             except Exception:
                 # Match synchronous video's nonfatal logging; still attempt other views.
                 logging.getLogger(__name__).exception(
@@ -55,6 +59,7 @@ class EpisodeVideoWriter:
         logging.getLogger(__name__).info(
             "VIDEO_SAVE_FINISHED episode=%d elapsed_seconds=%.3f", episode, time.monotonic() - started
         )
+        return paths
 
     def close(self):
         """Drain queued encoding on normal disconnect/shutdown. Idempotent."""

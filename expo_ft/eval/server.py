@@ -262,7 +262,9 @@ def lines(session, worker, episodes):
             result.append(f"Robot {r}  {state['status']:<18}  {state['steps']:3}/{status['max_steps']} steps"
                           f"   {state['successes']}/{state['episodes']} ({rate})   last {last}")
             result.append('       ' + format_rollout_metrics(state))
-        result += ['','[0/1] Start robot  [Space] Start both  [r/t] Reset READY robot 0/1  [Esc] End eval']
+            if state.get('notice'): result.append('       ' + state['notice'])
+        result += ['','[0/1] Start robot  [Space] Start both  [r/t] Reset READY robot 0/1',
+                   '[D/F] Discard active / undo last READY episode, robot 0/1  [Esc] End eval']
     else:
         gpu = 'Starting eval' if s['mode']=='eval' else 'GPU released'
         action = 'Eval' if s['mode']=='receive' and s['saved']=='Saved' else 'Eval (disabled)'
@@ -338,6 +340,8 @@ def main():
                     continue
                 if worker:
                     if b'\x1b' in key or b'q' in key or b'\x03' in key: worker.command('stop')
+                    elif key.lower() in (b'd', b'f'):
+                        worker.command('discard', robot=0 if key.lower()==b'd' else 1)
                     elif b'r' in key or b't' in key:
                         robot = 0 if b'r' in key else 1
                         if robot in a.robots: worker.command('reset',robot=robot)

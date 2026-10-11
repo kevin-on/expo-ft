@@ -1,0 +1,52 @@
+{
+  "serial": "29838012",
+  "eye": "left",
+  "intrinsics_source": "Archived rectified 1080p ZED capture, 2026-10-02",
+  "K": [
+    [
+      1051.1513671875,
+      0,
+      962.7947998046875
+    ],
+    [
+      0,
+      1051.1513671875,
+      529.04052734375
+    ],
+    [
+      0,
+      0,
+      1
+    ]
+  ],
+  "plate_corners_px": [
+    [
+      1095,
+      756
+    ],
+    [
+      1344,
+      877
+    ],
+    [
+      1106,
+      1013
+    ],
+    [
+      866,
+      831
+    ]
+  ],
+  "corner_order": "A far, B right, C near, D left; manually selected near inner floor boundary on first frame",
+  "calibration_id": "robot1-side1080-prototype-20261004",
+  "camera_id": "29838012_left",
+  "image_size": [
+    1920,
+    1080
+  ],
+  "plate_size_mm": 200,
+  "cube_size_mm": 30,
+  "accuracy_validated": false,
+  "notes": "Prototype only: manually selected plate floor corners; physical scale and placement accuracy not verified. Recalibrate after camera/plate movement. No robot-coordinate or robot1 mirror alignment.",
+  "robot_edge": "DA"
+}

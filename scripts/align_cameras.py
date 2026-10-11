@@ -7,6 +7,8 @@ With --dataset-root, a second row compares each robot with recorded stereo
 frames. All three overlays have independent opacity controls. Choose dataset
 episodes and frames in the UI. No implicit dataset path is used.
 Defaults come from configs/robots/robot-{0,1}.json; controls never edit those files.
+After the first frame, prints each camera's SDK video settings to the terminal
+and appends them to --settings-log (read-only; unsupported settings are reported).
 Run from the workstation desktop with client/.venv/bin/python.
 """
 
@@ -24,10 +26,39 @@ import numpy as np
 
 
 STALE_AFTER = 0.75
+SETTINGS_LOG_LOCK = threading.Lock()
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from client.envs.camera_config import crop_for
+
+
+def camera_settings_report(camera, sl, label):
+    """Read SDK controls from the owning worker; never set/reset a control."""
+    lines = [f"\nZED settings | {label} | after first frame",
+             "Auto-controlled values are a snapshot, not a record of past changes."]
+    for name, setting in sl.VIDEO_SETTINGS.__members__.items():
+        if name == "LAST":
+            continue
+        try:
+            if name == "AEC_AGC_ROI":
+                for eye in (sl.SIDE.LEFT, sl.SIDE.RIGHT):
+                    roi = sl.Rect()
+                    status = camera.get_camera_settings_roi(setting, roi, eye)
+                    value = f"x={roi.x}, y={roi.y}, width={roi.width}, height={roi.height}"
+                    lines.append(f"  {name} [{eye.name}]: " +
+                                 (value if status == sl.ERROR_CODE.SUCCESS else f"unavailable ({status})"))
+                continue
+            result = (camera.get_camera_settings_range(setting) if name.endswith("_RANGE")
+                      else camera.get_camera_settings(setting))
+            status, *values = result
+            value = " .. ".join(map(str, values))
+            lines.append(f"  {name}: " +
+                         (value if status == sl.ERROR_CODE.SUCCESS else f"unavailable ({status})"))
+        except Exception as exc:
+            # An unsupported control must not stop the alignment preview.
+            lines.append(f"  {name}: unavailable ({exc})")
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -46,11 +77,13 @@ class CameraView:
 class ZedReader:
     """One camera-owning worker; publishes complete stereo pairs from one grab."""
 
-    def __init__(self, sdk, serial, fps, resolution="1080p"):
+    def __init__(self, sdk, serial, fps, resolution="1080p", label="", settings_log=None):
         self.sdk = sdk
         self.serial = serial
         self.fps = fps
         self.resolution = resolution
+        self.label = f"{label} | serial={serial} | {resolution} {fps}fps"
+        self.settings_log = settings_log
         self.stop = threading.Event()
         self._lock = threading.Lock()
         self._view = CameraView()
@@ -87,6 +120,7 @@ class ZedReader:
             images = [sl.Mat(), sl.Mat()]
             runtime = sl.RuntimeParameters()
             opened_at = time.monotonic()
+            settings_reported = False
             self._set_issue("Waiting for first stereo pair...")
             while not self.stop.is_set():
                 result = camera.grab(runtime)
@@ -102,6 +136,15 @@ class ZedReader:
                         raise RuntimeError(f"no first stereo pair within 10 seconds: {result}")
                     self.stop.wait(0.03)
                     continue
+                if not settings_reported:
+                    report = (f"\n{time.strftime('%Y-%m-%d %H:%M:%S %z')} | pid={os.getpid()}"
+                              + camera_settings_report(camera, sl, self.label))
+                    with SETTINGS_LOG_LOCK:
+                        if self.settings_log is not None:
+                            with self.settings_log.open('a', encoding='utf-8') as log:
+                                log.write(report + '\n')
+                        print(report, flush=True)
+                    settings_reported = True
                 # Own both BGR arrays before the SDK reuses its Mats. Never publish
                 # a new left frame paired with an old or failed right frame.
                 left, right = [cv2.cvtColor(image.get_data(), cv2.COLOR_BGRA2BGR) for image in images]
@@ -467,6 +510,9 @@ def parse_args(argv=None):
                         help='Enable dataset comparisons; root containing robot0/1/success/<episode>/traj.hdf5')
     parser.add_argument('--check-reference', action='store_true',
                         help='With --dataset-root, check initial references without GUI/SDK/devices')
+    parser.add_argument('--settings-log', type=Path,
+                        default=REPO / 'logs/align-camera-settings.log',
+                        help='Append SDK camera settings here as well as printing them')
     for robot in (0, 1):
         parser.add_argument(f"--robot{robot}-config", type=Path,
                             default=REPO / f"configs/robots/robot-{robot}.json")
@@ -533,6 +579,11 @@ def run(args, sdk, dataset=None):
     readers, started = {}, []
     failure = []
     try:
+        args.settings_log.parent.mkdir(parents=True, exist_ok=True)
+        # Check log access before opening any camera.
+        with args.settings_log.open('a', encoding='utf-8'):
+            pass
+        print(f'Camera settings log: {args.settings_log.resolve()}', flush=True)
         style = ttk.Style(root)
         style.theme_use("clam")
         style.configure(".", font=("sans", 11))
@@ -541,8 +592,10 @@ def run(args, sdk, dataset=None):
         windows = []
         for pair in args.pairs:
             pair_readers = []
-            for serial, fps, resolution in zip(pair.serials, pair.fps, pair.resolutions):
-                readers[serial] = ZedReader(sdk, serial, fps, resolution)
+            for robot, (serial, fps, resolution) in enumerate(zip(pair.serials, pair.fps, pair.resolutions)):
+                readers[serial] = ZedReader(sdk, serial, fps, resolution,
+                                            label=f"robot{robot} {pair.name.lower()}",
+                                            settings_log=args.settings_log)
                 pair_readers.append(readers[serial])
             windows.append(AlignmentWindow(root, pair, pair_readers, args, root.quit, dataset=dataset))
             print(f"{pair.name}: robot0 {pair.serials[0]}_{pair.eyes[0]}, robot1 {pair.serials[1]}_{pair.eyes[1]}")

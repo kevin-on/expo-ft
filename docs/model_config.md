@@ -19,10 +19,7 @@ Physical camera-eye selection and robot1 mirroring remain task/client concerns.
 
 ## New online run
 
-```
-python train_pi_robo.py --config=configs/model/expo_ft_pi_config.py \
-  --initial_sft_checkpoint=/path/to/sft/4999 ...
-```
+Execution commands and profile settings are in [Experiment operations](operations.md).
 
 Only the SFT step is needed: model architecture, Cartesian state/action format,
 action horizon, image resize, camera omission, preprocessing and normalization
@@ -32,11 +29,8 @@ than silently competing with the saved config.
 
 The same initialization accepts a compact SFT packet and local base params:
 
-```bash
-python train_pi_robo.py --config=configs/model/expo_ft_pi_config.py \
-  --initial_sft_checkpoint=/sft/run/checkpoints/4999/trainable_weights.bin \
-  --initial_sft_base=/models/pi05_base/params ...
-```
+Use `initial_sft_checkpoint` for the packet and `initial_sft_base` for local base
+parameters, as shown in the operations guide.
 
 This is the same packet produced by the remote-eval exporter. It contains every
 non-frozen SFT parameter, including trainable image-encoder weights (not just
@@ -86,17 +80,10 @@ content must match. The original checkpoint weights are loaded by Orbax on resum
 Compact initialization does not replace full online resume checkpoints: optimizer,
 critic state, counters and replay still use the existing online checkpoint path.
 
-Single-robot eval:
-
-```
-python eval_droid_policy.py --checkpoint_kind=sft --checkpoint_dir=/sft/4999 ...
-python eval_droid_policy.py --checkpoint_kind=online --checkpoint_dir=/online/6400 ...
-```
-
-Both use `expo_ft.env.checkpoint_policy`; online evaluation takes no model config
-or action-selection override. Its replan length comes from the saved record.
-Expose one GPU. A task mismatch or absent/incompatible metadata fails before any
-robot listener. Two-robot evaluation is a separate implementation stage.
+SFT and online evaluation use checkpoint-owned configuration. Full checkpoints
+use `expo_ft.env.checkpoint_policy`; compact evaluation uses the matching packet
+loader. Task mismatches or incompatible metadata are rejected before rollout.
+One- and two-robot eval launch instructions are in the operations guide.
 
 SFT evaluation preserves the training checkpoint's parameter dtypes: frozen
 parameters are BF16 and trainable parameters are FP32. Full evaluation opts out

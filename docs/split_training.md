@@ -1,6 +1,6 @@
 # Separate learner and inference machines
 
-For execution and handoff, start with the [operating guide](../scripts/split/README.md).
+For execution and handoff, start with the [operating guide](operations.md).
 This document describes the current implementation, not historical experiments.
 For a learner spanning two GPU nodes, see the
 [two-node guide](multinode_learner.md). Rank 0 owns the WAN connection and replay
@@ -256,10 +256,11 @@ Measure the real Delta -> ILIAD route before claiming the old WAN throughput is
 preserved. A same-node test can validate copies/lifetimes and establish local
 processing overhead, but cannot establish WAN or robot rollout latency.
 
-## Deployment configuration
+## Transport configuration schema
 
-Example transport configuration on the learner host (use the corresponding peer
-address and its own mailbox on the inference host):
+The following examples describe the transport schema, not a launch recipe.
+Resolve endpoints, credentials and relay state using [Experiment operations](operations.md).
+Learner transport example:
 
 ```json
 {
@@ -315,24 +316,8 @@ cleans up only its own SSH children. It emits `peers` and `reverse_peers`; put
 these lists into the appropriate transport configurations. TCP application
 sockets still exist separately in each direction.
 
-For the measured DeltaAI → scdt → ILIAD route, put this before the host entries
-in the **task-specific** `ssh_config`, so it applies to both the ProxyJump host
-and the final compute host (a command-line `-c` on the final SSH alone does not
-configure the jump process):
-
-```sshconfig
-Host *
-  Ciphers aes128-gcm@openssh.com
-  ControlMaster no
-  ControlPath none
-  ForwardAgent no
-  Compression no
-```
-
-Use 64 distinct `peers` and `reverse_peers` from the relay with 64 bulk workers.
-Leave `IPQoS` unchanged. This is a measured setting for this route; other sites
-can select different connection counts/ciphers through configuration without
-changing the learner or inference code. Do not edit global SSH settings.
+Route setup, SSH settings and relay reuse are documented in
+[Experiment operations](operations.md#4-shared-ssh-relay-and-per-session-ram-transport).
 
 The defaults expose forwarded ports only on each relay's loopback. A compute
 host cannot dial another machine's `127.0.0.1`: supply an approved internal
@@ -348,7 +333,7 @@ do not retry themselves. Startup concurrency/spacing and a shared failure cooldo
 still limit connection attempts. Healthy tunnels and transport-level chunk retries
 continue independently. The UI reports SSH listener state, not application readiness.
 `q`, Ctrl+C or SIGTERM cleans up all owned SSH/ProxyJump process groups.
-Open tunnels only for active jobs requiring transfers and close them afterward.
+Preserve shared tunnels across sequential runs; stop them only within authorized cleanup.
 The TUI activates on a terminal; `--no-tui` selects logs only and `--log-file PATH`
 retains diagnostics without corrupting the TUI. The endpoint JSON is published
 while links start; it describes
@@ -357,48 +342,17 @@ stable routes, not proof that every link is ready. `first_port` and
 live RAM transports can reconnect. If endpoints change, restart a fresh session
 with the updated configuration.
 
-The workstation checkout is the source of truth. Commit there, package the source
-with its commit ID and archive SHA-256, and distribute the **same archive** to both
-roles. Extract into a new hash-named directory and bind it read-only into the
-runtime. Include the separately pinned OpenPI revision/archive in provenance;
-the container image alone does not identify application code. Do not patch a
-running remote source directory or assume workstation edits reach remote jobs.
+## Execution
 
-## Model launch
-
-Use the same tested source revision, OpenPI revision, model config, base/SFT
-weights, normalization assets, and task config on both machines. Expose exactly
-one GPU to inference; the learner uses existing `fsdp_devices`/batch constraints.
-Start both transport processes first. The common application arguments are:
-
-```bash
---config=configs/model/expo_ft_pi_config.py
---config_task=configs/task/pick.py
---config.pi05_weight_loader_path=CHECKPOINT/params
---config.pi05_assets_dir=CHECKPOINT/assets
---config.pi05_asset_id=MATCHING_ASSET_ID
---num_robot=2 --replan_steps=8 --delay=0 --update_type=episode
---split_session=FRESH_RUN_ID
-```
-
-Run `python train_pi_robo.py` with those arguments on each machine, adding:
-
-| Role | Additional arguments |
-| --- | --- |
-| Learner | `--split_role=learner --split_mailbox=LOCAL_LEARNER_MAILBOX --dataset_path=CANONICAL_DEMOS --num_updates=3 --batch_size=8 --utd_ratio=20 --fsdp_devices=1 --max_steps=DESIRED_COUNT --output_dir=PERSISTENT_OUTPUT --run_name=RUN --checkpoint_model --checkpoint_buffer --checkpoint_interval=2000` |
-| Inference | `--split_role=inference --split_mailbox=LOCAL_INFERENCE_MAILBOX --client_host=APPROVED_BIND_ADDRESS --client_port=8102 --output_dir=VIDEO_ROOT_ON_WS --run_name=RUN` |
-
-Demo initialization on the learner is unchanged. Supply demos already in the
-chosen canonical frame. Inference needs weights/assets, not the demo dataset.
-For the existing two-robot WS clients, point learner endpoints to the **inference**
-host/ports (8102/8103 in this example). Video paths still refer to the workstation
-that writes the videos. Creating real client environments can launch/reset
-controllers: preparing GPU roles does not authorize starting robot clients.
+Source deployment, shared relay setup and model launch belong to
+[Experiment operations](operations.md). Use its checkpoint-owned configuration
+and normalization procedure for both roles; do not reconstruct model settings
+from historical launch flags.
 
 ## Verification
 
 See the [test inventory](../tests/README.md) for regression and integration commands,
-and the [operating guide](../scripts/split/README.md#6-robot-free-10hz-verification)
+and the [operating guide](operations.md#9-verification-stopping-and-troubleshooting)
 for the current two-machine deployment and exact mock rerun procedure.
 
 Latest fork-based verification (2026-09-27): H200 x1 inference / GH200 x4 learner,
@@ -432,4 +386,4 @@ The learner transport publishes current chunk-ACK throughput, payload progress,
 and recent completed receive throughput in a tiny shared status file. Reporting
 runs on a separate thread, uses atomic replacement without fsync, and never
 copies payloads. Completed averages exclude hash verification/SSH setup/GPU
-installation. See `scripts/split/README.md` for the generated config paths.
+installation. See [Experiment operations](operations.md) for configuration paths and setup.

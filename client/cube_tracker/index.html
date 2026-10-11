@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cube capture</title>
+<style>
+:root { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #24302d; background: #f3f5f4; color-scheme: light; font-synthesis: none; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 20px 24px; }
+main { max-width: 1600px; height: calc(100dvh - 40px); min-height: 620px; margin: auto; display: flex; flex-direction: column; gap: 18px; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: 20px; letter-spacing: -.5px; font-weight: 650; }
+h2 { font-size: 14px; font-weight: 650; }
+h3 { font-size: 15px; font-weight: 650; }
+.row, .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.row { justify-content: space-between; }
+.subtle, .dimensions { font-size: 12px; color: #72807a; }
+.dimensions { margin-top: 5px; }
+button, select, input[type=text] { font: inherit; font-size: 12px; min-height: 34px; border: 1px solid #d9e0dc; border-radius: 7px; background: #fff; color: inherit; padding: 6px 10px; }
+button { cursor: pointer; touch-action: manipulation; transition: background .12s, border-color .12s; }
+button:hover { background: #f0f4f2; border-color: #b9c7bf; }
+button:disabled { opacity: .4; cursor: default; }
+button.primary { background: #283e34; color: #fff; border-color: #283e34; font-weight: 600; }
+button.primary:hover { background: #385344; }
+button.success { background: #e7f4ec; border-color: #c3e0cf; color: #216841; }
+button.success:hover { background: #d5ecdf; border-color: #89b79c; }
+button.failure { background: #fbefed; border-color: #efd2cc; color: #a04d42; }
+button.failure:hover { background: #f6dfda; border-color: #d8a297; }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #608c75; outline-offset: 3px; }
+label { font-size: 12px; color: #63716a; display: flex; align-items: center; gap: 8px; }
+#experiment-name { width: 164px; }
+kbd { font-size: 11px; font-family: inherit; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 21px; padding: 0 5px; border: 1px solid currentColor; border-radius: 4px; opacity: .65; }
+.primary kbd { margin-left: 10px; }
+.workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 254px minmax(0,1fr); gap: 22px; }
+.records-panel { background: #fff; border: 1px solid #dde4df; border-radius: 12px; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.records-head { padding: 17px 16px 12px; }
+.count { font-size: 11px; font-weight: 500; background: #edf1ee; color: #64746b; padding: 3px 7px; border-radius: 5px; }
+.records-head .subtle { margin: 7px 0 12px; }
+#filter-result { width: 100%; }
+.record-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px; scrollbar-width: thin; }
+.record-row { display: grid; grid-template-columns: minmax(0,1fr) 82px 26px; gap: 6px; align-items: center; min-height: 53px; border-bottom: 1px solid #edf0ee; padding: 7px 5px; border-radius: 5px; transition: background .12s; }
+.record-row:hover, .record-row.previewing, .record-row:focus-within { background: #f1f5f2; }
+.record-row:focus-visible { outline: 2px solid #608c75; outline-offset: -2px; }
+.record-identity { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.record-trajectory { font-size: 10px; color: #819087; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.record-robot { font-size: 12px; font-weight: 550; }
+.result-select { min-height: 29px; padding: 3px 6px; font-size: 11px; }
+.result-select.success { color: #287347; background: #edf7f0; border-color: #dcebe1; }
+.result-select.failure { color: #a04d42; background: #fcf1ef; border-color: #f0ded9; }
+.result-select.unlabeled { color: #977031; background: #fff8e9; }
+.delete-record { display: grid; place-items: center; min-height: 26px; height: 26px; width: 26px; padding: 0; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #96a29a; line-height: 1; box-shadow: none; }
+.delete-record:hover { color: #414141; background: #e5e5e5; border-color: transparent; box-shadow: none; }
+.delete-record svg { width: 12px; height: 12px; pointer-events: none; }
+.empty { padding: 28px 12px; font-size: 12px; line-height: 1.7; color: #829087; text-align: center; }
+.records-footer { padding: 12px; border-top: 1px solid #e7ece8; display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.records-footer button { font-size: 11px; min-height: 30px; }
+#clear { color: #9c645b; }
+.dashboard { display: grid; grid-template-rows: auto minmax(0,1fr) minmax(0,1fr); gap: 18px; min-height: 0; }
+.panel-section { min-height: 0; display: flex; flex-direction: column; gap: 9px; }
+.section-heading { min-height: 20px; }
+.section-heading h2 { color: #5c6c63; }
+.overlap-control { width:520px; max-width:100%; align-self:center; }
+.overlap-values { display:flex; justify-content:space-between; font-variant-numeric:tabular-nums; }
+.overlap-track { position:relative; height:30px; --range-left:0%; --range-right:100%; --left-shift:0px; --right-shift:0px; }
+.overlap-track::before { content:""; position:absolute; left:9px; right:9px; top:13px; height:4px; border-radius:2px; background:linear-gradient(to right,#dce3de 0 var(--range-left),#597063 var(--range-left) var(--range-right),#dce3de var(--range-right) 100%); }
+.overlap-track input { appearance:none; -webkit-appearance:none; position:absolute; inset:0; width:100%; height:30px; min-width:0; margin:0; padding:0; background:transparent; pointer-events:none; }
+.overlap-track input::-webkit-slider-runnable-track { height:4px; background:transparent; }
+.overlap-track input::-moz-range-track { height:4px; background:transparent; }
+.overlap-track input::-webkit-slider-thumb { appearance:none; -webkit-appearance:none; width:18px; height:18px; margin-top:-7px; border:2px solid #fff; border-radius:50%; background:#597063; box-shadow:0 0 0 1px #597063; pointer-events:auto; cursor:ew-resize; transform:translateX(var(--thumb-shift)); }
+.overlap-track input::-moz-range-thumb { width:14px; height:14px; border:2px solid #fff; border-radius:50%; background:#597063; box-shadow:0 0 0 1px #597063; pointer-events:auto; cursor:ew-resize; transform:translateX(var(--thumb-shift)); }
+#overlap-left { --thumb-shift:var(--left-shift); }
+#overlap-right { --thumb-shift:var(--right-shift); }
+.overlap-track input:disabled { opacity:.4; }
+.overlap-track input:disabled::-webkit-slider-thumb { pointer-events:none; }
+.overlap-track input:disabled::-moz-range-thumb { pointer-events:none; }
+#overlap-range-label { font-variant-numeric:tabular-nums; }
+.samples { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.samples.single { grid-template-columns: minmax(0,1fr); }
+.sample { min-width: 0; min-height: 0; padding: 9px 12px; background: #fff; border: 1px solid #dde4df; border-radius: 12px; display: flex; flex-direction: column; }
+.column-headers { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.column-headers.single { grid-template-columns: minmax(0,1fr); }
+.column-header { min-width: 0; display: grid; grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 18px; padding: 12px 16px; background: #fff; border: 1px solid #dde4df; border-radius: 12px; }
+.column-header .robot-title { font-size: 13px; font-weight: 650; }
+.robot-title { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.robot-dot { width: 7px; height: 7px; border-radius: 50%; background: #849b8d; }
+.stats { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 16px; align-items: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.stat-cell { display: flex; flex-direction: column; gap: 5px; align-items: flex-start; }
+.stat-cell + .stat-cell { border-left: 1px solid #e3e9e5; padding-left: 16px; }
+.stat-label { white-space: normal; font-size: 10px; line-height: 1.2; color: #748279; font-weight: 500; }
+.stats strong, .stats .rate { font-size: 23px; font-weight: 650; line-height: 1.15; letter-spacing: -.5px; }
+.stats .stat-count { display: flex; align-items: baseline; gap: 7px; }
+.stat-slash { font-weight: 400; color: #94a298; }
+.rate { color: #286440; }
+.plot-wrap { flex: 1; min-height: 0; display: flex; justify-content: center; padding: 2px 0; overflow: visible; }
+.plot { display: block; width: 100%; height: 100%; overflow: visible; }
+.plot .plate { fill: #242b28; stroke: #3d4942; stroke-width: .8; }
+.plot .grid { stroke: #b9c9c0; stroke-width: .5; opacity: .15; }
+.plot .zero { stroke: #dce8df; stroke-width: .65; opacity: .26; }
+.plot .robot { fill: #e5ece7; stroke: #bac9be; stroke-width: .7; }
+.plot .cube { fill: #efb15e; stroke: #ffdaa0; stroke-width: .9; }
+.plot .mark { stroke: #fff5de; stroke-width: .8; fill: none; }
+.outcomes { display: flex; gap: 8px; justify-content: center; padding-top: 4px; }
+.outcomes button { flex: 1; max-width: 185px; display: flex; gap: 12px; align-items: center; justify-content: center; min-height: 37px; font-size: 13px; font-weight: 600; }
+.legend { font-size: 11px; color: #748279; display: flex; gap: 13px; align-items: center; }
+.dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; margin-right: 5px; }
+.summary { min-height: 32px; padding-top: 4px; display: flex; justify-content: center; align-items: center; gap: 14px; font-size: 11px; color: #76857c; font-variant-numeric: tabular-nums; }
+.summary b { color: #4d6355; font-weight: 600; }
+.record-preview { position: fixed; z-index: 30; width: 266px; max-width: calc(100vw - 24px); padding: 14px; background: #fff; border: 1px solid #d7e1da; border-radius: 12px; box-shadow: 0 12px 36px #19362624, 0 2px 8px #19362612; }
+.preview-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+.preview-heading strong { display: block; font-size: 13px; }
+.preview-heading .record-trajectory { display: block; margin-top: 4px; }
+.preview-outcome { font-size: 11px; padding: 4px 7px; border-radius: 5px; background: #edf2ee; color: #597063; }
+.preview-outcome.success { background: #e7f4ec; color: #216841; }
+.preview-outcome.failure { background: #fbefed; color: #a04d42; }
+.record-preview .plot-wrap { display: block; padding: 0; }
+.record-preview .plot { height: auto; aspect-ratio: 1; }
+.notice { color: #8a3a23; font-size: 12px; padding: 9px 12px; background: #fff0e9; border-radius: 7px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+[hidden] { display: none!important; }
+@media(max-width:1050px) { body { padding: 16px; } main { height: calc(100dvh - 32px); } .workspace { grid-template-columns: 222px minmax(0,1fr); gap: 14px; } .sample { padding: 10px; } .column-header { padding: 12px; gap: 14px; } .stats strong, .stats .rate { font-size: 21px; } }
+@media(min-width:761px) and (max-width:900px) { .column-header { grid-template-columns: 1fr; gap: 8px; } }
+@media(max-width:760px) { main { height: auto; min-height: 0; } header { align-items: flex-start!important; } header .controls { gap: 8px; } #experiment-name { width: 140px; } .workspace { display: flex; flex-direction: column; } .dashboard { order: -1; grid-template-rows: auto auto auto; } .sample { height: 330px; } .records-panel { max-height: 400px; } .record-list { min-height: 120px; } .column-header { grid-template-columns: 1fr; gap: 10px; } .stats strong, .stats .rate { font-size: 21px; } .robot-title { gap: 5px; } h3 { font-size: 13px; } .outcomes button { gap: 6px; font-size: 12px; } }
+@media(max-width:440px) { body { padding: 12px; } .samples { gap: 8px; } .sample { padding: 8px; height: 300px; } .column-headers { gap: 8px; } .column-header { padding-inline: 8px; } .stats { gap: 12px; } .stat-cell + .stat-cell { padding-left: 12px; } .outcomes { gap: 4px; } .outcomes button { flex-direction: column; gap: 4px; padding: 6px 3px; } }
+
+.capture-controls { display:flex; justify-content:center; gap:7px; padding:6px 0; }
+.capture-status { text-align:center; font-size:11px; color:#72807a; min-height:16px; margin-bottom:12px; }
+#save-status { font-size:12px; color:#597063; }
+#save-root { max-width:65vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.storage-row { display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+dialog { width:min(1080px,95vw); max-height:92vh; border:1px solid #d7e1da; border-radius:12px; padding:16px; }
+dialog::backdrop { background:#13221dcc; }
+dialog svg { width:100%; max-height:72vh; display:block; }
+</style>
+</head>
+<body><main>
+<header class="row">
+ <div><h1>Cube capture</h1><div class="dimensions">Pick experiment · 200 × 200 mm plate · 30 mm cube</div></div>
+ <div class="controls"><label>Experiment <input id="experiment-name" type="text" aria-label="Experiment name" placeholder="Untitled experiment"></label><label>Robots <select id="robot-count"><option value="1">1</option><option value="2">2</option></select></label><button id="sample" class="primary" type="button">Capture all <kbd>Space</kbd></button></div>
+</header>
+<div id="warning" class="notice" hidden></div>
+<div class="workspace">
+ <aside class="records-panel" aria-label="Records">
+  <div class="records-head"><div class="row"><h2>Records</h2><span id="record-count" class="count"></span></div><p class="subtle">Latest first</p><select id="filter-result" aria-label="Filter result"><option value="all">All results</option><option value="success">Success</option><option value="failure">Fail</option><option value="unlabeled">Pending</option></select></div>
+  <div class="record-list"><div id="history"></div><div id="empty" class="empty"></div></div>
+  <div class="records-footer"><button id="export-json" type="button">Export JSON</button><button id="export-csv" type="button">Export CSV</button><button id="undo-delete" type="button" disabled>Undo delete</button><button id="clear" type="button">Clear all</button></div>
+ </aside>
+ <div class="dashboard">
+  <div id="robot-headers" class="column-headers" aria-label="Robot statistics"></div>
+  <section class="panel-section" aria-label="Captured initial state"><div class="row section-heading"><h2>Initial state</h2></div><div id="samples" class="samples"></div></section>
+  <section class="panel-section" aria-label="Recorded placements"><div class="row section-heading"><h2>Overlap</h2><span id="overlap-range-label" class="subtle">All trajectories</span><div class="legend"><span><i class="dot" style="background:#41bd90"></i>Success</span><span><i class="dot" style="background:#eb8188"></i>Fail</span><span id="pending-legend" hidden><i class="dot" style="background:#ffaf48"></i>Pending</span></div></div><div class="overlap-control subtle" role="group" aria-label="Trajectory range per robot"><div class="overlap-values"><label for="overlap-left">L <output id="overlap-left-label" for="overlap-left">1</output></label><label for="overlap-right">R <output id="overlap-right-label" for="overlap-right">1</output></label></div><div id="overlap-track" class="overlap-track"><input id="overlap-left" type="range" min="1" max="1" value="1" step="1" aria-label="First trajectory"><input id="overlap-right" type="range" min="1" max="1" value="1" step="1" aria-label="Last trajectory"></div></div><div id="overlap" class="samples"></div></section>
+ </div>
+</div>
+<div id="record-preview" class="record-preview" role="tooltip" hidden></div>
+<div class="storage-row"><span id="save-status" role="status">Connecting…</span><span id="save-root" class="subtle"></span><span class="subtle">Approximate positions · Robot at top · No episode control</span></div>
+<dialog id="image-dialog"><div class="row"><h2>Captured side frame</h2><button id="close-image">Close</button></div><div id="source-image"></div></dialog>
+<div id="announcement" class="sr-only" role="status" aria-live="polite"></div>
+</main>
+<script>
+
+'use strict';
+const $=id=>document.getElementById(id);
+const OUTCOMES=['unlabeled','success','failure'];
+const labels={unlabeled:'Pending',success:'Success',failure:'Fail'};
+const colors={unlabeled:'#ffaf48',success:'#41bd90',failure:'#eb8188'};
+const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const now=()=>new Date().toISOString();
+let state={robots:[],robot_count:0,records:[],experiment_name:''},rawState=null,busy=false,undo=null,nameTimer=null,nameDirty=false,nameSaving=false;
+function warn(text){$('warning').hidden=!text;$('warning').textContent=text;}
+function announce(text){$('announcement').textContent=text;}
+function visibleRobots(){return state.robots.slice(0,state.robot_count);}
+function current(robot){return state.records.filter(r=>r.robot_id===Number(robot)).at(-1);}
+function pending(robot){const r=current(robot);return r&&r.outcome==='unlabeled'?r:null;}
+// Keep original sampler coordinates: +X away from robot (down), +Y right.
+// Raw estimator coordinates stay unchanged in WS records; rotate then swap for UI/export.
+function placement(record,cal){
+ const p=record.result,base={...record,record_id:record.capture_id,robot_id:Number(record.robot_id),outcome:record.outcome||'unlabeled'};
+ if(!p)return {...base,x_mm:null,y_mm:null,angle_deg:null,footprint_mm:[]};
+ const turns={AB:0,BC:3,CD:2,DA:1}[cal.robot_edge];
+ const rotate=([x,y])=>[[x,y],[-y,x],[-x,-y],[y,-x]][turns];
+ const axes=q=>{const [x,y]=rotate(q);return [y,x];};
+ const [x,y]=axes([p.x_mm,p.y_mm]);
+ return {...base,x_mm:x,y_mm:y,angle_deg:((90-p.angle_deg_mod90-turns*90)%90+90)%90,footprint_mm:p.footprint_mm.map(axes)};
+}
+function footprint(p){return p.footprint_mm||[];}
+function displayPoint([x,y]){return [y,x];}
+async function api(path,data){
+ const response=await fetch(path,data===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json','X-Cube-Tracker':'1'},body:JSON.stringify(data)});
+ const result=await response.json();if(!response.ok)throw Error(result.error||`HTTP ${response.status}`);return result;
+}
+async function refresh(){
+ rawState=await api('/api/state');
+ const superseded=new Set(rawState.records.map(r=>r.supersedes));
+ state={...rawState,robots:rawState.robots.map(Number),robot_count:state.robot_count||rawState.robots.length,
+ records:rawState.records.filter(r=>!r.deleted&&!superseded.has(r.capture_id)).map(r=>placement(r,rawState.calibrations[r.robot_id]))};
+ render();
+ $('save-root').textContent=state.save_root;$('save-root').title=state.save_root;
+}
+function setBusy(value){busy=value;document.querySelectorAll('#sample,#samples button,#history select,#history button,#clear,#undo-delete,#robot-count').forEach(el=>el.disabled=value);if(!value)render();}
+async function mutate(path,data,after){
+ if(busy)return false;
+ setBusy(true);warn('');$('save-status').textContent='Saving to WS…';
+ try{await api(path,data);if(after)after();await refresh();$('save-status').textContent='Saved to WS · '+new Date().toLocaleTimeString();return true;}
+ catch(e){warn(e.message);$('save-status').textContent='Not saved · retry';return false;}
+ finally{setBusy(false);}
+}
+async function saveName(){
+ clearTimeout(nameTimer);nameTimer=null;
+ if(!nameDirty)return;
+ if(nameSaving){nameTimer=setTimeout(saveName,200);return;}
+ const name=$('experiment-name').value;nameSaving=true;
+ try{await api('/api/settings',{experiment_name:name});state.experiment_name=name;nameDirty=$('experiment-name').value!==name;if(!busy)$('save-status').textContent='Saved to WS · '+new Date().toLocaleTimeString();}
+ catch(e){warn('Experiment name not saved: '+e.message+' — edit the name to retry.');$('save-status').textContent='Name not saved';return;}
+ finally{nameSaving=false;}
+ if(nameDirty&&!nameTimer)nameTimer=setTimeout(saveName,400);
+}
+async function capture(robot,recapture=false){
+ const r=current(robot);
+ const ok=await mutate('/api/capture',{robot:String(robot),replace_id:recapture&&r?r.record_id:null},()=>{undo=null;});
+ if(ok){const saved=current(robot);announce('Robot '+robot+': captured and saved');if(saved.error)warn('Robot '+robot+': '+saved.error+' — image saved; use Recapture.');}
+}
+async function captureAll(){for(const robot of visibleRobots())await capture(robot);}
+async function changeOutcome(id,outcome){if(OUTCOMES.includes(outcome))await mutate('/api/record',{capture_id:id,outcome});}
+async function upsert(robot,outcome){const r=pending(robot);if(r&&r.result)await changeOutcome(r.record_id,outcome);}
+async function removeRecord(id){await mutate('/api/record',{capture_id:id,deleted:true},()=>{undo=id;});}
+async function restoreDeleted(){if(undo)await mutate('/api/record',{capture_id:undo,deleted:false},()=>{undo=null;});}
+function robotStats(robot,records=state.records){
+ const rows=records.filter(r=>r.robot_id===robot),success=rows.filter(r=>r.outcome==='success').length,fail=rows.filter(r=>r.outcome==='failure').length;
+ return {success,fail,total:success+fail,pending:rows.length-success-fail,rate:success+fail?Math.round(100*success/(success+fail))+'%':'—'};
+}
+function statsMarkup(robot){
+ const s=robotStats(robot);
+ return `<div class="stats" aria-label="${s.success} successes out of ${s.total} attempts, ${s.rate}"><div class="stat-cell"><span class="stat-label">Success / attempts</span><strong class="stat-count"><span>${s.success}</span><span class="stat-slash">/</span><span>${s.total}</span></strong></div><div class="stat-cell"><span class="stat-label">Success rate</span><span class="rate">${s.rate}</span></div></div>`;
+}
+function renderRobotHeaders(){
+ $('robot-headers').className='column-headers'+(state.robot_count===1?' single':'');
+ $('robot-headers').innerHTML=visibleRobots().map(robot=>`<div class="column-header"><h3 class="robot-title"><span class="robot-dot"></span>Robot ${robot}</h3>${statsMarkup(robot)}</div>`).join('');
+}
+function plotMarkup(content,title){
+ let grid='';for(let v=-80;v<=80;v+=20)grid+=`<path class="${v===0?'zero':'grid'}" d="M${v} -100V100 M-100 ${v}H100"/>`;
+ return `<div class="plot-wrap"><svg class="plot" viewBox="-101 -101 202 202" role="img" aria-label="${esc(title)}"><title>${esc(title)}</title><rect class="robot" x="-7" y="-112" width="14" height="6" rx="2"/><path d="M-4 -106V-102H-2 M4 -106V-102H2" stroke="#8ca592" stroke-width="1.1" fill="none"/><rect class="plate" x="-100" y="-100" width="200" height="200" rx="1"/>${grid}${content}</svg></div>`;
+}
+function cubeMarkup(p){
+ if(!p||!p.result)return "";
+ const points=footprint(p).map(q=>displayPoint(q).join(',')).join(' '),[cx,cy]=displayPoint([p.x_mm,p.y_mm]);
+ const t=p.angle_deg*Math.PI/180,end=displayPoint([p.x_mm+11*Math.cos(t),p.y_mm+11*Math.sin(t)]);
+ return `<polygon class="cube" points="${points}"/><path class="mark" d="M${cx-2} ${cy}h4 M${cx} ${cy-2}v4 M${cx} ${cy}L${end[0]} ${end[1]}"/>`;
+}
+// Per-robot order among current records; filtering does not change these numbers.
+function trajectoryNumbers(){
+ const counters=[0,0],numbers=new Map();
+ for(const record of state.records)numbers.set(record.record_id,++counters[record.robot_id]);
+ return numbers;
+}
+let previewRow=null,previewTimer=null;
+function hideRecordPreview(){
+ clearTimeout(previewTimer);
+ if(previewRow){previewRow.classList.remove('previewing');previewRow.removeAttribute('aria-describedby');}
+ previewRow=null;$('record-preview').hidden=true;
+}
+function schedulePreviewHide(){clearTimeout(previewTimer);previewTimer=setTimeout(hideRecordPreview,120);}
+function previewPosition(rowRect,panelRect,width,height,viewportWidth,viewportHeight){
+ const margin=12,gap=10;
+ let left=panelRect.right+gap,top=rowRect.top;
+ if(left+width>viewportWidth-margin){left=Math.min(rowRect.left,viewportWidth-width-margin);top=rowRect.bottom+gap;}
+ return {left:Math.max(margin,Math.min(left,viewportWidth-width-margin)),top:Math.max(margin,Math.min(top,viewportHeight-height-margin))};
+}
+function showRecordPreview(row){
+ const record=state.records.find(r=>r.record_id===row.dataset.previewRecord);
+ if(!record)return;
+ clearTimeout(previewTimer);
+ if(previewRow===row&&!$('record-preview').hidden)return;
+ hideRecordPreview();previewRow=row;
+ const number=trajectoryNumbers().get(record.record_id),preview=$('record-preview');
+ preview.innerHTML=`<div class="preview-heading"><div><strong>Robot ${record.robot_id}</strong><span class="record-trajectory">Trajectory ${number}</span></div><span class="preview-outcome ${record.outcome}">${labels[record.outcome]}</span></div>${plotMarkup(cubeMarkup(record),`Robot ${record.robot_id}, trajectory ${number}: recorded cube placement`)} `;
+ preview.hidden=false;row.classList.add('previewing');row.setAttribute('aria-describedby','record-preview');
+ const position=previewPosition(row.getBoundingClientRect(),row.closest('.records-panel').getBoundingClientRect(),preview.offsetWidth,preview.offsetHeight,window.innerWidth,window.innerHeight);
+ preview.style.left=position.left+'px';preview.style.top=position.top+'px';
+}
+function renderDraft(){
+ $('robot-count').innerHTML=state.robots.length===2?'<option value="1">1</option><option value="2">2</option>':`<option value="1">1 (Robot ${state.robots[0]})</option>`;
+ $('robot-count').value=String(state.robot_count);$('samples').className='samples'+(state.robot_count===1?' single':'');
+ $('samples').innerHTML=visibleRobots().map(robot=>{
+  const r=pending(robot),keys=robot===0?['A','S']:['K','L'],valid=r&&r.result;
+  const text=!r?'Place cube, then Capture':r.error?'Detection failed — Recapture':`${labels[r.outcome]} · x ${r.x_mm.toFixed(1)}, y ${r.y_mm.toFixed(1)} mm · ${r.angle_deg.toFixed(1)}°${r.result.status==='review'?' · Review fit':''}`;
+  return `<article class="sample"><div class="capture-controls"><button class="primary capture" data-capture="${robot}">Capture</button><button data-recapture="${robot}" ${!r||r.outcome!=='unlabeled'?'disabled':''}>Recapture</button><button data-image="${r?r.record_id:''}" ${!r?'disabled':''}>Frame</button></div><div class="capture-status">${esc(text)}</div>${plotMarkup(cubeMarkup(r),`Robot ${robot}: captured cube placement`)}<div class="outcomes"><button class="success" data-robot="${robot}" data-outcome="success" ${!valid?'disabled':''}>Success <kbd>${keys[0]}</kbd></button><button class="failure" data-robot="${robot}" data-outcome="failure" ${!valid?'disabled':''}>Fail <kbd>${keys[1]}</kbd></button></div></article>`;
+ }).join('');
+}
+function filteredRecords(){return state.records.filter(r=>$('filter-result').value==='all'||r.outcome===$('filter-result').value);}
+let overlapLeft=1,overlapRight=null; // null follows the latest capture; default is all.
+function renderHistory(){
+ hideRecordPreview();
+ const rows=filteredRecords(),numbers=trajectoryNumbers();
+ const count=Math.max(0,...visibleRobots().map(robot=>state.records.filter(r=>r.robot_id===robot).length));
+ const max=Math.max(1,count),right=overlapRight===null?max:Math.min(overlapRight,max);
+ overlapLeft=Math.min(overlapLeft,right);
+ if(overlapRight!==null)overlapRight=right;
+ for(const [side,value] of [['left',overlapLeft],['right',right]]){
+  const slider=$('overlap-'+side);
+  slider.max=String(max);slider.disabled=count<2;slider.value=String(value);
+  $('overlap-'+side+'-label').textContent=count?String(value):'—';
+  slider.setAttribute('aria-valuetext',count?`Trajectory ${value}`:'No trajectories');
+ }
+ const track=$('overlap-track'),percent=value=>100*(value-1)/Math.max(1,max-1)+'%';
+ track.style.setProperty('--range-left',percent(overlapLeft));
+ track.style.setProperty('--range-right',percent(right));
+ // Separate coincident thumbs slightly so either endpoint remains draggable.
+ track.style.setProperty('--left-shift',overlapLeft===right?'-8px':'0px');
+ track.style.setProperty('--right-shift',overlapLeft===right?'8px':'0px');
+ $('overlap-range-label').textContent=count?`Trajectories [${overlapLeft}, ${right}] per robot${overlapLeft===1&&right===count?' · All':''}`:'No trajectories';
+ $('overlap').className='samples'+(state.robot_count===1?' single':'');
+ $('pending-legend').hidden=!rows.some(r=>r.outcome==='unlabeled');
+ $('filter-result').querySelector('option[value="unlabeled"]').hidden=!state.records.some(r=>r.outcome==='unlabeled')&&$('filter-result').value!=='unlabeled';
+ $('overlap').innerHTML=visibleRobots().map(robot=>{
+  const records=rows.filter(r=>r.robot_id===robot&&numbers.get(r.record_id)>=overlapLeft&&numbers.get(r.record_id)<=right),s=robotStats(robot,records);
+  const shapes=records.map(r=>{
+   const points=footprint(r).map(p=>displayPoint(p).join(',')).join(' ');
+   return `<polygon points="${points}" fill="${colors[r.outcome]}" fill-opacity=".12" stroke="${colors[r.outcome]}" stroke-width=".7"><title>${labels[r.outcome]}</title></polygon>`;
+  }).join('');
+  return `<article class="sample" data-overlap-robot="${robot}">${plotMarkup(shapes,`Robot ${robot}: recorded cube footprints`)}<div class="summary"><span><b>${s.success}</b> success</span><span><b>${s.fail}</b> fail</span>${s.pending?`<span><b>${s.pending}</b> pending</span>`:''}</div></article>`;
+ }).join('');
+ $('history').innerHTML=rows.slice().reverse().map(r=>`<div class="record-row" tabindex="0" data-preview-record="${esc(r.record_id)}" aria-label="Robot ${r.robot_id}, trajectory ${numbers.get(r.record_id)}, ${labels[r.outcome]}"><span class="record-identity"><span class="record-robot">Robot ${r.robot_id}</span><span class="record-trajectory">Trajectory ${numbers.get(r.record_id)}</span></span><select ${!r.result?'disabled':''} class="result-select ${r.outcome}" data-record="${esc(r.record_id)}" aria-label="Result for Robot ${r.robot_id}, recorded ${esc(r.recorded_at)}">${(r.outcome==='unlabeled'?OUTCOMES:['success','failure']).map(o=>`<option value="${o}" ${r.outcome===o?'selected':''} ${o==='unlabeled'?'disabled':''}>${labels[o]}</option>`).join('')}</select><button class="delete-record" data-delete="${esc(r.record_id)}" aria-label="Delete Robot ${r.robot_id} trajectory ${numbers.get(r.record_id)}" title="Delete record"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3L9 9M9 3L3 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div>`).join('');
+ $('record-count').textContent=String(state.records.length);$('empty').textContent=rows.length?'':state.records.length?'No matching records.':'No records yet. Place a cube and press Capture.';$('empty').hidden=rows.length>0;
+ $('export-json').disabled=$('export-csv').disabled=$('clear').disabled=!state.records.length;$('undo-delete').disabled=!undo;
+}
+function render(){renderRobotHeaders();if(!nameDirty&&!nameSaving)$('experiment-name').value=state.experiment_name;renderDraft();renderHistory();}
+function showImage(id){
+ const r=state.records.find(r=>r.record_id===id);if(!r)return;
+ const cal=state.calibrations[r.robot_id],p=r.result;
+ const points=a=>a.map(q=>q.join(',')).join(' ');
+ let overlay='';
+ if(p){
+  overlay=`<polygon points="${points(p.plate_corners_px)}" stroke="#66eaff" stroke-width="3" fill="none"/><polygon points="${points(p.detected_contour_px)}" stroke="#ffdd55" stroke-width="2" fill="none"/>`;
+  const v=p.projected_vertices_px;
+  for(const [a,b] of [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]])overlay+=`<path d="M${v[a].join(' ')}L${v[b].join(' ')}" stroke="#55ff88" stroke-width="2"/>`;
+ }
+ $('source-image').innerHTML=`<svg viewBox="0 0 ${cal.image_size.join(' ')}"><image href="/${r.image_path}" width="${cal.image_size[0]}" height="${cal.image_size[1]}"/>${overlay}</svg><p class="subtle">Robot ${r.robot_id} · ${esc(r.recorded_at)} · ${esc(r.error||'Cyan: plate · Yellow: detection · Green: fitted cube · Approximate calibration')}</p>`;
+ $('image-dialog').showModal();
+}
+// Same flat JSON fields as the sampler, with capture ID and coordinate convention.
+function exportData(){return state.records.map(r=>({experiment_name:$('experiment-name').value,robot_id:r.robot_id,x:r.x_mm,y:r.y_mm,angle:r.angle_deg,footprint:r.footprint_mm,success:r.outcome==='unlabeled'?null:r.outcome==='success',recorded_at:r.recorded_at,capture_id:r.record_id,coordinate_frame:'plate-centered-x-away-y-right',image_path:r.image_path,...(r.source?.collection_attempt_id?{collection_attempt_id:r.source.collection_attempt_id}:{})}));}
+function csvData(data){const fields=['experiment_name','robot_id','x','y','angle','footprint','success','recorded_at','capture_id','coordinate_frame','image_path','collection_attempt_id'];const cell=v=>'"'+(v==null?'':typeof v==='object'?JSON.stringify(v):String(v)).replace(/"/g,'""')+'"';return '\uFEFF'+fields.join(',')+'\r\n'+data.map(r=>fields.map(k=>cell(r[k])).join(',')).join('\r\n')+'\r\n';}
+function download(format){const data=exportData(),stamp=now().replace(/[:.]/g,'-'),text=format==='json'?JSON.stringify(data,null,2):csvData(data),url=URL.createObjectURL(new Blob([text],{type:format==='json'?'application/json;charset=utf-8':'text/csv;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download=`cube-records_${stamp}.${format}`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
+
+$('experiment-name').addEventListener('input',()=>{nameDirty=true;clearTimeout(nameTimer);$('save-status').textContent='Saving name…';nameTimer=setTimeout(saveName,400);});
+$('sample').addEventListener('click',()=>{if(!busy)captureAll();});
+$('robot-count').addEventListener('change',()=>{state.robot_count=Number($('robot-count').value);render();});
+$('samples').addEventListener('click',event=>{
+ const b=event.target.closest('button');if(!b||b.disabled)return;
+ if(b.dataset.capture!==undefined)capture(b.dataset.capture);
+ else if(b.dataset.recapture!==undefined)capture(b.dataset.recapture,true);
+ else if(b.dataset.image)showImage(b.dataset.image);
+ else if(b.dataset.outcome)upsert(Number(b.dataset.robot),b.dataset.outcome);
+});
+$('filter-result').addEventListener('change',renderHistory);
+$('overlap-left').addEventListener('input',event=>{
+ overlapLeft=Math.min(Number(event.target.value),Number($('overlap-right').value));
+ renderHistory();
+});
+$('overlap-right').addEventListener('input',event=>{
+ const value=Math.max(Number(event.target.value),overlapLeft);
+ overlapRight=value===Number(event.target.max)?null:value;
+ renderHistory();
+});
+$('history').addEventListener('change',event=>{if(event.target.tagName==='SELECT')changeOutcome(event.target.dataset.record,event.target.value);});
+$('history').addEventListener('click',event=>{const b=event.target.closest('button[data-delete]');if(b)removeRecord(b.dataset.delete);});
+$('history').addEventListener('pointerover',event=>{const row=event.target.closest('[data-preview-record]');if(row)showRecordPreview(row);});
+$('history').addEventListener('pointerout',event=>{const row=event.target.closest('[data-preview-record]');if(row&&!row.contains(event.relatedTarget))schedulePreviewHide();});
+$('history').addEventListener('focusin',event=>{const row=event.target.closest('[data-preview-record]');if(row)showRecordPreview(row);});
+$('history').addEventListener('focusout',event=>{const row=event.target.closest('[data-preview-record]');if(row&&!row.contains(event.relatedTarget))schedulePreviewHide();});
+$('record-preview').addEventListener('pointerenter',()=>clearTimeout(previewTimer));
+$('record-preview').addEventListener('pointerleave',schedulePreviewHide);
+document.addEventListener('scroll',hideRecordPreview,true);
+window.addEventListener('resize',hideRecordPreview);
+
+$('undo-delete').addEventListener('click',restoreDeleted);
+$('clear').addEventListener('click',()=>{if(confirm(`Remove all ${state.records.length} records from this session?`))mutate('/api/clear',{},()=>{undo=null;});});
+$('export-json').addEventListener('click',()=>download('json'));$('export-csv').addEventListener('click',()=>download('csv'));
+$('close-image').addEventListener('click',()=>$('image-dialog').close());
+document.addEventListener('keydown',event=>{
+ if(event.code==='Escape'){hideRecordPreview();return;}
+ if(busy||$('image-dialog').open||event.repeat||event.isComposing||event.altKey||event.ctrlKey||event.metaKey)return;
+ if(/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)||event.target.isContentEditable)return;
+ const shortcuts={KeyA:[0,'success'],KeyS:[0,'failure'],KeyK:[1,'success'],KeyL:[1,'failure']},action=shortcuts[event.code];
+ if(action&&visibleRobots().includes(action[0])){event.preventDefault();upsert(...action);return;}
+ if(event.code==='Space'&&event.target.tagName!=='BUTTON'){event.preventDefault();captureAll();}
+});
+window.addEventListener('beforeunload',event=>{if(busy||nameDirty||nameSaving){event.preventDefault();event.returnValue='';}});
+refresh().then(()=>{$('save-status').textContent=state.offline?'Offline demo · saved frames only':'Saved on WS · ready to capture';}).catch(e=>{warn(e.message);$('save-status').textContent='Disconnected';});
+
+</script></body></html>

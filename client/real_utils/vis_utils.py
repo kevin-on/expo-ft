@@ -20,3 +20,4 @@ def save_episode_video(frames, video_dir, ep_count, fps=30, quality=8, prefix="r
         logging.getLogger(__name__).info("Saved raw video to %s", out_path)
     except Exception as e:
         logging.getLogger(__name__).warning("Failed to save raw video: %s", e)
+    return out_path  # Also identify a partial file if encoding failed.

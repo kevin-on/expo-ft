@@ -27,7 +27,6 @@ def run(sock, base, payload, options):
     from expo_ft.env.robot_eval import RobotEvaluation
     from expo_ft.env.env_client import EnvClientWrapper
     import numpy as np
-    import queue
     task = task_config(options['task'])
     meta = manifest(payload)['metadata']
     output = Path(options['output'])
@@ -60,36 +59,37 @@ def run(sock, base, payload, options):
     else: policy.agent = policy.agent.replace(rng=jax.random.PRNGKey(options['seed']))
     envs = {}
     session = None
-    rows = []
     try:
         for r,request in requests.items():
             envs[r] = EnvClientWrapper(request,host=options['host'],port=options['base_port']+r,recover=False,lazy=True)
         session = RobotEvaluation(envs,lambda obs: policy.sample_actions(obs,only_base_actions=meta['kind']=='sft')[0],
             replan_steps=meta['replan_steps'],control_hz=task.control_hz,max_steps=task.auto_reset_steps)
-        with (output/'episodes.jsonl').open('x') as stream:
-            def drain():
-                while True:
-                    try: row = session.results.get_nowait()
-                    except queue.Empty: break
-                    rows.append(row);stream.write(json.dumps(row)+'\n');stream.flush()
-            session.prepare()
-            try:
-                while True:
-                    ready = session.poll(); drain()
+        from expo_ft.env.eval_records import EvaluationLog
+        records = EvaluationLog(output/'episodes.jsonl')
+        session.prepare()
+        try:
+            while True:
+                session.poll(); records.drain(session.results)
+                states = session.snapshot()
+                complete = all(s['episodes']>=options['episodes'] for s in states.values())
+                send_packet(sock,dict(phase='Target reached — D/F to undo, Esc to finish' if complete else 'Eval',
+                                      robots=states,max_steps=session.max_steps))
+                if not select.select([sock],[],[],.1)[0]: continue
+                message,_ = receive_packet(sock)
+                if message['command']=='stop': break
+                if message['command']=='reset':
+                    session.reset_ready(message['robot'])
+                if message['command']=='discard':
+                    session.discard(message['robot'])
+                if message['command']=='start':
                     states = session.snapshot()
-                    send_packet(sock,dict(phase='Eval',robots=states,max_steps=session.max_steps))
-                    if ready and all(s['episodes']>=options['episodes'] for s in states.values()): break
-                    if not select.select([sock],[],[],.1)[0]: continue
-                    message,_ = receive_packet(sock)
-                    if message['command']=='stop': break
-                    if message['command']=='reset':
-                        session.reset_ready(message['robot'])
-                    if message['command']=='start':
-                        selected = message.get('robots',list(states))
-                        if all(r in states and states[r]['episodes']<options['episodes'] for r in selected):
-                            session.start({r:states[r]['episodes']+1 for r in selected}, selected)
-            finally:
-                session.close();drain()
+                    selected = [r for r in message.get('robots',list(states))
+                                if r in states and states[r]['status']=='ready'
+                                and states[r]['episodes']<options['episodes']]
+                    if selected:
+                        session.start({r:states[r]['episodes']+1 for r in selected}, selected)
+        finally:
+            session.close();records.drain(session.results)
     finally:
         if session is not None: session.close()
         for env in envs.values(): env.close()

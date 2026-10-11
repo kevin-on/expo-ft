@@ -118,79 +118,12 @@ Existing learner config files can contain legacy SHA-256 normalization fields;
 those files remain unchanged and are checked by their legacy loader. SSH/TLS
 security and transport's internal message identifiers are unchanged.
 
-## Start transport once, reuse the relay
+## Execution
 
-Use the existing SSH relay; do not launch or restart it from this tool. The latest
-relay supports manual add/remove, **no automatic SSH reconnect**, and transport
-telemetry. Preserve `relay_state_file`, `stats_file`, TLS/token paths, peers, and
-chunk settings in transport configs. Follow [the split operating guide](../scripts/split/README.md).
-The new application requires this revision of both transport sidecars (`next`
-and `progress` local operations). Do not attach to sidecars used by a running
-training job. Reusing SSH tunnels does not mean sharing a live training mailbox.
-
-Keep the authentication agent and relay in a separate tmux session (for example,
-`links`) so eval and online FT can reuse them when compute hosts and ports match.
-The RAM transport has a separate lifetime: if either sidecar restarts, the peer
-rejects the changed session epoch. Stop both applications and sidecars, use fresh
-mailbox directories on both sides, then restart them together. Retrying the sender
-command alone does not clear this failure. Launchers that stop their sidecar on
-exit require this procedure even when only the receiver TUI was quit. Preserve the
-SSH relay and agent during this restart.
-
-On both compute machines start a transport with its normal matching config and a
-**fresh private mailbox**. Keep the two sidecars alive across multiple sends:
-
-```bash
-python -m expo_ft.distributed.transport --config /path/to/transport.json
-```
-
-ILIAD compute, interactive terminal, expose one GPU:
-
-```bash
-python -m expo_ft.eval.server \
-  --mailbox /path/to/inference-mailbox \
-  --base-params /local/pi05_base/params \
-  --experiments-root /iliad/u/kevinon/experiments/expo-ft \
-  --client-video-dir /scr/kevinon/workspace/expo-ft-fork/data/videos \
-  --robots 0 1 --episodes 30
-```
-
-The optional `--weights /.../trainable_weights.bin` loads a saved packet into RAM.
-`--platform cpu` is for isolated testing only. Do not run actual models on the robot WS.
-
-DeltaAI compute, sender (CPU-only, same runtime/source and existing sender mailbox):
-
-```bash
-python -m expo_ft.eval.send \
-  --mailbox /path/to/learner-mailbox \
-  --experiments-root /local/experiments/expo-ft --kind online \
-  --checkpoint-path online/my-training-run/checkpoints/12430 \
-  --training-run-id my-training-run \
-  --initial-sft-checkpoint /local/initial-sft/<step>
-
-python -m expo_ft.eval.send \
-  --mailbox /path/to/learner-mailbox \
-  --experiments-root /local/experiments/expo-ft --kind sft \
-  --checkpoint-path sft/my-sft-run/checkpoints/4999 \
-  --training-run-id my-sft-run
-```
-
-The source is `<experiments-root>/<checkpoint-path>` and exactly the same relative
-path is sent to ILIAD. If source files have not yet moved into the shared layout,
-use `--checkpoint /old/absolute/checkpoint/path` instead of `--experiments-root`,
-still specifying the registered `--checkpoint-path` and `--training-run-id`.
-The old absolute location is never used as a destination or placed in the eval record.
-Re-sending `--weights` preserves its embedded path/ID and does not allow overrides.
-Prototype `EXPOEV01` packets predate relative-path metadata; re-export those rather
-than guessing a new destination. The current envelope is `EXPOEV02`.
-SFT `--replan-steps` defaults to 8; online uses its checkpoint-owned value.
-`--weights /.../trainable_weights.bin` re-sends an existing export instead of extracting
-again. Sender checks receiver admission before reading model data. Finite transfer
-reservations prevent a dead sender from blocking eval forever; expired sends must
-be retried, not automatically installed. See sidecar quotas/timeouts for large
-checkpoints. The sender currently reads the full online Orbax agent onto CPU to
-extract the target critic, then discards training state; this never sends optimizer
-bytes over the relay but still incurs source-disk read time.
+Use [Experiment operations](operations.md) for shared relay/transport setup,
+container bindings, local-weight loading, sender/receiver commands, robot
+selection, episode/step limits, and restart/stop procedures. The format and
+receiver state machine described above apply to those commands.
 
 ## Config compatibility
 

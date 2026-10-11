@@ -6,6 +6,7 @@ import importlib.util
 import io
 from pathlib import Path
 import threading
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,9 +21,9 @@ def terminal_env(writer):
     tree = ast.parse((ROOT / "client/envs/droid_env.py").read_text())
     klass = next(n for n in tree.body if getattr(n, "name", None) == "DroidEnv")
     klass.bases = []
-    klass.body = [n for n in klass.body if getattr(n, "name", None) == "get_info_for_step"]
+    klass.body = [n for n in klass.body if getattr(n, "name", None) in ("get_info_for_step", "discard_last_episode")]
     saves = []
-    ns = {"success_detector_manual": lambda: None,
+    ns = {"Path": Path, "success_detector_manual": lambda: None,
           "save_episode_video_to_disk": lambda *a, **kw: saves.append((a, kw))}
     exec(compile(ast.Module(body=[klass], type_ignores=[]), "<terminal-handler>", "exec"), ns)
     env = ns["DroidEnv"]()
@@ -39,6 +40,30 @@ def terminal_env(writer):
 
 
 class AsyncVideoTests(unittest.TestCase):
+    def test_completed_discard_only_deletes_owned_files_after_all_encoders_finish(self):
+        entered, release = threading.Event(), threading.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            keep = Path(directory)/'unrelated.mp4'; keep.write_bytes(b'keep')
+            def save(frames, video_dir, episode, prefix):
+                path = Path(directory)/(prefix+'.mp4'); path.write_bytes(b'partial')
+                entered.set(); release.wait(3)
+                path.write_bytes(b'complete')
+                return path
+            writer = EpisodeVideoWriter(save)
+            env, _ = terminal_env(writer)
+            try:
+                with redirect_stdout(io.StringIO()): env.get_info_for_step()
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(env.discard_last_episode())
+                self.assertEqual(env._ep_count, 4)
+                release.set(); writer.close()
+                self.assertTrue(env.discard_last_episode())
+                self.assertEqual(env._ep_count, 3)
+                self.assertEqual(list(Path(directory).iterdir()), [keep])
+                self.assertFalse(env.discard_last_episode())
+            finally:
+                release.set(); writer.close()
+
     def test_preparation_failure_is_logged_and_other_views_still_save(self):
         saved = []
         def prepare(prefix, frame):

@@ -14,10 +14,19 @@ case "$ROBOT_ID" in
 esac
 NUM_EPISODES=${NUM_EPISODES:-15}
 SAVE_ROOT=${SAVE_ROOT:-data/pick_cube_balance/robot${ROBOT_ID}}
+CUBE_ARGS=()
+if [[ ${CUBE_CAPTURE:-0} == 1 ]]; then
+    CUBE_SOCKET_DIR=${CUBE_SOCKET_DIR:-${TMPDIR:-/tmp}/expo-cube-collection-${UID}}
+    CUBE_ARGS=(--cube_snapshot_socket "$CUBE_SOCKET_DIR/robot-${ROBOT_ID}.sock")
+    echo 'Collection Cube web (run in another WS terminal; online/eval uses 8765):'
+    printf 'client/.venv/bin/python -m client.cube_tracker.server --port %q --robots %q --socket-dir %q --save-root %q\n' \
+        "${CUBE_PORT:-8766}" "$ROBOT_ID" "$CUBE_SOCKET_DIR" "$SAVE_ROOT/cube-records"
+fi
 
 exec python -m client.collect_data \
     --save_root "$SAVE_ROOT" \
     --num_episodes "$NUM_EPISODES" \
     --task_config configs/task/pick.py \
     --robot_config "configs/robots/robot-${ROBOT_ID}.json" \
+    "${CUBE_ARGS[@]}" \
     "$@"

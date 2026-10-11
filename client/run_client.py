@@ -80,8 +80,11 @@ class Args:
     robot_config: Optional[str] = None
     # CPU encoding threads per MP4 writer (not a process-wide CPU cap).
     video_encoder_threads: int = 2
+    # Optional private Unix socket for the independent WS cube recorder.
+    cube_snapshot_socket: Optional[str] = None
 
 
+_cube_snapshot_bridge = None
 _env_storage: Dict[str, Any] = {}
 _eval_env_ids: set[str] = set()
 _config_task_path: Optional[str] = None
@@ -296,8 +299,11 @@ async def _handle_environment_request(websocket):
                         env_kwargs["async_video"] = True
                     frame = ModelFrame(task_config.get('model_frame'), require_explicit=True)
                     env = task_config.env(**env_kwargs)
+                    env._coordinated_eval = coordinated_eval
                     env._model_frame = frame
                     _env_storage[env_id] = env
+                    if _cube_snapshot_bridge is not None:
+                        _cube_snapshot_bridge.register(env_id, env)
                     if env_usage == "eval" and task_config.env_type == "droid" and not coordinated_eval:
                         _eval_env_ids.add(env_id)
                     logger.info(f"Environment {env_id} created successfully")
@@ -343,6 +349,14 @@ async def _handle_environment_request(websocket):
                         # before the first action. get_observation records this frame.
                         response = {"status": "success", "observation": _model_observation(env, env.get_observation()),
                                     "observation_metadata": getattr(env, "observation_metadata", {})}
+                    await websocket.send(packer.pack(response))
+
+                elif operation == "discard_last_episode":
+                    env = _env_storage.get(request["env_id"])
+                    if env is None or not getattr(env, '_coordinated_eval', False):
+                        response = {"status": "error", "message": "Discard requires coordinated eval"}
+                    else:
+                        response = {"status": "success", "discarded": env.discard_last_episode()}
                     await websocket.send(packer.pack(response))
 
                 elif operation == "step":
@@ -500,6 +514,8 @@ async def _handle_environment_request(websocket):
     except Exception as e:
         logger.error(f"Unexpected error in request handler: {e}", exc_info=True)
     finally:
+        if _cube_snapshot_bridge is not None:
+            _cube_snapshot_bridge.clear()
         for env in _env_storage.values():
             env.close()
         _env_storage.clear()
@@ -541,19 +557,26 @@ async def _run_client(
 
 async def main_async(args: Args) -> None:
     """Main async entry point."""
-    global _robot_config, _video_encoder_threads
+    global _robot_config, _video_encoder_threads, _cube_snapshot_bridge
     if args.video_encoder_threads < 1:
         raise ValueError("video_encoder_threads must be positive")
     _video_encoder_threads = args.video_encoder_threads
     if args.robot_config:
         with open(args.robot_config) as file:
             _robot_config = json.load(file)
-    await _run_client(
-        args.host,
-        args.port,
-        args.config_task_path,
-        args.step_timing_threshold_ms,
-    )
+    socket_path = args.cube_snapshot_socket or os.environ.get("EXPO_CUBE_SNAPSHOT_SOCKET")
+    if socket_path:
+        from client.cube_tracker.bridge import SnapshotBridge
+        _cube_snapshot_bridge = SnapshotBridge(socket_path).start()
+        logging.getLogger(__name__).info("Cube snapshots available at %s", socket_path)
+    try:
+        await _run_client(
+            args.host, args.port, args.config_task_path, args.step_timing_threshold_ms,
+        )
+    finally:
+        if _cube_snapshot_bridge is not None:
+            _cube_snapshot_bridge.close()
+            _cube_snapshot_bridge = None
 
 def main(args: Args) -> None:
     """Main entry point."""

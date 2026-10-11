@@ -5,13 +5,13 @@ import importlib.util
 import json
 import logging
 from pathlib import Path
-import queue
 import select
 import sys
 import termios
 import tty
 
 from expo_ft.env.robot_eval import RobotEvaluation
+from expo_ft.env.eval_records import EvaluationLog
 from expo_ft.env.rollout_timing import format_rollout_metrics
 
 
@@ -27,30 +27,27 @@ def keyboard():
 
 
 def display(session, episodes):
-    lines = ['Policy evaluation | Space: start when ALL ready | r/t: reset READY robot0/1 | q: quit']
+    lines = ['Policy evaluation | Space: start when ALL ready | r/t: reset READY robot0/1 | q: quit',
+             'D/F: discard active / undo last READY episode, robot0/1']
     for robot, state in session.snapshot().items():
         last = '-' if state['last'] is None else ('SUCCESS' if state['last'] else 'FAIL')
         lines.append(f"robot{robot}: {state['status']:<18} step {state['steps']:3}/{session.max_steps} "
                      f"episodes {state['episodes']}/{episodes} success {state['successes']}/{state['episodes']} last {last}")
         lines.append('       ' + format_rollout_metrics(state))
+        if state.get('notice'): lines.append('       ' + state['notice'])
+    if all(s['episodes'] >= episodes for s in session.snapshot().values()):
+        lines.append('Target reached — D/F to undo, q to finish')
     sys.stdout.write('\033[H\033[J'+'\n'.join(lines)+'\n');sys.stdout.flush()
 
 
-def drive(session, episodes, stream, fd):
+def drive(session, episodes, records, fd):
     session.prepare()
-    number = 0
-    def drain():
-        while True:
-            try: row = session.results.get_nowait()
-            except queue.Empty: break
-            stream.write(json.dumps(row)+'\n');stream.flush()
     try:
         while True:
             ready = session.poll()
-            drain()
+            records.drain(session.results)
             display(session, episodes)
-            if ready and number >= episodes:
-                return
+            states = session.snapshot()
             readable,_,_ = select.select([fd],[],[],0.1)
             if not readable:
                 continue
@@ -58,13 +55,16 @@ def drive(session, episodes, stream, fd):
             key = os.read(fd,4096)
             if not key or any(k in key for k in (b'q',b'Q',b'\x03')):
                 return
-            if b'r' in key or b't' in key:
+            if b'd' in key.lower() or b'f' in key.lower():
+                session.discard(0 if b'd' in key.lower() else 1)
+            elif b'r' in key or b't' in key:
                 session.reset_ready(0 if b'r' in key else 1)
-            elif b' ' in key and ready and number < episodes and session.start(number+1):
-                number += 1
+            elif b' ' in key and ready:
+                selected = [r for r,s in states.items() if s['episodes'] < episodes]
+                session.start({r:states[r]['episodes']+1 for r in selected}, selected)
     finally:
         session.close()
-        drain()
+        records.drain(session.results)
 
 
 def main():
@@ -124,8 +124,9 @@ def main():
             envs[robot]=EnvClientWrapper(request,host=a.host,port=a.base_port+robot,recover=False,lazy=True)
         session=RobotEvaluation(envs,lambda obs:policy.sample_actions(obs,only_base_actions=a.policy_kind=='sft')[0],
             replan_steps=replan,control_hz=task.control_hz,max_steps=task.auto_reset_steps)
-        with keyboard() as fd,(a.output_dir/'episodes.jsonl').open('x') as stream:
-            drive(session,a.episodes,stream,fd)
+        records = EvaluationLog(a.output_dir/'episodes.jsonl')
+        with keyboard() as fd:
+            drive(session,a.episodes,records,fd)
     except KeyboardInterrupt:
         print('\nEvaluation interrupted.')
     finally:

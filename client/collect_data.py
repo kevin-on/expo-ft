@@ -47,6 +47,8 @@ flags.DEFINE_string(
     None,
     "Robot JSON overriding the task's server, camera, and SpaceMouse settings.",
 )
+flags.DEFINE_string("cube_snapshot_socket", None,
+                    "Optional collection-only Cube capture socket; uses existing reads.")
 flags.DEFINE_bool(
     "save_right_images",
     True,
@@ -267,7 +269,10 @@ def collect_trajectory(
     test_detector=False,
     keep_vertical=False,
     keys=None,
+    cube_capture=None,
 ):
+    if cube_capture is not None:
+        cube_capture.clear()
     controller.reset_state()
     env.camera_reader.set_trajectory_mode()
 
@@ -275,6 +280,7 @@ def collect_trajectory(
 
     t_reset0 = time.perf_counter()
     env.reset()
+    cube_attempt = cube_capture.begin() if cube_capture is not None else None
     if keys is not None:
         keys.clear()  # Ignore commands typed during reset / previous file finalization.
     print("[between-episode] env.reset()={:.2f}s (start of episode)".format(time.perf_counter() - t_reset0))
@@ -301,6 +307,11 @@ def collect_trajectory(
             read_camera_start = time_ms()
             obs = env.get_raw_observation()
             read_camera_end = time_ms()
+            if cube_capture is not None:
+                if start_recording or controller_info.get("movement_enabled", False):
+                    cube_capture.clear()
+                else:
+                    cube_capture.publish(obs, read_camera_start)
             if keys is not None:
                 latest = keys.poll()
                 if latest == 'discard':
@@ -398,6 +409,8 @@ def collect_trajectory(
                 "| total=", time_end - time_start,
             )
     finally:
+        if cube_capture is not None:
+            cube_capture.clear()
         # N recorded steps span N-1 intervals; exclude reset, idle before recording,
         # the terminal unsaved step, and file finalization from this measurement.
         recorded_duration_s = (
@@ -412,6 +425,8 @@ def collect_trajectory(
             "recorded_duration_s": recorded_duration_s,
             "recorded_fps": recorded_fps,
         }
+        if cube_attempt is not None:
+            timing_metadata['cube_collection_attempt_id'] = cube_attempt
         print(
             f"[episode-recording] steps={recorded_steps} "
             f"first_to_last_s={recorded_duration_s:.3f} avg_hz={recorded_fps:.3f}"
@@ -423,7 +438,7 @@ def collect_trajectory(
             recorder.close(metadata)
         print("[between-episode] drain_and_close_recording={:.2f}s".format(time.perf_counter() - t0))
 
-def run_and_route_one(env, controller, base_dir, keys=None) -> Dict[str, object]:
+def run_and_route_one(env, controller, base_dir, keys=None, cube_capture=None) -> Dict[str, object]:
     tmp_root = os.path.join(base_dir, "tmp")
     os.makedirs(tmp_root, exist_ok=True)
     # A fast discard/retry must never reuse another attempt's partial directory.
@@ -446,6 +461,7 @@ def run_and_route_one(env, controller, base_dir, keys=None) -> Dict[str, object]
         test_detector=FLAGS.test_detector,
         keep_vertical=FLAGS.keep_vertical,
         keys=keys,
+        cube_capture=cube_capture,
     )
 
     if result.get('discarded', False):
@@ -534,16 +550,28 @@ def main(_):
         device_path=task_config.get("spacemouse_device_path"),
     )
 
-    with CollectionKeys() as keys:
-        run_collection(env, controller, base_dir, keys)
+    cube_capture = None
+    try:
+        if FLAGS.cube_snapshot_socket:
+            from client.cube_tracker.collection import CollectionSnapshotBridge
+            cube_capture = CollectionSnapshotBridge(
+                FLAGS.cube_snapshot_socket, env.side_camera_id
+            ).start()
+            print(f'Collection Cube snapshots: {FLAGS.cube_snapshot_socket}')
+        with CollectionKeys() as keys:
+            run_collection(env, controller, base_dir, keys, cube_capture=cube_capture)
+    finally:
+        if cube_capture is not None:
+            cube_capture.close()
 
 
-def run_collection(env, controller, base_dir, keys):
+def run_collection(env, controller, base_dir, keys, cube_capture=None):
     if FLAGS.test_detector:
         print('test_detector=True: no saving. D discards/resets; Ctrl+C stops.')
         while True:
             collect_trajectory(env, controller=controller, test_detector=True,
-                               keep_vertical=FLAGS.keep_vertical, keys=keys)
+                               keep_vertical=FLAGS.keep_vertical, keys=keys,
+                               cube_capture=cube_capture)
 
     episode = 0
     successful_episodes = 0
@@ -554,7 +582,8 @@ def run_collection(env, controller, base_dir, keys):
         print(f"Starting trajectory collection #{episode} (Successful: {successful_episodes}/{FLAGS.num_episodes if FLAGS.num_episodes > 0 else '∞'})")
         print(f"{'=' * 60}\n")
 
-        result = run_and_route_one(env, controller, base_dir, keys=keys)
+        result = run_and_route_one(env, controller, base_dir, keys=keys,
+                                   cube_capture=cube_capture)
         
         if result["result"]["success"]:
             successful_episodes += 1

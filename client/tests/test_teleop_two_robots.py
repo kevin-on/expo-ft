@@ -34,6 +34,74 @@ def make_robot(index):
     return robot
 
 
+class XYZTests(unittest.TestCase):
+    def test_xyz_move_preserves_orientation_gripper_and_uses_pose_rpc(self):
+        for index, text in ((0, '.4525, -.14, .275'), (1, '.4525 .14 .275')):
+            robot = make_robot(index)
+            orientation = robot.state['pose'][3:].copy()
+            dual.request_xyz(robot, text, time.monotonic())
+            robot.tick(mouse_state(), time.monotonic())
+            call = robot.command.update_pose.call_args
+            np.testing.assert_allclose(call.args[0][:3], [.4525, -.14 if index == 0 else .14, .275])
+            np.testing.assert_array_equal(call.args[0][3:], orientation)
+            self.assertEqual(call.kwargs, dict(velocity=False, blocking=True))
+            robot.command.update_joints.assert_not_called()
+            robot.command.update_gripper.assert_not_called()
+            self.assertTrue(any('Target error: position=' in x
+                                for x in dual.panel_lines(robot, time.monotonic())))
+
+    def test_invalid_stale_busy_and_out_of_bounds_never_queue(self):
+        for text in ('', '.4 .2', '.4 .2 .3 .4', 'nan 0 .2', '.4 inf .2', 'x y z'):
+            robot = make_robot(0)
+            with self.assertRaises(ValueError):
+                dual.request_xyz(robot, text, time.monotonic())
+            self.assertIsNone(robot.pending)
+        for field, value in [('received_at', 0), ('input_at', 0), ('busy', True),
+                             ('release_required', True), ('action', np.ones(7))]:
+            robot = make_robot(0)
+            setattr(robot, field, value)
+            with self.assertRaises(ValueError):
+                dual.request_xyz(robot, '.4 .2 .3', time.monotonic())
+            self.assertIsNone(robot.pending)
+        robot = make_robot(0)
+        robot.bounds = np.array([[.35, .55], [-.25, -.03], [.1, .45]])
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            dual.request_xyz(robot, '.4 .2 .3', time.monotonic())
+        self.assertIsNone(robot.pending)
+        dual.request_xyz(robot, '.35 -.25 .45', time.monotonic())
+        self.assertIsNotNone(robot.pending)
+
+    def test_vertical_mode_and_mouse_movement_before_execution(self):
+        robot = make_robot(0)
+        robot.keep_vertical = True
+        dual.request_xyz(robot, '.4 .2 .3', time.monotonic())
+        np.testing.assert_allclose(Rotation.from_euler('xyz', robot.pending[1][3:]).apply([0, 0, 1]),
+                                   [0, 0, -1], atol=1e-12)
+        robot.keep_vertical = False
+        robot.tick(mouse_state(x=1, t=2), time.monotonic())
+        robot.command.update_pose.assert_not_called()
+        self.assertIsNone(robot.pending)
+
+    def test_tui_entry_cancel_edit_and_submit_do_not_trigger_mirror_or_reset(self):
+        for keys, selected in [('g0rt1\x1bq', None), ('h.4 .2 .9\x7f3\nq', 1)]:
+            robots = [make_robot(i) for i in (0, 1)]
+            for robot in robots:
+                robot.control_loop = Event().wait
+                robot.telemetry_loop = Event().wait
+            screen = Mock()
+            screen.getmaxyx.return_value = (45, 130)
+            screen.getch.side_effect = [ord(c) for c in keys]
+            with patch.object(dual.curses, 'curs_set'):
+                dual.dashboard(screen, robots)
+            for index, robot in enumerate(robots):
+                robot.command.update_joints.assert_not_called()
+                robot.command.update_pose.assert_not_called()
+                if index == selected:
+                    np.testing.assert_allclose(robot.pending[1][:3], [.4, .2, .3])
+                else:
+                    self.assertIsNone(robot.pending)
+
+
 class MirrorTests(unittest.TestCase):
     def test_reflection_matches_rotation_matrix_and_is_involution(self):
         reflection = np.diag([1, -1, 1])

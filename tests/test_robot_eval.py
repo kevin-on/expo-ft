@@ -2,11 +2,15 @@
 import threading
 import time
 import unittest
+import json
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 from expo_ft.env.robot_eval import RobotEvaluation
 from expo_ft.env.rollout_timing import RolloutMetrics
 from expo_ft.env.sft_eval import validate_eval_task
+from expo_ft.env.eval_records import EvaluationLog
 
 
 def observation():
@@ -24,6 +28,7 @@ class Env:
     def get_observation(self): return observation()
     def get_info_for_step(self): return self.n>=self.done_at, True, 1., 0.
     def close(self): self.closed=True
+    def discard_last_episode(self): return True
 
 
 def wait_for(test):
@@ -34,6 +39,116 @@ def wait_for(test):
 
 
 class EvalTest(unittest.TestCase):
+    def test_ready_undo_waits_for_video_then_rewrites_results_and_restores_counts(self):
+        class SavingEnv(Env):
+            saved = False
+            def discard_last_episode(self): return self.saved
+            def get_info_for_step(self): return True, self.starts != 2, float(self.starts != 2), 0.
+        envs = {0:SavingEnv(1), 1:Env(1)}
+        session = RobotEvaluation(envs, lambda _:np.zeros((1,7)),
+            replan_steps=1, control_hz=1000, max_steps=1)
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                log = EvaluationLog(Path(folder)/'episodes.jsonl')
+                session.prepare(); wait_for(session.poll)
+                session.start(1); wait_for(session.poll); log.drain(session.results)
+                session.start({0:2}, [0]); wait_for(session.poll); log.drain(session.results)
+                before = log.path.read_text()
+                self.assertTrue(session.discard(0)); wait_for(session.poll); log.drain(session.results)
+                self.assertEqual(log.path.read_text(), before)
+                self.assertEqual(session.snapshot()[0]['episodes'], 2)
+                self.assertIn('still saving', session.snapshot()[0]['notice'])
+                envs[0].saved = True
+                resets = envs[0].resets
+                self.assertTrue(session.discard(0)); wait_for(session.poll); log.drain(session.results)
+                rows = [json.loads(l) for l in log.path.read_text().splitlines()]
+                self.assertEqual({(r['robot'],r['episode']) for r in rows}, {(0,1),(1,1)})
+                self.assertEqual(session.snapshot()[0]['episodes'], 1)
+                self.assertEqual(session.snapshot()[0]['successes'], 1)
+                self.assertTrue(session.snapshot()[0]['last'])
+                self.assertEqual(envs[0].resets, resets)  # Undo after reset needs no motion.
+                self.assertFalse(session.discard(0))  # Repeated keys cannot erase older history.
+                session.start({0:2}, [0]); wait_for(session.poll); log.drain(session.results)
+                self.assertEqual([r['episode'] for r in log.rows if r['robot']==0], [1,2])
+                self.assertTrue(session.discard(1)); wait_for(session.poll); log.drain(session.results)
+                self.assertEqual(session.snapshot()[1]['episodes'], 0)
+                self.assertEqual(session.snapshot()[1]['successes'], 0)
+                self.assertIsNone(session.snapshot()[1]['last'])
+                self.assertTrue(all(r['robot']==0 for r in log.rows))
+        finally:
+            session.close()
+
+    def test_discard_during_rpc_resets_only_selected_robot_and_reuses_episode_number(self):
+        entered, release = threading.Event(), threading.Event()
+        class BlockedStep(Env):
+            def step(self, action):
+                entered.set(); release.wait(3)
+                return super().step(action)
+        envs = {0:BlockedStep(2), 1:Env(2)}
+        session = RobotEvaluation(envs, lambda _:np.zeros((2,7)),
+            replan_steps=2, control_hz=1000, max_steps=2)
+        try:
+            self.assertFalse(session.discard(0))
+            session.prepare(); wait_for(session.poll)
+            self.assertFalse(session.discard(0))
+            session.start(1); self.assertTrue(entered.wait(2))
+            self.assertTrue(session.discard(0)); self.assertFalse(session.discard(0))
+            self.assertFalse(session.discard(2))
+            self.assertEqual(envs[0].resets, 1)  # Never reset concurrently with step.
+            wait_for(lambda:session.by_robot[1].done())
+            self.assertEqual(session.results.get_nowait()['robot'], 1)
+            release.set(); wait_for(session.poll)
+            self.assertEqual(len(envs[0].steps), 1)
+            self.assertEqual(envs[0].resets, 2)
+            self.assertEqual(session.snapshot()[0]['episodes'], 0)
+            self.assertEqual(session.snapshot()[0]['successes'], 0)
+            self.assertIsNone(session.snapshot()[0]['last'])
+            self.assertTrue(session.results.empty()); self.assertFalse(session.stop.is_set())
+            self.assertTrue(session.start({0:1}, [0])); wait_for(session.poll)
+            self.assertEqual(session.results.get_nowait()['episode'], 1)
+            self.assertEqual(session.snapshot()[0]['episodes'], 1)
+            self.assertTrue(session.undo_available[0])
+        finally:
+            release.set(); session.close()
+
+    def test_discard_during_first_plan_does_not_break_other_robots_barrier(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = 0
+        def predict(_):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set(); release.wait(3)
+            return np.zeros((1,7))
+        envs = {0:Env(1), 1:Env(1)}
+        session = RobotEvaluation(envs, predict, replan_steps=1, control_hz=1000, max_steps=1)
+        try:
+            session.prepare(); wait_for(session.poll); session.start(1)
+            self.assertTrue(entered.wait(2)); self.assertTrue(session.discard(0))
+            release.set(); wait_for(session.poll)
+            self.assertFalse(envs[0].steps)
+            self.assertEqual(session.results.get_nowait()['robot'], 1)
+            self.assertTrue(session.results.empty())
+        finally:
+            release.set(); session.close()
+
+    def test_discard_wins_over_inflight_terminal_reply(self):
+        entered, release = threading.Event(), threading.Event()
+        class TerminalReply(Env):
+            def get_info_for_step(self):
+                entered.set(); release.wait(3)
+                return True, True, 1., 0.
+        session = RobotEvaluation({1:TerminalReply(1)}, lambda _:np.zeros((1,7)),
+            replan_steps=1, control_hz=1000, max_steps=1)
+        try:
+            session.prepare(); wait_for(session.poll); session.start(1)
+            self.assertTrue(entered.wait(2)); self.assertTrue(session.discard(1))
+            release.set(); wait_for(session.poll)
+            self.assertTrue(session.results.empty())
+            self.assertEqual(session.snapshot()[1]['episodes'], 0)
+        finally:
+            release.set(); session.close()
+
     def test_rollout_hz_tracks_recent_intervals_stalls_and_episode_reset(self):
         rate = RolloutMetrics()
         self.assertIsNone(rate.hz(0))

@@ -113,6 +113,7 @@ class CollectDiscardTests(unittest.TestCase):
         # No constructor: no controllers, cameras or robot connections.
         env = object.__new__(droid_env.PickBlocksEnv)
         env._recorder = None
+        env._video_frames = {}
         env.video_dir = None
         env.auto_reset_due = Mock(return_value=False)
         env.reached_boundary = Mock(return_value=False)

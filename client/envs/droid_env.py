@@ -1,6 +1,7 @@
 import time
 from functools import partial
 import logging
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -109,6 +110,7 @@ class DroidEnv(RobotEnv):
         self.video_dir = video_dir
         self._video_frames = {"side": [], "wrist": [], "record": []}
         self._ep_count = 0
+        self._last_episode_video = None
         self._video_writer = (
             EpisodeVideoWriter(
                 partial(save_episode_video_to_disk, encoder_threads=self.video_encoder_threads),
@@ -186,21 +188,45 @@ class DroidEnv(RobotEnv):
             videos = [(view, frames) for view, frames in self._video_frames.items()
                       if self.video_dir and frames]
             self._video_frames = {"side": [], "wrist": [], "record": []}
+            pending, paths = None, []
             if videos:
                 if self._video_writer is not None:
                     # Transfer the old lists, not copies or buffers reused by reset.
                     # Terminal RPC can return while the worker encodes the episode.
-                    self._video_writer.submit(videos, self.video_dir, self._ep_count)
+                    pending = self._video_writer.submit(videos, self.video_dir, self._ep_count)
                 else:
                     for prefix, frames in videos:
-                        save_episode_video_to_disk(frames, self.video_dir, self._ep_count, prefix=prefix,
-                                                   encoder_threads=self.video_encoder_threads)
+                        path = save_episode_video_to_disk(frames, self.video_dir, self._ep_count, prefix=prefix,
+                                                          encoder_threads=self.video_encoder_threads)
+                        if path is not None:
+                            paths.append(path)
+            self._last_episode_video = (pending, paths)
             if self.video_dir:
                 self._ep_count += 1
         self.done, self.success, self.reward, self.info = done, success, 1.0 if success else 0.0, {}
         reward = 1.0 if success else 0.0
         mask = 0.0 if done else 1.0
         return done, success, reward, mask
+
+    def discard_last_episode(self):
+        """Delete only the latest completed attempt's owned files, once saved."""
+        if self._last_episode_video is None:
+            return False
+        # A separately recorded HQ clip has its own lifecycle; do not silently
+        # claim deletion of a clip we do not own here.
+        if getattr(self, '_recorder', None) is not None:
+            raise RuntimeError('Episode discard does not support a separate record_camera')
+        pending, paths = self._last_episode_video
+        if pending is not None:
+            if not pending.done():
+                return False
+            paths = pending.result()
+        for path in paths:
+            Path(path).unlink(missing_ok=True)
+        self._last_episode_video = None
+        if self.video_dir:
+            self._ep_count -= 1
+        return True
 
     def detect(self, raw_obs):
         """Override in subclasses. Base: no detector, always False."""

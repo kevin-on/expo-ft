@@ -9,7 +9,7 @@
   "wrist_camera_serial": "12841040",
   "side_camera_id": "29838012_left",
   "wrist_camera_id": "12841040_right",
-  "spacemouse_device_path": "/dev/hidraw6",
+  "spacemouse_device_path": "/dev/hidraw4",
   "bounds": [
     [
       0.355,
@@ -25,13 +25,13 @@
     ]
   ],
   "reset_joints": [
-    0.18538,
-    0.1662,
-    0.08072,
-    -2.41205,
-    -0.01882,
-    2.57992,
-    0.36083
+    0.15535,
+    0.04701,
+    0.13304,
+    -2.47701,
+    -0.00769,
+    2.51941,
+    0.37077
   ],
   "camera_kwargs": {
     "hand_camera": {

@@ -194,3 +194,8 @@ intentionally requires a process that has not imported JAX. Do not combine that
 assertion with RPC tests that import the training stack.
 
 - Camera runtime, WS frame conversion and timestamp propagation checks: see [camera observation runtime](../docs/camera_observation_runtime.md). These use fake SDK/RPC interfaces and require the matching DROID source on PYTHONPATH; they never open cameras or robots.
+
+`client/tests/test_cube_tracker.py` covers the WS-only position recorder: private
+socket snapshots, camera identity/resolution checks, independent freshness,
+record/recapture persistence and HTTP capture, using synthetic frames only.
+See `docs/cube_tracker.md` for the optional client endpoint and offline demo.

@@ -2,6 +2,7 @@
 
 0: robot0 pose -> mirrored robot1 pose; 1: robot1 -> mirrored robot0.
 r: robot0 joint reset; t: robot1 joint reset; q/Ctrl+C: exit and attempt hold.
+g/h: enter robot0/1 absolute XYZ in meters; Enter moves, Esc cancels.
 No cameras or automatic initial reset. --use-bounds limits teleop XYZ targets
 using each JSON's bounds; joint resets and motion trajectories are not constrained.
 Controllers are reused unless --launch-controllers is explicitly passed.
@@ -96,7 +97,7 @@ class Robot:
         self.mode = operation
         self.target = (operation, target.copy())
         try:
-            if operation == 'mirror pose':
+            if operation in ('mirror pose', 'XYZ pose'):
                 self.command.update_pose(target, velocity=False, blocking=True)
             else:
                 self.command.update_joints(target, velocity=False, blocking=True)
@@ -245,6 +246,27 @@ def request_move(robots, key, now):
     return None
 
 
+def request_xyz(robot, text, now):
+    """Queue one absolute Cartesian move, preserving orientation and gripper."""
+    try:
+        xyz = np.asarray([float(v) for v in text.replace(',', ' ').split()])
+    except ValueError:
+        raise ValueError('Enter three finite numbers: X Y Z (meters).') from None
+    if xyz.shape != (3,) or not np.isfinite(xyz).all():
+        raise ValueError('Enter three finite numbers: X Y Z (meters).')
+    if not robot.ready(now):
+        raise ValueError(f'robot{robot.index}: release SpaceMouse and wait for fresh, idle telemetry.')
+    if robot.bounds is not None and (
+            np.any(xyz < robot.bounds[:, 0]) or np.any(xyz > robot.bounds[:, 1])):
+        raise ValueError(f'robot{robot.index}: XYZ outside configured bounds; no move queued.')
+    target = robot.state['pose'].copy()
+    target[:3] = xyz
+    if robot.keep_vertical:
+        target[3:] = vertical_orientation(target[3:])
+    robot.pending = ('XYZ pose', target)
+    return f'robot{robot.index}: XYZ target {xyz[0]:.5f} {xyz[1]:.5f} {xyz[2]:.5f} m; gripper unchanged.'
+
+
 def panel_lines(robot, now):
     lines = [f'ROBOT {robot.index} | {robot.config.nuc_ip}:{robot.config.server_port} | {robot.mode}']
     if robot.state is None:
@@ -260,7 +282,7 @@ def panel_lines(robot, now):
               f'Gripper opening [0..1]: {robot.state["gripper"]:.4f}']
     if robot.target is not None:
         kind, target = robot.target
-        if kind in ('mirror pose', 'vertical pose'):
+        if kind in ('mirror pose', 'vertical pose', 'XYZ pose'):
             angle = (Rotation.from_euler('xyz', target[3:]) *
                      Rotation.from_euler('xyz', pose[3:]).inv()).magnitude()
             lines += [f'Target error: position={np.linalg.norm(target[:3]-pose[:3]):.5f} m  rotation={angle:.5f} rad']
@@ -274,14 +296,18 @@ def panel_lines(robot, now):
     return lines + [robot.bounds_note or robot.note]
 
 
-def draw(screen, robots, message):
+def draw(screen, robots, message, xyz_input=None):
     screen.erase()
     height, width = screen.getmaxyx()
     bounds_label = ('JSON bounds ON (teleop targets; reset exempt)' if any(r.bounds is not None for r in robots)
                     else 'no task XYZ bounds')
     rows = [f'Two-robot teleop | physical base coordinates | {bounds_label}',
             '0: mirror 0->1  1: mirror 1->0  r: reset 0  t: reset 1  q: quit',
+            'g: enter XYZ for robot0  h: enter XYZ for robot1 (meters, physical base frame)',
             message]
+    if xyz_input is not None:
+        index, text = xyz_input
+        rows.append(f'robot{index} XYZ > {text}_   [Enter] Move  [Esc] Cancel')
     for robot in robots:
         rows.extend(panel_lines(robot, time.monotonic()))
         rows.append('')
@@ -302,6 +328,7 @@ def dashboard(screen, robots):
     jobs = [gevent.spawn(method) for robot in robots
             for method in (robot.control_loop, robot.telemetry_loop)]
     message = 'Ready. No automatic reset. Single-key commands; no Enter needed.'
+    xyz_input = None
     if any(robot.keep_vertical for robot in robots):
         message = 'VERTICAL ACTIVE: aligns tool +Z toward base -Z; XYZ / gripper teleop. Reset is an exception.'
     try:
@@ -311,11 +338,30 @@ def dashboard(screen, robots):
                     job.get()
                     raise RuntimeError('Robot worker unexpectedly stopped')
             key = screen.getch()
-            if key in (ord('q'), 3):
+            if key == 3 or (xyz_input is None and key == ord('q')):
                 break
-            if 0 <= key < 256:
+            if xyz_input is not None:
+                index, text = xyz_input
+                if key == 27:
+                    xyz_input = None
+                    message = 'XYZ entry cancelled; no move queued.'
+                elif key in (10, 13, curses.KEY_ENTER):
+                    try:
+                        message = request_xyz(robots[index], text, time.monotonic())
+                    except ValueError as exc:
+                        message = str(exc)
+                    else:
+                        xyz_input = None
+                elif key in (8, 127, curses.KEY_BACKSPACE):
+                    xyz_input = (index, text[:-1])
+                elif 32 <= key < 127 and len(text) < 100:
+                    xyz_input = (index, text + chr(key))
+            elif key in (ord('g'), ord('h')):
+                xyz_input = (0 if key == ord('g') else 1, '')
+                message = 'Enter absolute X Y Z, separated by spaces or commas. Release SpaceMouse before Enter.'
+            elif 0 <= key < 256:
                 message = request_move(robots, chr(key).lower(), time.monotonic()) or message
-            draw(screen, robots, message)
+            draw(screen, robots, message, xyz_input)
             gevent.sleep(.05)
     finally:
         for job in jobs:

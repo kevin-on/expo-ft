@@ -10,6 +10,10 @@ from expo_ft.env.model_frame import model_inputs
 from expo_ft.env.rollout_timing import RolloutMetrics, step_timing, log_step_timing
 
 
+class _DiscardEpisode(Exception):
+    pass
+
+
 class RobotEvaluation:
     def __init__(self, envs, predict, *, replan_steps, control_hz, max_steps):
         if not envs or not set(envs) <= {0, 1}:
@@ -26,6 +30,9 @@ class RobotEvaluation:
         self.results = queue.SimpleQueue()
         self.states = {r: dict(status='waiting', steps=0, episodes=0, successes=0, last=None) for r in envs}
         self.metrics = {r: RolloutMetrics() for r in envs}
+        self.discard_requests = {r: threading.Event() for r in envs}
+        self.completed = {r: [] for r in envs}
+        self.undo_available = {r: False for r in envs}
 
     def snapshot(self):
         with self.lock:
@@ -34,6 +41,8 @@ class RobotEvaluation:
 
     def state(self, robot, *, timing=None, **values):
         with self.lock:
+            if self.discard_requests[robot].is_set() and values.get('status') in ('running', 'first action ready'):
+                values['status'] = 'discarding'
             if values.get('status') == 'starting':
                 self.metrics[robot].reset()
             elif values.get('status') == 'running' and 'steps' in values:
@@ -87,12 +96,53 @@ class RobotEvaluation:
         self.barrier = barrier
         self.barriers = [b for b in self.barriers if b.n_waiting] + [barrier]
         for robot in robots:
-            self.state(robot, status='starting', steps=0)
+            self.discard_requests[robot].clear()
+            self.undo_available[robot] = False
+            self.state(robot, status='starting', steps=0, notice='')
         for robot in robots:
             episode = number[robot] if isinstance(number, dict) else number
             self.by_robot[robot] = self.pool.submit(self.episode, robot, episode, barrier)
         self.pending = list(self.by_robot.values())
         return True
+
+    def discard(self, robot):
+        """Drop an active attempt, or undo the last completed attempt at READY."""
+        with self.lock:
+            if (robot in self.states and self.states[robot]['status'] == 'ready'
+                    and self.undo_available[robot] and self.by_robot[robot].done()):
+                self.states[robot].update(status='discarding', notice='')
+                self.by_robot[robot] = self.pool.submit(self.undo_completed, robot)
+                self.pending = list(self.by_robot.values())
+                return True
+            if robot not in self.states or self.states[robot]['status'] not in (
+                    'starting', 'first action ready', 'running'):
+                return False
+            self.discard_requests[robot].set()
+            self.states[robot]['status'] = 'discarding'
+        return True
+
+    def undo_completed(self, robot):
+        try:
+            if not self.envs[robot].discard_last_episode():
+                self.state(robot, status='ready', notice='Video still saving; press D/F again')
+                return
+            with self.lock:
+                number, success = self.completed[robot].pop()
+                previous = self.completed[robot]
+                state = self.states[robot]
+                state.update(episodes=state['episodes']-1, successes=state['successes']-int(success),
+                             last=previous[-1][1] if previous else None, steps=0, status='ready',
+                             notice=f'Episode {number} discarded')
+                self.undo_available[robot] = False
+                self.results.put(dict(robot=robot, episode=number, discarded=True))
+        except BaseException:
+            self.fail(robot)
+            raise
+
+    def check_episode(self, robot):
+        self.check()
+        if self.discard_requests[robot].is_set():
+            raise _DiscardEpisode()
 
     def reset_ready(self, robot):
         """Repeat a selected ready robot's reset without recording an episode."""
@@ -129,29 +179,34 @@ class RobotEvaluation:
             policy_observed = observed
             self.state(robot, status='first action ready')
             barrier.wait()  # Neither arm starts while the other first plan is compiling.
-            self.check()
+            # Always join the first-plan barrier, including a discarded robot,
+            # so its peer can continue independently.
+            self.check_episode(robot)
             began = time.monotonic()
             previous = None
             human_steps, episode_return, timings = 0, 0., []
             for step in range(1, self.max_steps+1):
-                self.check()
+                self.check_episode(robot)
                 if not plan:
                     plan_metadata = getattr(env, "get_observation_metadata", lambda: None)()
                     plan, plan_ms = self.plan(robot, observation)
                     policy_observed = observed
                 if previous is not None:
-                    self.stop.wait(max(0., self.period-(time.monotonic()-previous)))
-                self.check()
+                    self.discard_requests[robot].wait(max(0., self.period-(time.monotonic()-previous)))
+                self.check_episode(robot)
                 dispatched = time.monotonic()
                 set_metadata = getattr(env, 'set_action_observation', None)
                 if set_metadata is not None:
                     set_metadata(plan_metadata)
                 _, source = env.step(plan.popleft())
+                self.check_episode(robot)
                 acted = time.monotonic()
                 human_steps += source == 'human'
                 observation = env.get_observation()
+                self.check_episode(robot)
                 arrived = time.monotonic()
                 done, success, reward, _ = env.get_info_for_step()
+                self.check_episode(robot)
                 episode_return += float(reward)
                 timing = step_timing(env, step=step, source=source, observed=observed,
                     policy_observed=policy_observed, dispatched=dispatched, acted=acted,
@@ -163,17 +218,30 @@ class RobotEvaluation:
                 if done:
                     break
             else:
+                self.check_episode(robot)
                 raise RuntimeError(f'Robot {robot} did not terminate at configured max_steps={self.max_steps}')
             row = dict(robot=robot, episode=number, success=bool(success), steps=step,
                 human_steps=int(human_steps), intervention_rate=human_steps/step,
                 had_intervention=bool(human_steps), success_without_intervention=bool(success and not human_steps),
                 episode_return=episode_return, seconds=time.monotonic()-began, timings=timings)
             with self.lock:
+                self.check_episode(robot)
                 state = self.states[robot]
-                state.update(episodes=state['episodes']+1, successes=state['successes']+int(success), last=bool(success))
+                state.update(status='resetting', episodes=state['episodes']+1,
+                             successes=state['successes']+int(success), last=bool(success))
+                self.completed[robot].append((number, bool(success)))
+                self.undo_available[robot] = True
             self.results.put(row)
             self.reset(robot)  # Each finished robot resets independently; next round still needs Space.
             return row
+        except _DiscardEpisode:
+            self.state(robot, status='resetting', steps=0)
+            try:
+                self.reset(robot)
+            except BaseException:
+                self.fail(robot)
+                raise
+            return None
         except BaseException:
             self.fail(robot)
             raise

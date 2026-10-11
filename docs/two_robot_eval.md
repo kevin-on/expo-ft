@@ -4,51 +4,14 @@
 robot0, robot1, or both. Model loading is described in [model_config.md](model_config.md).
 No checkpoint-config branch changes were merged.
 
-1. Allocate/stage the matching GPU runtime and source as in the split operating guide.
-   Expose one GPU. Use an interactive GPU terminal (`ssh -tt` across SSH).
-2. Set a completed checkpoint step, a fresh GPU output directory, and an absolute
-   workstation video directory. For SFT:
+## Execution
 
-   ```bash
-   export SFT_CHECKPOINT=/path/to/4999
-   export EXPO_EVAL_OUTPUT_DIR=/path/to/new-eval
-   export EXPO_CLIENT_VIDEO_DIR=/scr/kevinon/workspace/expo-ft-fork/data/videos/new-eval
-   bash scripts/pick/eval_sft_policy.sh both
-   ```
+All setup/launch commands are in [Experiment operations](operations.md), including
+SFT/online checkpoints, one/two robot selection, client forwards, video encoder
+threads and Cube capture. The RAM receiver is the usual trainable-packet path;
+this document describes the underlying coordinator and recorded timings.
 
-   For online checkpoints, set `ONLINE_CHECKPOINT=/path/to/checkpoints/6400` and
-   use `bash scripts/pick/eval_policy.sh both`. If the initial SFT assets moved,
-   set `INITIAL_SFT_CHECKPOINT`; their config and normalization must match.
-3. Establish dedicated forwards for ports 8202 and 8203 to this GPU node if needed.
-   Existing authenticated SSH connections may be reused. Match `EXPO_EVAL_BASE_PORT`
-   on both hosts when overriding it.
-4. **When ready to open hardware/reset**, run on WS:
-
-   ```bash
-   export EXPO_EVAL_HOST=127.0.0.1  # with the above dedicated tunnels
-   bash scripts/pick/run_sft_eval_client.sh both
-   ```
-
-   `0` or `1` selects one robot on either script. For `both`, the client launcher
-   starts two child processes and records their logs under `data/logs/eval-*`.
-   It only stops its own children when one exits or the launcher is interrupted.
-
-WS MP4 encoding defaults to **2 threads per encoder**. Override it on the client:
-
-```bash
-bash scripts/pick/run_sft_eval_client.sh both --video-encoder-threads 1
-# Online rollout client uses the same option:
-bash scripts/multi_robot/run_workstation_rollout.sh 0 --video-encoder-threads 1
-# Data collection (also accepts --video_encoder_threads):
-ROBOT_ID=0 bash scripts/pick/collect_data.sh --video-encoder-threads=1
-```
-
-The value must be positive. It controls libx264 encoding, including asynchronous
-episode videos and the optional dedicated record camera. It does not limit image
-preprocessing or total process CPU use. Concurrent writers each get this many
-threads; collection can have several writers per robot. Fewer threads can delay
-saving and cause the bounded recording queue to wait. Restart the WS client or
-collection process to apply a changed value; the GPU server needs no restart.
+## Coordination and output
 
 The GPU terminal shows each robot's status, step count, completed episodes,
 success count and last success/failure. Each robot resets independently. Once

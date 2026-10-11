@@ -1,10 +1,10 @@
 # Multi-robot EXPO-FT
 
-Start with the [operating guide](../scripts/split/README.md) for WS/DeltaAI/ILIAD
+Start with the [operating guide](operations.md) for WS/DeltaAI/ILIAD
 commands. This page covers current robot configuration and training semantics.
 The optional split path is described in [split architecture](split_training.md).
 For the same split workflow on one GPU host, use `--split_role=colocated` with
-`--num_robot=1` or `2`; see [colocated execution](../scripts/split/README.md#same-host-learner-and-inference-colocated).
+`--num_robot=1` or `2`; see [colocated execution](operations.md#saving-resume-and-colocated-execution).
 This reuses the split runners/TUI and the learner's GPU0 parameters. The default
 `--split_role=local` below remains the older local loop.
 
@@ -33,7 +33,7 @@ Do not reset or replace them to satisfy the old install pin.
 ## Mirror and offline data
 
 Both robots execute physical actions and resets in their own base frames.
-For robot1, inference reflects the side and wrist images horizontally and applies
+For robot1, the WS client reflects the side and wrist images horizontally and applies
 the same Cartesian state/action convention used by dataset conversion:
 
 - position `[x, -y, z]`;
@@ -49,12 +49,8 @@ transform between arbitrary camera or base placements.
 Offline HDF5 must already have the intended camera views and coordinate frame.
 The learner does not mirror offline data or consult SFT source manifests.
 `scripts/convert_two_robot_data_to_lerobot.py` writes LeRobot and HDF5 from the
-same transformed frames. To export an existing transformed LeRobot v2.1 dataset:
-
-```bash
-python scripts/convert_lerobot_to_hdf5.py \
-  --dataset /path/to/lerobot/dataset --output /path/to/new/hdf5/dataset
-```
+same transformed frames. Existing LeRobot export commands are in the
+[operating guide](operations.md#5-dataset-preparation-and-sft).
 
 The export preserves decoded image/state/action values and frame order; it does
 not mirror, normalize or resize again. Match the SFT checkpoint with its own
@@ -145,23 +141,21 @@ see the operating guide before constructing a resume command.
 
 ## Teleoperation and collection
 
-The commands below access real hardware and require authorization/readiness.
-Use `/scr/kevinon/workspace/expo-ft-fork` and source `/scr/kevinon/env.sh` first.
+Commands are in [Experiment operations](operations.md#collection-teleoperation-and-camera-alignment).
+This section describes behavior and controls. Hardware access requires authorization/readiness.
 
-```bash
-client/.venv/bin/python -m client.teleop_spacemouse \
-  --robot-config configs/robots/robot-0.json --measure-bounds
-
-client/.venv/bin/python -m client.teleop_two_robots \
-  --robot0-config configs/robots/robot-0.json \
-  --robot1-config configs/robots/robot-1.json --keep-vertical --use-bounds
-```
 
 Teleop attaches to running arm/gripper controllers by default; `--launch-controllers`
 is explicit controller initialization. Startup retains the current pose rather
 than resetting automatically. Single-robot `r` + Enter resets to configured joints.
 Two-robot commands: `0` mirrors pose 0→1, `1` mirrors pose 1→0, `r` resets 0,
-`t` resets 1, `q` exits. Consult the CLI for current input handling.
+`t` resets 1, `q` exits. `g` opens absolute XYZ entry for robot0; `h` for robot1.
+Enter three meter values separated by spaces or commas (e.g. `0.4525 -0.140 0.275`),
+then Enter to move; Backspace edits and Esc cancels. Telemetry stays live while
+typing. Submission requires fresh telemetry and a released SpaceMouse; targets
+outside bounds are rejected when `--use-bounds` is enabled. XYZ moves preserve
+the current orientation and gripper, or use the vertical orientation when
+`--keep-vertical` is enabled. This moves the robot without changing `reset_joints`.
 `--keep-vertical` controls orientation; `--use-bounds` enables the configured
 Cartesian bounds during two-robot teleop. Bounds are XYZ meters in each physical
 base frame; reset joints are radians. Bounds do not constrain reset trajectories
@@ -169,14 +163,10 @@ or implement collision checking. Teleop does not require cameras.
 
 Collection uses the same robot JSONs:
 
-```bash
-ROBOT_ID=0 NUM_EPISODES=50 SAVE_ROOT=/scr/kevinon/data/NEW_COLLECTION/robot0 \
-  bash scripts/pick/collect_data.sh --keep-vertical
-```
 
 This records new data and can move hardware. The SpaceMouse path comes from the
 JSON. Raw eye selection, image size and MP4 flags are documented in the collection
-CLI/root README; do not infer those settings from an old recording report.
+CLI/operating guide; do not infer those settings from an old recording report.
 
 During collection, focus that robot's terminal and press **D** (no Enter) to
 discard the current rollout. The collector stops sending teleop actions, drains
@@ -192,9 +182,6 @@ loop and cannot interrupt a camera/RPC/storage operation already in progress.
 `scripts/align_cameras.py` opens separate **Side align** and **Wrist align**
 windows, each with robot0, robot1, and their overlay:
 
-```bash
-client/.venv/bin/python scripts/align_cameras.py
-```
 
 Run on the workstation graphical desktop. The Tk/Pillow UI reads camera serials,
 initial LEFT/RIGHT lenses, per-role `camera_kwargs` resolution/FPS,
@@ -221,12 +208,7 @@ This viewer and `test_camera_capture.py` open cameras; do not run them while
 collection or another viewer owns the same devices. The alignment tool does not
 connect to a robot controller.
 
-To also compare each camera with a recorded dataset in the same windows:
-
-```bash
-client/.venv/bin/python scripts/align_cameras.py \
-  --dataset-root /absolute/path/to/raw-dataset
-```
+For recorded/live comparison, use the operating guide’s `--dataset-root` example.
 
 Dataset comparison requires an explicit `--dataset-root` (no implicit dataset).
 Without it, only the live-camera comparison is shown. The root must contain
