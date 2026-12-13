@@ -11,16 +11,18 @@ import numpy as np
 from expo_ft.env.contract import model_inputs
 
 
-def collect_round(envs, sample_actions, replan_steps, control_hz):
+def collect_round(envs, sample_actions, replan_steps, control_hz, *, robot_ids=None):
     """Return complete episodes in connection order; discard the round on failure.
 
     Each worker owns its environment and action plan. The caller must serialize
     sample_actions and its policy/RNG changes, finish resets before entering,
-    and update only after this returns.
+    and update only after this returns. robot_ids labels the control-rate logs;
+    omitted labels default to connection order.
     """
     stopped = threading.Event()
 
     def collect(env_index, env):
+        robot_id = env_index if robot_ids is None else robot_ids[env_index]
         if stopped.is_set():
             return
         observation = model_inputs(env.start_episode())
@@ -47,7 +49,7 @@ def collect_round(envs, sample_actions, replan_steps, control_hz):
                 first_dispatch = reported_at = last_dispatch
             elif last_dispatch - reported_at >= 1:
                 hz = (len(transitions) - reported_steps) / (last_dispatch - reported_at)
-                logging.info("Robot %d: %.1f Hz (target %.1f)", env_index, hz, control_hz)
+                logging.info("Robot %d: %.1f Hz (target %.1f)", robot_id, hz, control_hz)
                 reported_at, reported_steps = last_dispatch, len(transitions)
             action, action_type = env.step(command)
             if action_type == "human":
@@ -63,7 +65,7 @@ def collect_round(envs, sample_actions, replan_steps, control_hz):
                 elapsed = last_dispatch - first_dispatch
                 hz = (len(transitions) - 1) / elapsed if elapsed > 0 else None
                 logging.info("Robot %d episode: %s Hz (target %.1f)",
-                             env_index, f"{hz:.1f}" if hz is not None else "—", control_hz)
+                             robot_id, f"{hz:.1f}" if hz is not None else "—", control_hz)
                 return dict(transitions=transitions, success=bool(success), rollout_hz=hz)
 
     with ThreadPoolExecutor(max_workers=len(envs)) as workers:

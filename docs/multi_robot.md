@@ -231,6 +231,44 @@ into an episode. Partial rounds are not inserted or checkpointed. Resume from
 the last completed checkpoint and restart the WS clients, which exit after a
 profile-based session disconnects. In-flight physical RPCs cannot be recalled.
 
+## Evaluation
+
+Run the same WS profile clients as above. The eval host selects ports with
+`client_port + robot_id`: `--robot_ids 0`, `--robot_ids 1`, or `--robot_ids 0 1`.
+Robot1 alone still connects to 8103 and is recorded as robot1.
+
+```bash
+# SFT baseline: one base-policy sample, without EXPO critic/edit selection.
+python eval_multi_robot.py --policy sft \
+  --sft_checkpoint /path/to/sft/checkpoints/20000 \
+  --config_task configs/task/pick.py --robot_ids 0 1 \
+  --num_episodes 10 --replan_steps 8 --output_dir /path/to/evals/pick-sft
+
+# Full EXPO: saved model settings and replan_steps, latest completed checkpoint.
+python eval_multi_robot.py --policy expo \
+  --training_run /path/to/runs/pick-two \
+  --config_task configs/task/pick.py --robot_ids 0 1 \
+  --num_episodes 10 --output_dir /path/to/evals/pick-expo
+```
+
+Use `--checkpoint_step 10180` to select an EXPO checkpoint by transition count.
+The training run's `settings.json` and referenced SFT recipe/normalization must
+remain accessible. The eval task must match the saved training task. Evaluation
+does not require demonstrations or replay, and performs no learning updates.
+
+`num_episodes` is per robot: 10 with two robots produces 20 episodes. Each round
+waits for all resets, then reuses the training rollout and HIL handling. There
+is no extra reset after the final round. Parameter dtypes follow the existing
+Pi05 loading path; inference and RNG access are serialized across robots.
+
+Use a new output directory for each evaluation. `settings.json` records the
+checkpoint, seed and robot/port mapping. After every complete round,
+`results.json` stores per-episode success, return, length, intervention and Hz,
+plus per-robot and overall summaries. A failed round leaves the previous
+results intact. The eval seed starts a fresh sampling RNG; robot request order
+can still vary. Videos use `videos/robotN` on the WS filesystem; disable them
+with `--no-save_video`.
+
 ## Focused checks
 
 The tests use fake hardware, local sockets and tiny synthetic checkpoints, not
