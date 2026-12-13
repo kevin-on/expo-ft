@@ -44,8 +44,8 @@ def assert_same_tree(actual, expected):
 def test_refresh_keeps_frozen_buffers_and_latest_trainable_precision():
     trainable = nnx.All(nnx.Param, nnx.Not(lambda path, _: path == ("backbone",)))
     params = nnx.State({
-        "backbone": nnx.Param(jnp.array([1, -0.25], dtype=jnp.bfloat16)),
-        "adapter": nnx.Param(jnp.array([1.000123, -0.33331], dtype=jnp.float32)),
+        "backbone": nnx.Param(jnp.array([1, -0.25], dtype=jnp.bfloat16)).to_state(),
+        "adapter": nnx.Param(jnp.array([1.000123, -0.33331], dtype=jnp.float32)).to_state(),
     })
     tx = optax.adam(1e-3)
     state = TrainState(step=jnp.array(0), params=params, apply_fn=None, tx=tx,
@@ -100,7 +100,7 @@ def test_refresh_keeps_frozen_buffers_and_latest_trainable_precision():
     # Loading different base weights must rebuild without the previous cache.
     restored = agent.actor_train_state.replace(params=nnx.State.merge(
         agent.actor_train_state.params,
-        nnx.State({"backbone": nnx.Param(jnp.array([4, 5], dtype=jnp.bfloat16))}),
+        nnx.State({"backbone": nnx.Param(jnp.array([4, 5], dtype=jnp.bfloat16)).to_state()}),
     ))
     rebuilt = agent.replace(actor_train_state=restored).cache_infer_params()
     assert_same_tree(rebuilt._infer_cache["actor_train_state"].params, restored.params)
