@@ -1,5 +1,7 @@
 """Exercise real DROID/EXPO observation code with mocked robot and camera I/O."""
 from contextlib import ExitStack
+import json
+from pathlib import Path
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -9,7 +11,7 @@ import numpy as np
 from client.envs.droid_env import DroidEnv, _prepare_video_frame
 
 
-class BlankCameraTests(unittest.TestCase):
+class CameraObservationTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
@@ -117,56 +119,57 @@ class BlankCameraTests(unittest.TestCase):
         self.assertNotIn('side_grab_ms', env.observation_timing)
         env.close()
 
-    def test_real_side_and_blank_wrist_survive_observation_and_video_conversion(self):
-        # Keep this fixture independent of the workstation's real wrist mapping.
-        config = dict(
-            robot_server_ip='172.16.0.1', robot_server_port=4243,
-            camera_serials=['29838012', 'TEMP_WRIST_ROBOT_1'],
-            blank_camera_serials=['TEMP_WRIST_ROBOT_1'],
-            wrist_camera_serial='TEMP_WRIST_ROBOT_1',
-            side_camera_id='29838012_left', wrist_camera_id='TEMP_WRIST_ROBOT_1_left',
-            image_size=(180, 320), launch_controller=False,
-        )
+    def test_robot_configs_preserve_selected_frames_and_client_connection(self):
         side = np.full((360, 640, 3), 73, np.uint8)
-        self.reader.read_cameras.return_value = ({'image': {config['side_camera_id']: side}}, {})
-        env = DroidEnv(**config)
-        self.camera.assert_called_once_with({}, ['29838012'], 'TEMP_WRIST_ROBOT_1', camera_views={'29838012':['left'], 'TEMP_WRIST_ROBOT_1':['left']})
-        self.rpc.assert_called_once_with(ip_address='172.16.0.1', port=4243, launch=False)
-        raw = env.get_raw_observation()
-        self.assertIs(raw['image'][config['side_camera_id']], side)
-        wrist = raw['image'][config['wrist_camera_id']]
-        self.assertEqual(wrist.shape, (180, 320, 3))
-        self.assertEqual(wrist.dtype, np.uint8)
-        self.assertFalse(wrist.any())
-        obs = env.transform_observation(raw)
-        np.testing.assert_array_equal(obs['exterior_image_1_left'], np.full((180, 320, 3), 73, np.uint8))
-        self.assertFalse(obs['wrist_image_left'].any())
-        self.assertEqual(_prepare_video_frame('side', side).shape, (360, 640, 3))
-        frame = _prepare_video_frame('wrist', wrist)
-        self.assertEqual(frame.shape, (180, 320, 3))
-        self.assertFalse(frame.any())
-        self.assertEqual(raw['camera_intrinsics'], {})  # No fabricated calibration.
+        wrist = np.full((180, 320, 3), 91, np.uint8)
+        root = Path(__file__).resolve().parents[2]
+        for robot in (0, 1):
+            with self.subTest(robot=robot):
+                config = json.loads((root / f'configs/robots/robot-{robot}.json').read_text())
+                # Exercise the synchronous observation path with the actual camera mapping.
+                config['camera_buffer'] = {'enabled': False}
+                self.camera.reset_mock()
+                self.rpc.reset_mock()
+                self.reader.read_cameras.return_value = ({'image': {
+                    config['side_camera_id']: side, config['wrist_camera_id']: wrist}}, {})
+                env = DroidEnv(**config, image_size=(180, 320), launch_controller=False)
+                try:
+                    views = {}
+                    for camera_id in (config['side_camera_id'], config['wrist_camera_id']):
+                        serial, eye = camera_id.rsplit('_', 1)
+                        views.setdefault(serial, []).append(eye)
+                    self.camera.assert_called_once_with(config['camera_kwargs'],
+                        config['camera_serials'], config['wrist_camera_serial'], camera_views=views)
+                    self.rpc.assert_called_once_with(ip_address=config['robot_server_ip'],
+                        port=config['robot_server_port'], launch=False)
+                    raw = env.get_raw_observation()
+                    self.assertIs(raw['image'][config['side_camera_id']], side)
+                    self.assertIs(raw['image'][config['wrist_camera_id']], wrist)
+                    obs = env.transform_observation(raw)
+                    np.testing.assert_array_equal(obs['exterior_image_1_left'],
+                        np.full((180, 320, 3), 73, np.uint8))
+                    np.testing.assert_array_equal(obs['wrist_image_left'], wrist)
+                    self.assertEqual(_prepare_video_frame('side', side).shape, side.shape)
+                    self.assertEqual(_prepare_video_frame('wrist', wrist).shape, wrist.shape)
+                finally:
+                    env.close()
 
-    def test_all_blank_views_work_when_reader_has_no_image_dictionary(self):
-        env = DroidEnv(**self.config, blank_camera_serials=['side', 'wrist'])
-        self.camera.assert_called_once_with({}, [], 'wrist', camera_views={'side':['left'], 'wrist':['left']})
-        obs = env.get_observation()
-        for key in ('exterior_image_1_left', 'exterior_image_2_left', 'wrist_image_left'):
-            self.assertEqual(obs[key].shape, (180, 320, 3))
-            self.assertEqual(obs[key].dtype, np.uint8)
-            self.assertFalse(obs[key].any())
-
-    def test_unlisted_missing_camera_still_fails(self):
-        env = DroidEnv(**self.config, blank_camera_serials=['wrist'])
-        with self.assertRaises(KeyError):
-            env.get_observation()  # The real side camera is not silently replaced.
+    def test_missing_camera_frame_fails(self):
+        env = DroidEnv(**self.config)
+        self.reader.read_cameras.return_value = (
+            {'image': {'side_left': np.ones((180, 320, 3), np.uint8)}}, {})
+        try:
+            with self.assertRaises(KeyError):
+                env.get_observation()
+        finally:
+            env.close()
 
     def test_real_camera_startup_failure_is_not_swallowed(self):
         self.camera.side_effect = ValueError('Requested ZED cameras not found: side')
         with self.assertRaisesRegex(ValueError, 'side'):
-            DroidEnv(**self.config, blank_camera_serials=['wrist'])
+            DroidEnv(**self.config)
 
-    def test_disabled_mode_preserves_real_views(self):
+    def test_raw_observation_preserves_real_views(self):
         side = np.full((180, 320, 3), 30, np.uint8)
         wrist = np.full((180, 320, 3), 90, np.uint8)
         self.reader.read_cameras.return_value = ({'image': {'side_left': side, 'wrist_left': wrist}}, {})
@@ -175,16 +178,6 @@ class BlankCameraTests(unittest.TestCase):
         raw = env.get_raw_observation()
         self.assertIs(raw['image']['side_left'], side)
         self.assertIs(raw['image']['wrist_left'], wrist)
-
-    def test_invalid_blank_config_fails_before_robot_connection(self):
-        for overrides in ({'image_size': None}, {'image_size': (0, 320)},
-                          {'blank_camera_serials': ['unknown']}, {'record_camera': 'wrist'}):
-            config = dict(self.config, blank_camera_serials=['wrist'])
-            config.update(overrides)
-            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
-                DroidEnv(**config)
-        self.rpc.assert_not_called()
-        self.camera.assert_not_called()
 
 
 if __name__ == '__main__':

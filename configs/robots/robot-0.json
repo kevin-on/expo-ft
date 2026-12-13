@@ -1,6 +1,11 @@
 {
   "robot_server_ip": "172.16.0.1",
   "robot_server_port": 4242,
+  "robot_ip": "172.16.0.2",
+  "robot_port": 50055,
+  "gripper_port": 50054,
+  "gripper_device": "/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DA6UJOT5-if00-port0",
+  "control_profile": "ronpo",
   "camera_serials": [
     "38651013",
     "15577469"

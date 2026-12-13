@@ -31,7 +31,6 @@ class PickResetTests(unittest.TestCase):
         def initialize(env, **kwargs):
             env._robot = self.rpc
             env.reset_joints = np.asarray(kwargs['reset_joints'])
-            env.blank_camera_serials = ()
             env.camera_reader = Mock()
 
         self.initialize = self.stack.enter_context(

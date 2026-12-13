@@ -5,7 +5,7 @@ Robot JSONs select physical camera serials and eyes with `side_camera_id` and
 explicitly request both eyes; its stored pose/actions remain physical coordinates.
 Policy view serials also restrict physical camera initialization. If
 `camera_serials` is supplied, only its intersection with the selected views is
-opened; this preserves the exclusion of virtual/blank cameras. Without a view
+opened. Without a view
 selection, collection retains its explicit camera list and both-eye settings.
 `camera_kwargs.hand_camera` / `varied_camera` accept `capture_resolution`
 (`720p`, `1080p`) and `camera_fps` (15/30; 720p also 60). Defaults in the reader

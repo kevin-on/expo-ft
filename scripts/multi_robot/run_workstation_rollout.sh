@@ -11,7 +11,7 @@ case "$robot_index" in 0|1) ;; *) echo 'Robot index must be 0 or 1' >&2; exit 2;
 source /scr/kevinon/env.sh
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
-# Refuse the temporary blank-camera setup for this real four-camera run.
+# Check physical camera ownership and availability before rollout.
 client/.venv/bin/python - "$robot_index" <<'PY'
 import json
 import fcntl
@@ -31,8 +31,6 @@ owned=set()
 for i in (0,1):
     cfg=json.loads(Path(f'configs/robots/robot-{i}.json').read_text())
     serials=set(cfg['camera_serials'])
-    if cfg.get('blank_camera_serials') or any(s.startswith('TEMP_') for s in serials):
-        raise SystemExit(f'Robot {i}: replace temporary camera mapping before real rollout')
     if serials & owned:
         raise SystemExit('Camera ownership overlaps between robots')
     owned |= serials
