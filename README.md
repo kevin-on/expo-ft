@@ -174,27 +174,25 @@ The data steps below are shared by both pipelines; after them, select one pipeli
 
 #### Data collection
 
-Collect demonstration data using a spacemouse. The NUC must be running the DROID server before starting collection:
+For profile-based one/two-robot collection, teleop, camera alignment and dataset
+conversion, follow [the data collection guide](docs/data_collection.md).
+Start the per-robot DROID servers as described in
+[multi-robot setup](docs/multi_robot.md#workstation-setup), then run one collector
+per terminal on the workstation:
 
 ```bash
-# On the NUC, from the DROID install root 
-python scripts/server/run_server.py
+ROBOT_ID=0 NUM_EPISODES=15 bash scripts/pick/collect_data.sh --keep-vertical
+ROBOT_ID=1 NUM_EPISODES=15 bash scripts/pick/collect_data.sh --keep-vertical
 ```
 
-```bash
-# On the client / robot machine.
-bash scripts/dynamic_pick/collect_data.sh
-```
-
-Parameters to update in `collect_data.sh`:
-
-- `--save_root` -- output directory for collected episodes
-- `--num_episodes` -- number of demonstrations to collect
-- `--task_config` -- task config for the robot environment
+`SAVE_ROOT` overrides each robot's output directory. The dynamic-pick launcher
+accepts the same settings. D/2 discards and resets; 1 marks success (no Enter).
 
 #### Data conversion
 
-Convert collected data to LeRobot format for pi0.5 finetuning:
+For data collected with robot profiles, use the [two-robot converter](docs/data_collection.md#convert-to-model-coordinates) to select physical eyes and reflect the mirrored robot before SFT/online replay.
+
+The original single-robot conversion scripts remain available for datasets already following their input conventions:
 
 ```bash
 # On the server / GPU machine.

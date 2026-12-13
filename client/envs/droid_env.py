@@ -6,7 +6,7 @@ import numpy as np
 
 from droid.robot_env import RobotEnv
 from client.envs.utils import process_image_for_obs
-from client.envs.zed_recorder import ZedRecorder, release_unused_zeds, release_zed_from_reader
+from client.envs.zed_recorder import ZedRecorder, normalize_zed_serial, release_unused_zeds, release_zed_from_reader
 from client.real_utils.async_video import EpisodeVideoWriter
 from client.real_utils.vis_utils import raw_frame_from_raw_obs, save_episode_video as save_episode_video_to_disk
 from client.real_utils.detector import PickBlocksDetector
@@ -36,6 +36,7 @@ class DroidEnv(RobotEnv):
         camera_intrinsics = None,
         camera_extrinsics = None,
         record_camera = None,
+        read_all_camera_eyes = False,
         **kwargs,
     ):
         robot_kwargs = {key: kwargs[key] for key in (
@@ -50,7 +51,10 @@ class DroidEnv(RobotEnv):
             for camera_id in (side_camera_id, wrist_camera_id):
                 if camera_id:
                     serial, eye = camera_id.rsplit("_", 1)
-                    views.setdefault(serial, []).append(eye)
+                    if read_all_camera_eyes:
+                        views[serial] = ["left", "right"]
+                    else:
+                        views.setdefault(serial, []).append(eye)
             robot_kwargs["camera_views"] = views
         super().__init__(
             action_space=action_space,
@@ -106,22 +110,24 @@ class DroidEnv(RobotEnv):
         """Override in subclasses to e.g. reset detector sequence and move_up before reset."""
         pass
 
-    def get_info_for_step(self, raw_obs=None):
+    def get_info_for_step(self, raw_obs=None, *, manual_override=None):
         if raw_obs is None:
             raw_obs = self.prev_obs
         time_stop = self.auto_reset_due()
         reached_boundary = self.reached_boundary(raw_obs)
 
-        manual = success_detector_manual()
+        manual = success_detector_manual() if manual_override is None else manual_override
         if manual == "success":
             done, success, manual_stop = True, True, True
         elif manual == "reset":
             done, success, manual_stop = True, False, True
-        else:
+        elif manual is None or manual == "keep_going":
             manual_stop = False
             success, terminate = self.detect(raw_obs)
             if terminate: print(f"Terminate: {terminate}")
             done = bool(success or terminate or time_stop)
+        else:
+            raise ValueError(f"Unknown manual episode command: {manual!r}")
 
         if done:
             print(f"Done! Success: {success}, Time stop: {time_stop}, Manual stop: {manual_stop}, Reached boundary: {reached_boundary}")
@@ -290,6 +296,12 @@ class PickBlocksEnv(DroidEnv):
         release_unused_cameras=True,
         **kwargs,
     ):
+        record_serial = normalize_zed_serial(kwargs.get("record_camera"))
+        if record_serial and record_serial in {
+            normalize_zed_serial(kwargs.get("side_camera_id")),
+            normalize_zed_serial(kwargs.get("wrist_camera_id")),
+        }:
+            raise ValueError("record_camera must be a dedicated camera, separate from side/wrist cameras")
         # Set before super().__init__, which may read cameras.
         self._recorder = None
         self._recording_pending = False
@@ -357,8 +369,8 @@ class PickBlocksEnv(DroidEnv):
             self._recording_pending = False
         return super().step(action)
 
-    def get_info_for_step(self, raw_obs=None):
-        done, success, reward, mask = super().get_info_for_step(raw_obs)
+    def get_info_for_step(self, raw_obs=None, *, manual_override=None):
+        done, success, reward, mask = super().get_info_for_step(raw_obs, manual_override=manual_override)
         if done and self._recorder is not None:
             self._hold_after_done(self.record_post_roll)  # keep the clip running past the verdict
             self._recorder.stop()

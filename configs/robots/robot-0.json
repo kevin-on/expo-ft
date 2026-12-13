@@ -8,6 +8,7 @@
   "wrist_camera_serial": "15577469",
   "side_camera_id": "38651013_right",
   "wrist_camera_id": "15577469_left",
+  "record_camera": null,
   "spacemouse_device_path": "/dev/hidraw0",
   "bounds": [
     [

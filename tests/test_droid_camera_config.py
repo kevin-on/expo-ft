@@ -111,17 +111,20 @@ def cameras(monkeypatch, droid_source):
 
 
 @pytest.mark.parametrize("robot", [0, 1])
-def test_profiles_open_requested_resolution_fps_and_retrieve_only_selected_eyes(cameras, robot):
+@pytest.mark.parametrize("both_eyes", [False, True])
+def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(cameras, robot, both_eyes):
     _, RobotEnv, SDK = cameras
     profile = json.loads((ROOT / f"configs/robots/robot-{robot}.json").read_text())
     views = dict((profile[key].rsplit("_", 1)[0], [profile[key].rsplit("_", 1)[1]])
                  for key in ("side_camera_id", "wrist_camera_id"))
+    if both_eyes:
+        views = {serial: ["left", "right"] for serial in views}
     env = RobotEnv(camera_kwargs=profile["camera_kwargs"], camera_views=views,
                    camera_serials=profile["camera_serials"], wrist_camera_serial=profile["wrist_camera_serial"],
                    launch_controller=False)
     observations, _ = env.read_cameras()
     env.camera_reader.disable_cameras()
-    assert set(observations["image"]) == {profile["side_camera_id"], profile["wrist_camera_id"]}
+    assert set(observations["image"]) == {serial + "_" + eye for serial, eyes in views.items() for eye in eyes}
     assert len(SDK.opened) == 2
     for camera in SDK.opened:
         serial = str(camera.params.serial)
@@ -129,7 +132,8 @@ def test_profiles_open_requested_resolution_fps_and_retrieve_only_selected_eyes(
         assert camera.params.camera_fps == 15
         assert camera.params.depth_mode == "none"
         assert camera.params.enable_right_side_measure is False
-        assert set(camera.retrieved) == {views[serial][0].upper()}
-        expected_pixel = 17 if views[serial] == ["left"] else 29
-        np.testing.assert_array_equal(observations["image"][serial + "_" + views[serial][0]], expected_pixel)
+        assert set(camera.retrieved) == {eye.upper() for eye in views[serial]}
+        for eye in views[serial]:
+            expected_pixel = {"left": 17, "right": 29}[eye]
+            np.testing.assert_array_equal(observations["image"][serial + "_" + eye], expected_pixel)
     assert all(camera.closed for camera in SDK.opened)

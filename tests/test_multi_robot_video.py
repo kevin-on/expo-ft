@@ -23,6 +23,7 @@ def robot_env(tmp_path):
 
     class RobotEnv:
         def __init__(self, **kwargs):
+            self.robot_kwargs = kwargs
             self.camera_reader = SimpleNamespace(
                 set_trajectory_mode=lambda: None, disable_cameras=lambda: None,
                 require_fresh=lambda after: setattr(self, 'fresh_after', after))
@@ -196,3 +197,53 @@ def test_save_always_preserves_resolution_and_limits_encoder_threads(tmp_path, m
         assert kwargs['macro_block_size'] == 1
         assert kwargs['output_params'] == ['-threads', '2']
         assert args[1][0].shape == (18, 34, 3)
+
+
+@pytest.mark.parametrize("both_eyes", [False, True])
+def test_collection_camera_selection_preserves_online_default(robot_env, both_eyes):
+    env = type(robot_env)(camera_serials=["side", "wrist"],
+                          side_camera_id="side_right", wrist_camera_id="wrist_left",
+                          read_all_camera_eyes=both_eyes)
+    try:
+        expected = {"side": ["left", "right"], "wrist": ["left", "right"]} if both_eyes else {
+            "side": ["right"], "wrist": ["left"]}
+        assert env.robot_kwargs["camera_views"] == expected
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("success", (True, True, 1.0, 0.0)),
+    ("reset", (True, False, 0.0, 0.0)),
+    ("keep_going", (False, False, 0.0, 1.0)),
+])
+def test_collection_manual_commands_do_not_read_terminal_twice(robot_env, monkeypatch, command, expected):
+    env = robot_env
+    env.get_raw_observation()
+
+    def competing_reader():
+        raise AssertionError("Collection already owns terminal input")
+
+    monkeypatch.setitem(type(env).get_info_for_step.__globals__, "success_detector_manual", competing_reader)
+    assert env.get_info_for_step(manual_override=command) == expected
+    with pytest.raises(ValueError, match="Unknown manual"):
+        env.get_info_for_step(manual_override="typo")
+
+
+def test_pick_environment_forwards_collection_manual_command(robot_env, monkeypatch):
+    path = Path(__file__).parents[1] / "client/envs/droid_env.py"
+    definition = next(node for node in ast.parse(path.read_text()).body
+                      if isinstance(node, ast.ClassDef) and node.name == "PickBlocksEnv")
+    namespace = {"DroidEnv": type(robot_env)}
+    exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), "exec"), namespace)
+    env = namespace["PickBlocksEnv"].__new__(namespace["PickBlocksEnv"])
+    env.__dict__.update(robot_env.__dict__)
+    env._recorder = None
+    env.get_raw_observation()
+    env.detect = lambda _: (False, False)
+
+    def competing_reader():
+        raise AssertionError("Collection already owns terminal input")
+
+    monkeypatch.setitem(type(robot_env).get_info_for_step.__globals__, "success_detector_manual", competing_reader)
+    assert env.get_info_for_step(manual_override="success") == (True, True, 1.0, 0.0)

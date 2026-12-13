@@ -5,6 +5,8 @@ import numpy as np
 import pyspacemouse
 from typing import Tuple
 
+from client.real_utils.spacemouse_device import open_spacemouse_path
+
 class SpaceMousePolicy:
     def __init__(self, max_lin_vel=1, max_rot_vel=1, device_number=0, device_path=None):
         self.movement_enabled = False
@@ -98,16 +100,7 @@ class SpaceMouseExpert:
         if device_path is None:
             self.device = pyspacemouse.open(DeviceNumber=device_number)
         else:
-            # PySpaceMouse 1.x otherwise chooses the first model even with path=.
-            # Resolve the requested HID's model so both its path and decoder match.
-            hid = next((dev for dev in pyspacemouse.Enumeration().find() if dev.path == device_path), None)
-            if hid is None:
-                raise ValueError(f"SpaceMouse HID path not found: {device_path}")
-            name = next((name for name, spec in pyspacemouse.device_specs.items()
-                         if (hid.vendor_id, hid.product_id) == tuple(spec.hid_id)), None)
-            if name is None:
-                raise ValueError(f"Unsupported SpaceMouse at HID path: {device_path}")
-            self.device = pyspacemouse.open(device=name, path=device_path)
+            self.device = open_spacemouse_path(device_path)
 
         self.state_lock = threading.Lock()
         # Pre-allocate arrays to avoid allocation inside lock

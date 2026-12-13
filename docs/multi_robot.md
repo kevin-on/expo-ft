@@ -51,9 +51,14 @@ ln -s ../../droid-multi-robot-v2 client/droid
 The existing client dependency setup installs `client/droid` editable.
 Push the companion branch commits before fetching them on other machines.
 The robot JSONs configure side capture at 1080p and wrist at 720p, both at 15 FPS.
-Only the eye named by each `side_camera_id` / `wrist_camera_id` is retrieved:
+During training/evaluation, only the eye named by each `side_camera_id` /
+`wrist_camera_id` is retrieved:
 robot0 uses side right / wrist left; robot1 uses side left / wrist right.
-No ROI cropping is enabled.
+No ROI cropping is enabled. Demonstration collection defaults to both eyes;
+see [data collection, teleop and conversion](data_collection.md).
+The supplied profiles set `record_camera: null` to prevent task-level HQ camera
+settings from acquiring another robot's observation camera. Optional dedicated
+HQ recording is configured separately in the robot profile, as described there.
 
 Camera reads always use background capture, retaining one latest complete
 camera snapshot without a frame queue. DROID fixes the maximum frame age at
