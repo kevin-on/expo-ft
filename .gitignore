@@ -8,7 +8,7 @@ runs/
 paper/
 openpi/
 droid/
-expo_ft/agents/vla/openpi/
+expo_ft/agents/vla/openpi
 client/droid
 assets/
 .venv/

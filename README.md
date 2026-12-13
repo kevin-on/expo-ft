@@ -32,6 +32,10 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ### Clone the forks
 
+For `multi-robot-v2`, use the companion OpenPI and DROID worktrees described in
+[multi-robot setup](docs/multi_robot.md#workstation-setup). This branch requires
+the additions on their `multi-robot-v2` branches, not just the upstream bases.
+
 EXPO-FT and Real-Time EXPO-FT depend on two GitHub forks - OpenPI (used by the server) and DROID (used by the client). Clone **both before running `uv sync`**. uv installs them as editable local checkouts (see the `[tool.uv.sources]` blocks in `pyproject.toml` and `client/pyproject.toml`), so `uv sync` fails if they aren't present yet. OpenPI lives under `expo_ft/agents/vla/openpi` (used by both envs); DROID lives under `client/droid` (only the client venv needs it).
 
 
@@ -133,13 +137,13 @@ You can plug in your own online fine-tuning algorithm by implementing it in `exp
 
 ### OpenPI Setup
 
-We use a [modified fork of OpenPI](https://github.com/pd-perry/openpi/tree/real-time-expo-ft) (`real-time-expo-ft` branch) with support for frozen encoder training (for efficient action sampling) and Cartesian action control for DROID, plus the prefix-inpainted sampling and per-token adaRMS conditioning Real-Time EXPO-FT's `--delay` relies on. It builds on the [EXPO-FT fork](https://github.com/pd-perry/openpi/tree/expo_ft). Cloned into `./expo_ft/agents/vla/openpi` and installed editable during the [server setup](#server-learner) step (see [Clone the forks](#clone-the-forks)). The same checkout provides the SFT pretraining scripts wrapped below.
+For multi-robot-v2, use the [companion OpenPI branch](docs/multi_robot.md#training), based on `pd-perry/openpi` `expo_ft`. Original single-robot EXPO-FT uses that upstream `expo_ft` branch; Real-Time EXPO-FT requires `real-time-expo-ft` for prefix-inpainted sampling and per-token adaRMS conditioning. See [Clone the forks](#clone-the-forks) for those separate setups. OpenPI is installed editable at `expo_ft/agents/vla/openpi`.
 
 ### DROID Setup
 
-We use a [fork of DROID](https://github.com/pd-perry/droid/tree/real-time-expo-ft) (`real-time-expo-ft` branch) for real-robot control, which adds the background camera-reading path needed to run the control loop at 30 Hz. Cloned into `./client/droid` and installed editable during the [client setup](#client-actor) step. For software, hardware setup and calibration, see the [DROID documentation](https://droid-dataset.github.io/droid/).
+For multi-robot-v2, use the [companion DROID branch and robot profiles](docs/multi_robot.md#workstation-setup), based on `pd-perry/droid` `main`, with selected-eye background capture and per-robot controller routing. Original single-robot and Real-Time dependency choices are listed in [Clone the forks](#clone-the-forks). DROID is installed editable at `client/droid`. See its local `docs/software-setup/host-installation.md` for installation and the [upstream DROID documentation](https://droid-dataset.github.io/droid/) for hardware setup and calibration.
 
-Configure the hardware-specific values before running the client.
+Configure hardware before running the client. Multi-robot-v2 uses robot profiles; the client settings below apply when running without a profile.
 
 **Client / laptop**
 
@@ -151,12 +155,8 @@ Configure the hardware-specific values before running the client.
 
 **NUC**
 
-- NUC DROID install: `droid/misc/parameters.py`
-  - `sudo_password`
-  - `robot_type`
-  - `robot_serial_number`
-- NUC DROID/Polymetis hardware config
-  - `robot_ip`
+- `droid/misc/parameters.py`: `sudo_password` for controller launch and `robot_serial_number` for collection metadata.
+- Companion DROID `scripts/server/run_server.py`: set `--robot-ip` and `--robot-type` (`panda` or `fr3`). These override the old YAML/global settings for server IP and IK type. For multiple robots, also assign separate RPC/controller ports and gripper devices as shown in [multi-robot setup](docs/multi_robot.md#workstation-setup).
 
 ### Training Setup
 

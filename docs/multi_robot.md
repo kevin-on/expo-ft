@@ -37,9 +37,11 @@ normalization must use the same convention; this trainer does not convert them.
 
 ## Workstation setup
 
-The supplied profiles require the accompanying `droid-multi-robot-v2` worktree at
-`kevin-on/droid` commit `685f19e08619ad23b82ee287d2bd63b4376ba1e5`, which
-includes per-camera settings, selected-eye retrieval and background capture.
+Use the accompanying `droid-multi-robot-v2` worktree. Its `multi-robot-v2` branch
+starts at `pd-perry/droid` `main`, commit
+`04b7551ff8a4901b9914cc4dbca4d066771ae9a7`, and adds robot routing, camera
+selection and freshness handling. Use the `multi-robot-v2` branch, not the base
+commit alone. `origin` remains `kevin-on/droid`.
 
 ```bash
 # If client/droid is absent, link the sibling worktree before installing dependencies.
@@ -47,7 +49,7 @@ ln -s ../../droid-multi-robot-v2 client/droid
 ```
 
 The existing client dependency setup installs `client/droid` editable.
-Push both repositories' commits before fetching them on another workstation.
+Push the companion branch commits before fetching them on other machines.
 The robot JSONs configure side capture at 1080p and wrist at 720p, both at 15 FPS.
 Only the eye named by each `side_camera_id` / `wrist_camera_id` is retrieved:
 robot0 uses side right / wrist left; robot1 uses side left / wrist right.
@@ -66,7 +68,26 @@ Robot-state reads, preprocessing and episode-video collection stay in the
 observation path. Camera reconfiguration and closure wait for in-flight reads.
 
 Check each profile's NUC address/port, serials, SpaceMouse path, bounds and reset
-pose against the actual setup. Start the appropriate DROID servers on the NUCs.
+pose against the actual setup. The supplied profiles share one NUC and use
+separate RPC, arm-controller and gripper-controller ports. On that NUC, use the
+same DROID checkout with its changes installed in the existing Polymetis Python
+environment. Set the local `droid/misc/parameters.py` `sudo_password` as required
+by the controller launchers. From the DROID root, start one server per terminal:
+
+```bash
+python scripts/server/run_server.py --zerorpc-port 4242 \
+  --robot-ip 172.16.0.2 --robot-port 50053 --gripper-port 50054 \
+  --gripper-comport /dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DA6UJOT5-if00-port0
+
+python scripts/server/run_server.py --zerorpc-port 4243 \
+  --robot-ip 172.16.0.3 --robot-port 50051 --gripper-port 50052 \
+  --gripper-comport /dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DA6UJXZ9-if00-port0
+```
+
+These commands use the current Panda layout; verify IPs and gripper device paths
+on the NUC. Each server launches and stops only its own controllers. The launcher
+uses that server's Python environment, which must contain Polymetis and the
+DROID robot/IK dependencies.
 From two terminals on the WS, using the client environment:
 
 ```bash
@@ -83,14 +104,16 @@ WS loads each profile once at startup. Restart it after editing the file. Task
 language, control rate, action spaces and episode limit must agree with the GPU
 task; robot JSON cannot override them. WS checks these task settings before
 hardware creation. Run the same code version on the GPU and WS. Existing
-single-robot commands without a robot profile retain their original behavior.
+single-robot commands without a robot profile remain available.
 
 ## Training
 
-Use the accompanying `openpi-multi-robot-v2` worktree on the learner at
-`kevin-on/openpi` commit `d681c9923e587229b065338bd00126a852f77e21`.
-This includes SFT config recipe saving and restoration. Before installing the
-learner dependencies from the root README, link it if OpenPI is not installed:
+Use the accompanying `openpi-multi-robot-v2` worktree on the learner. Its
+`multi-robot-v2` branch starts at `pd-perry/openpi` `expo_ft`, commit
+`46407a41183b037313a383ff679683f2773b766d`; `origin` remains `kevin-on/openpi`.
+Its SFT recipe saving/restoration and omitted-camera settings are required
+by this trainer. Before installing the learner dependencies from the root
+README, link it if OpenPI is not installed:
 
 ```bash
 ln -s ../../../../openpi-multi-robot-v2 expo_ft/agents/vla/openpi
@@ -116,7 +139,12 @@ python train_multi_robot.py \
 `assets/<asset_id>/norm_stats.json`. Actor and replay use the saved model,
 action horizon, freeze filter, image settings, preprocessing and normalization.
 The recipe must reproduce the saved settings with the installed OpenPI source.
-Bare weight directories and compact checkpoints are not supported by this config.
+SFT must use Cartesian pose plus gripper state and 7D actions (Cartesian
+velocity plus gripper), in the same model coordinates as the demonstrations
+and online observations. See the companion OpenPI
+[EXPO SFT example](https://github.com/kevin-on/openpi/blob/multi-robot-v2/examples/droid/README_train.md#expo-multi-robot-sft)
+for normalization, training and optional camera omission. Bare weight
+directories and compact checkpoints are not supported by this config.
 
 Online Pi optimization is configured separately in `multi_robot_pi_config.py`:
 constant `pi05_learning_rate=2.5e-5`, AdamW with b1=0.9, b2=0.95, eps=1e-8,
