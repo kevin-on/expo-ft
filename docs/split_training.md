@@ -75,7 +75,8 @@ inference application's existing WS listener is a separate connection.
 
 ### Discarding an active online attempt
 
-Split and colocated rollout dashboards support D/F for robot0/1. Each robot has
+Split and colocated rollout dashboards use 0/1 to start a READY robot or discard
+that robot's active attempt. Each robot has
 an attempt counter within the round. Transition keys include
 `session/round/robot/attempt/step`; only an accepted attempt sends `episode_end`,
 including its attempt number. A drain races completion through one dashboard
@@ -92,8 +93,9 @@ continue and its accepted episode remains available for the round.
 
 After the ACK, the collector clears the WS attempt (waiting for any terminal
 video save before deleting its owned files), resets and re-arms that robot. It
-retries with a new attempt number in the same round and policy version. Manual
-mode requires another start; auto mode retries after the reset guard passes.
+retries with a new attempt number in the same round and policy version. Accepting
+Stopping with 0/1 switches the dashboard to MANUAL immediately, so the reset robot waits for
+an explicit start. An already running peer continues its current episode.
 Policy RNG may advance for inference already performed on the discarded attempt.
 Persistent checkpoint/replay formats are unchanged; deploy both runner roles
 and WS clients together. Legacy `role=local` does not use this protocol.

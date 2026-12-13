@@ -126,6 +126,22 @@ class CalibrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dimensions"):
             validate_calibration(legacy)
 
+    def test_camera_saturation_rejects_wood_during_calibration_and_capture(self):
+        images = self.images()
+        wood = cv2.cvtColor(np.uint8([[[20, 155, 180]]]), cv2.COLOR_HSV2BGR)[0, 0]
+        for image in images:
+            cv2.rectangle(image, (200, 75), (245, 105), tuple(map(int, wood)), -1)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            calibrate(images, self.cal)
+        self.cal["orange_saturation_min"] = 190
+        fitted = calibrate(images, self.cal)
+        np.testing.assert_allclose(fitted["plate_corners_px"], self.corners, atol=1.8)
+        image = self.render([24, -17], yaw=0.37)
+        cv2.rectangle(image, (245, 235), (272, 265), tuple(map(int, wood)), -1)
+        result = estimate(image, fitted)
+        self.assertAlmostEqual(result["x_mm"], 24, delta=1.5)
+        self.assertAlmostEqual(result["y_mm"], -17, delta=1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

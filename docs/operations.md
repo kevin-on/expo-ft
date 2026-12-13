@@ -67,10 +67,28 @@ ssh -F /scr/kevinon/.ssh/config -o BatchMode=yes scdt \
   'ssh -o BatchMode=yes sc-codex "squeue -u kevinon"'
 ```
 
-`scdt` is the gateway; `sc-codex` is the Slurm login host. Dashboard sessions
-require `ssh -tt` through every hop and `srun --pty`. A pane whose current command
+`scdt` is the gateway; `sc-codex` is the Slurm login host. Run the dashboard
+tmux on the allocated compute node and attach with `ssh -tt -J scdt` directly
+to that compute host. Do not stream dashboard input/output through `sc` or a
+login-node `srun --pty` terminal: the 0.05-CPU limit also throttles TUI traffic.
+Use `sc` for Slurm submission/control only. To keep compute tmux inside its
+workload step, launch it with `srun` and keep that step alive after the tmux
+server starts; a detached tmux alone does not keep an `srun` step alive. Use a
+dedicated tmux socket so an existing server outside the step is not reused.
+Disconnecting the display must not end the workload or its held allocation.
+A pane whose current command
 is `bash` may be running a holding/agent script: check its foreground process and
 prompt before typing commands. Prefer an unused shell/new window to guessing.
+
+Keep robot observation/action tunnels on **WS → scdt → allocated compute host**;
+use `sc` only for Slurm commands and submission bookkeeping. Do not substitute
+`sc.stanford.edu` as the data-forwarding gateway. On 2026-10-13, `sc` limited the
+user slice to 0.05 CPU, throttling SSH despite an idle host; `scdt` allowed 0.5 CPU.
+A 521 KB observation-sized transfer through scdt to H200 took 5.4 ms median,
+while WS → sc SSH took 196 ms. Recheck live limits if troubleshooting; do not
+change site limits. Changing an active tunnel disconnects the robot environment;
+the current split actor uses `recover=False`, so save at a round boundary and
+resume the roles with a fresh session before reconnecting clients.
 
 Before using a job, inspect `scontrol show job JOB -o` and
 `squeue --steps -j JOB`. Request CPU/RAM proportional to the GPUs, as instructed
@@ -547,7 +565,40 @@ Only rank 0 owns the WAN transport, W&B and policy export. A fresh environment
 must stage the tested OFI dependencies; do not replace the container's core
 libraries. Check NCCL logs for the intended libfabric/CXI path when fabric changes.
 
-From the appropriate **login** host, in separate terminals:
+Run long-lived launch commands **inside tmux on the appropriate login host**.
+For each role, set the Slurm step walltime from that role's allocation's actual
+remaining time at launch. Do not impose an arbitrary shorter `STEP_TIME`, or copy
+the short interactive learner lifetime onto a long-held actor allocation. A step
+timeout kills training even when the GPU allocation remains active. On 2026-10-13,
+an unintended 80-minute step limit terminated both roles before their allocations
+expired. Recompute walltime after allocation/staging; preserve the parent hold.
+
+WS tmux only attaches to that remote tmux; it does not own `srun`. Running
+`ssh ... 'run_role.sh ...'` directly in WS tmux leaves the Slurm workload tied to
+that SSH session. On 2026-10-12 a lost Delta SSH connection cancelled both learner
+ranks, while the held GPU allocation survived. A WS tmux pane alone does not
+protect remote work from SSH disconnection.
+
+Create/reuse a remote login-node `online-ft` session with separate `learner`,
+`save`, and (on the inference login host) `inference` windows. Start the existing
+launcher in that window, then attach from WS with `ssh -tt HOST 'tmux attach -t
+online-ft'`. Record the actual login hostname and reconnect to that same host.
+Keep the shared relay in remote login-node `links:relay` as well, with the WS
+`links:relay` pane attaching to it. Reuse existing remote sessions/processes;
+never start a second learner or relay merely because an attachment disconnected.
+If the relay controller exited, its SSH children may still own all 64 ports.
+Listeners alone are insufficient: transport rejects `relay-state.json` once its
+heartbeat is three seconds old. The controller cannot adopt orphan tunnels;
+stop only that relay's exact SSH children, then restart its existing command in
+remote `links:relay`. Never launch a duplicate controller over occupied ports.
+A forwarded SSH-agent socket may need reconnection even
+while established tunnels survive. Remote tmux protects process lifetime, not
+network availability or application timeouts.
+For independent learner/save views in two WS panes, use a grouped remote tmux
+session (`tmux new-session -d -t online-ft -s online-save`, then select its `save`
+window); two attachments to the same session otherwise switch windows together.
+
+Inside those **remote tmux** windows:
 
 ```bash
 # Delta login; include the shared relay mounts from section 4 when reusing links.
@@ -597,6 +648,21 @@ batch/UTD/update/save settings, and `--client_host=0.0.0.0 --client_port=8102
 --rollout_dashboard --rollout_mode=manual`. Pass flags explicitly; profile names
 are launcher inputs, not training CLI flags. `--split_role=local` is the legacy
 loop and is not an alias for colocated.
+
+For ILIAD training, keep `APPTAINERENV_NUMPY_MADVISE_HUGEPAGE=0` in the
+Apptainer launch environment (`NUMPY_MADVISE_HUGEPAGE=0` inside the container).
+This disables NumPy's huge-page advice for this process; do not change the
+node-wide transparent-huge-page setting.
+
+When resuming a Delta run on ILIAD in colocated mode, copy the complete selected
+checkpoint (`agent`, `params`, `model_config`, `_CHECKPOINT_METADATA`), its
+`split-<step>.json`, both robot replay directories, `replay_seed.json` and
+`wandb_id.txt`. Keep the original ordered demo paths visible through container
+binds to the matching ILIAD subsets; the replay seed marker compares paths
+literally. The same `output_dir` also determines the video path sent to WS:
+bind the ILIAD run directory at the existing WS video-run path inside the
+container, and use that WS video root as `--output_dir`. This preserves WS video
+storage while checkpoints and W&B remain in the ILIAD run directory.
 
 ## 7. Eval: saved local weights or a remote checkpoint
 
@@ -804,14 +870,18 @@ removing a stale socket, confirm its owner process has exited and there is no
 Unix listener; remove obsolete empty socket directories with `rmdir`, keeping
 recording directories and images intact.
 
-The inference/eval TUI controls rollout. In online manual mode, `0`/`1` starts a
-READY robot, Space starts READY robots, `m` switches auto/manual, `r`/`t` retries
-reset for a READY or BLOCKED robot, and `q` stops inference. In online split or
-colocated mode, `D` drains robot0's active attempt and `F` drains robot1's
-(lowercase also works). The in-flight RPC/model call finishes, no further actions
+The inference/eval TUI controls rollout. In online mode, `0`/`1` starts the
+corresponding READY robot or stops/discards its active attempt. Space starts
+READY robots, `m` switches auto/manual, `r`/`t` retries reset for a READY or
+BLOCKED robot, and `q` stops inference. Online letter shortcuts also accept
+their Korean 2-set keyboard equivalents (`ㅡ`, `ㄱ`, `ㅅ`, `ㅂ` respectively);
+SSH delivers text rather than physical key codes. Unknown keys produce a notice,
+and interpreted commands/status are logged. The former online D/F commands
+are replaced by the numeric toggles. The in-flight RPC/model call finishes, no further actions
 are dispatched, and the streamed attempt is discarded before reset. Its video,
 replay data and training counters are discarded; the other robot continues.
-Manual mode waits for a new start; auto mode retries after the reset guard passes.
+An accepted numeric stop request switches AUTO to MANUAL immediately. After reset, the
+discarded robot waits at READY for a new start; it never automatically retries.
 READY or already accepted episodes cannot be drained in online training. Cube
 web records are independent: remove an unwanted capture there separately.
 Deploy learner, inference and WS client code together for this protocol.
@@ -886,6 +956,7 @@ dated allocation guards and are not current experiment commands.
 | `peer RAM transport restarted` | Restart the application/sidecar pair with fresh mailboxes, not the SSH relay |
 | TUI present but not ready | Inspect model initialization and `POLICY_READY`; don't press rollout keys as a test |
 | tmux command appears but doesn't run | Check the foreground process, not just `pane_current_command=bash`; an agent holding script is not an idle prompt |
+| WS SSH attachment disconnected | Reconnect to the same login host; inspect remote tmux, Slurm steps and compute processes before restarting. Reattach if alive. If the learner exited, resume the last complete checkpoint with fresh application/transport sessions; do not release the held allocation. |
 | Model/config/norm mismatch | Use the exact checkpoint-owned assets and matching source; do not override validation |
 
 Inspect `learner.log`, `learner-rank-1.log`, `inference.log`, `transport-ROLE.log`

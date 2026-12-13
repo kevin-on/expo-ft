@@ -31,6 +31,13 @@ starting ILIAD inference or a one-node learner.
   the JAX collective connection. Both nodes insert the same records in the same
   replay order. Only rank 0 writes the batch-PKL files. This does not add
   per-transition assembly workers or another disk archive.
+- On resume, rank 0 checks the global replay filename sequence, then reads and
+  validates each required episode PKL once and broadcasts it over the same
+  collective connection. Every host inserts the records into its demo-seeded
+  robot buffers in order. Both batch and legacy single-transition PKLs work;
+  dummy filtering and success marks are preserved. Files beyond the checkpoint
+  are quarantined only after all hosts restore successfully. Single-node
+  split/colocated uses the same path without network transfer.
 - `DistributedReplaySampler` uses a common seed and the checkpointed actor
   update counter to generate all 20 global minibatches' indices before gathering
   data. Each node takes 32 of each 64-row minibatch. Selection is uniform over

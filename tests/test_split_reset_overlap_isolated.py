@@ -254,6 +254,9 @@ class SplitOverlapTests(unittest.TestCase):
                 test.assertFalse(any(event[0] in ('insert', 'update', 'saved_batch') for event in events))
                 controls['on_attempt_reset'](robot, {'state': 'ready'})
                 test.assertEqual(ui.total_transitions, 0)
+                test.assertEqual(ui.mode, 'manual')
+            if controls:
+                ui.handle_key(b' ')  # Explicit operator restart after discard, including later rounds.
             for env in envs:
                 check_session()
                 if controls:

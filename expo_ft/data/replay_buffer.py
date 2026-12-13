@@ -741,16 +741,8 @@ def _load_replay_file(start, end, path):
     return records
 
 
-def prepare_robot_replay_resume(checkpoint_dir, *, up_to_step: int, num_robot: int,
-                                abandoned_dir=None) -> None:
-    """Validate a multi-robot checkpoint prefix before removing abandoned tails.
-
-    Both robot drivers checkpoint after complete rounds, hence batch boundaries.
-    Reject an interior-batch cursor before modifying files; the standalone reader
-    still supports arbitrary cutoffs for inspection/single-buffer loading.
-    """
-    if jax.process_index() != 0:
-        return
+def _robot_replay_resume_files(checkpoint_dir, *, up_to_step, num_robot):
+    """Check the global checkpoint prefix using filenames only."""
     if up_to_step < 0:
         raise ValueError("Checkpoint step must be nonnegative")
     root = epath.Path(checkpoint_dir)
@@ -772,13 +764,15 @@ def prepare_robot_replay_resume(checkpoint_dir, *, up_to_step: int, num_robot: i
         expected = end + 1
     if expected != up_to_step + 1:
         raise ValueError("Cannot resume: incomplete robot replay for this checkpoint")
-    # Catch malformed required batches before moving or deleting any suffix.
-    for start, end, path in files:
-        if start <= up_to_step and "-" in path.stem:
-            _load_replay_file(start, end, path)
+    return files
+
+
+def _finish_robot_replay_resume(files, *, up_to_step, abandoned_dir):
+    """Remove the uncommitted suffix only after the required prefix was read."""
     for start, _, path in files:
         if start <= up_to_step:
             continue
+        path = epath.Path(path)
         if abandoned_dir is None:
             path.unlink()
         else:
@@ -788,6 +782,59 @@ def prepare_robot_replay_resume(checkpoint_dir, *, up_to_step: int, num_robot: i
                 raise FileExistsError(f"Abandoned replay already exists: {destination}")
             os.replace(path, destination)
         _fsync_directory(path.parent)
+
+
+def prepare_robot_replay_resume(checkpoint_dir, *, up_to_step: int, num_robot: int,
+                                abandoned_dir=None) -> None:
+    """Validate the checkpoint prefix before removing abandoned tails.
+
+    Legacy drivers retain their separate prepare/restore calls. Split/colocated
+    resume uses restore_robot_replay_buffers to validate and restore in one pass.
+    """
+    if jax.process_index() != 0:
+        return
+    files = _robot_replay_resume_files(checkpoint_dir, up_to_step=up_to_step, num_robot=num_robot)
+    # Catch malformed required batches before moving or deleting any suffix.
+    for start, end, path in files:
+        if start <= up_to_step and "-" in path.stem:
+            _load_replay_file(start, end, path)
+    _finish_robot_replay_resume(files, up_to_step=up_to_step, abandoned_dir=abandoned_dir)
+
+
+def restore_robot_replay_buffers(checkpoint_dir, buffers, *, up_to_step, group,
+                                 abandoned_dir=None, on_restore=None):
+    """Read each episode once on rank zero and restore identical host replays.
+
+    Only filenames and one decoded batch at a time are shared. Existing demos
+    stay in place; records retain their per-robot order, dummy-action filtering
+    and success marking. No suffix is moved until every host finishes restoring.
+    """
+    files = group.call(lambda: [
+        (start, end, str(path)) for start, end, path in
+        _robot_replay_resume_files(checkpoint_dir, up_to_step=up_to_step, num_robot=len(buffers))
+    ])
+    required = [entry for entry in files if entry[0] <= up_to_step]
+    skipped = 0
+    for start, end, path in tqdm.tqdm(required, desc="Restoring shared replay", unit="file",
+                                     disable=not group.leader):
+        records = group.call(lambda: _load_replay_file(start, end, epath.Path(path)))
+        robot = int(epath.Path(path).parent.parent.name.split("-")[1])
+        for record in records:
+            if "actions" in record and np.allclose(record["actions"], -1):
+                skipped += 1
+                continue
+            buffers[robot].insert(record)
+            if on_restore is not None:
+                on_restore(robot, record)
+        # Release the batch before loading/broadcasting the next one.
+        del records
+    for buffer in buffers:
+        buffer.restore_success_marks()
+    group.barrier("replay-restored")
+    group.call(lambda: _finish_robot_replay_resume(
+        files, up_to_step=up_to_step, abandoned_dir=abandoned_dir))
+    if skipped:
+        logging.info("Skipped %d dummy (action=-1) transitions during replay buffer restore.", skipped)
 
 
 def restore_replay_buffer(

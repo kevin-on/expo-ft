@@ -130,7 +130,7 @@ class OnlineDrainTests(unittest.TestCase):
         run = Run()
         run.envs[1].length = lambda attempt: 10 if attempt == 1 else 1
         run.ack_release.clear()
-        run.transition_hook = lambda r, s, row: run.ui.handle_key(b'f') if r == 1 and run.envs[r].starts == 1 else None
+        run.transition_hook = lambda r, s, row: run.ui.handle_key(b'1') if r == 1 and run.envs[r].starts == 1 else None
         with run.running() as future:
             run.ui.handle_key(b'1')
             self.assertTrue(run.discard_seen.wait(2))
@@ -162,7 +162,7 @@ class OnlineDrainTests(unittest.TestCase):
 
     def test_terminal_callback_discard_wins_without_accepted_episode(self):
         run = Run(robots=1)
-        run.end_hook = lambda r: run.ui.handle_key(b'D') if run.envs[r].starts == 1 else None
+        run.end_hook = lambda r: run.ui.handle_key(b'0') if run.envs[r].starts == 1 else None
         with run.running() as future:
             run.ui.handle_key(b'0')
             wait_for(lambda: run.envs[0].resets == 1 and run.ui.states[0]['status'] == 'ready')
@@ -177,13 +177,21 @@ class OnlineDrainTests(unittest.TestCase):
             self.assertEqual(run.ends, [(0, 2, 1)])
             self.assertEqual(run.ui.states[0]['completed'], 1)
 
-    def test_discard_during_first_plan_sends_no_action_and_auto_builds_new_plan(self):
+    def test_discard_during_first_plan_stops_auto_until_manual_start(self):
         run = Run(robots=1, mode='auto')
         def planning(observation):
             if observation['attempt'] == 1:
-                run.ui.handle_key(b'd')
+                run.ui.handle_key(b'0')
         run.sample_hook = planning
         with run.running() as future:
+            wait_for(lambda: run.envs[0].resets == 1 and run.ui.states[0]['status'] == 'ready')
+            self.assertEqual(run.ui.mode, 'manual')
+            self.assertFalse(future.done())
+            self.assertEqual(run.envs[0].starts, 1)
+            self.assertEqual(run.envs[0].actions, [])
+            self.assertEqual(run.plans, [(0, 1)])
+            self.assertIn('discarded', run.ui.message)
+            run.ui.handle_key(b'0')
             episodes = future.result(timeout=2)
             self.assertEqual(run.discards, [(0, 1, 0)])
             self.assertEqual(run.plans, [(0, 1), (0, 2)])
@@ -192,7 +200,7 @@ class OnlineDrainTests(unittest.TestCase):
             self.assertEqual(len(episodes[0][0]), 1)
             self.assertEqual(run.envs[0].resets, 1)
 
-    def test_human_attempt_and_handoff_count_are_cleared_before_auto_retry(self):
+    def test_human_attempt_and_handoff_count_are_cleared_before_manual_retry(self):
         for discard_step in (0, 1):
             with self.subTest(discard_after_handoff=bool(discard_step)):
                 run = Run(robots=1, mode='auto')
@@ -202,9 +210,15 @@ class OnlineDrainTests(unittest.TestCase):
                     if run.envs[robot].starts == 1 and step == discard_step:
                         if discard_step: self.assertTrue(record['is_handoff'])
                         self.assertEqual(run.ui.total_transitions, 1)
-                        run.ui.handle_key(b'D')
+                        run.ui.handle_key(b'0')
                 run.transition_hook = transition
                 with run.running() as future:
+                    wait_for(lambda: run.envs[0].resets == 1 and run.ui.states[0]['status'] == 'ready')
+                    self.assertEqual(run.ui.mode, 'manual')
+                    self.assertFalse(future.done())
+                    self.assertEqual(run.ui.total_transitions, 0)
+                    self.assertEqual(run.envs[0].starts, 1)
+                    run.ui.handle_key(b'0')
                     episodes = future.result(timeout=2)
                     self.assertEqual(run.discards, [(0, 1, discard_step + 1)])
                     self.assertEqual([attempt for attempt, _ in run.envs[0].actions],
@@ -232,7 +246,7 @@ class OnlineDrainTests(unittest.TestCase):
             with run.running() as future:
                 run.ui.handle_key(b'0')
                 self.assertTrue(entered.wait(2))
-                run.ui.handle_key(b'd')
+                run.ui.handle_key(b'0')
                 self.assertTrue(run.ui.discard_requested(0))
                 release.set()
                 wait_for(lambda: run.envs[0].resets == 1 and run.ui.states[0]['status'] == 'ready')
@@ -250,7 +264,7 @@ class OnlineDrainTests(unittest.TestCase):
         with run.running() as future:
             run.ui.handle_key(b'0')
             future.result(timeout=2)
-            for key in (b'd', b'D'):
+            for key in (b'0', b'0'):
                 run.ui.handle_key(key)
                 self.assertFalse(run.ui.discard_requested(0))
             self.assertEqual(run.ends, [(0, 1, 1)])
@@ -261,7 +275,7 @@ class OnlineDrainTests(unittest.TestCase):
     def test_discard_queued_with_start_never_reads_the_first_observation(self):
         run = Run(robots=1)
         run.ui.handle_key(b'0')
-        run.ui.handle_key(b'd')
+        run.ui.handle_key(b'0')
         with run.running() as future:
             wait_for(lambda: run.envs[0].resets == 1 and run.ui.states[0]['status'] == 'ready')
             self.assertEqual(run.envs[0].starts, 0)
@@ -276,11 +290,11 @@ class OnlineDrainTests(unittest.TestCase):
         run = Run()
         run.envs[1].length = lambda attempt: 10 if attempt == 1 else 1
         run.envs[1].reset_result = {'state': 'blocked', 'message': 'joint check failed'}
-        run.transition_hook = lambda r, s, row: run.ui.handle_key(b'f') if r == 1 and run.envs[r].starts == 1 else None
+        run.transition_hook = lambda r, s, row: run.ui.handle_key(b'1') if r == 1 and run.envs[r].starts == 1 else None
         with run.running() as future:
             run.ui.handle_key(b'1')
             wait_for(lambda: run.ui.states[1]['status'] == 'blocked')
-            run.ui.handle_key(b'1'); run.ui.handle_key(b'F')
+            run.ui.handle_key(b'1'); run.ui.handle_key(b'1')
             self.assertEqual(run.envs[1].starts, 1)
             self.assertEqual(run.envs[1].resets, 1)
             self.assertEqual(run.ui.states[1]['status'], 'blocked')
@@ -297,7 +311,7 @@ class OnlineDrainTests(unittest.TestCase):
             self.assertEqual(run.envs[1].resets, 2)
             self.assertEqual(run.ui.total_transitions, 2)
 
-    def test_discard_keys_ignore_ready_and_preserve_discarding_through_late_step(self):
+    def test_legacy_keys_ignore_ready_and_number_discard_survives_late_step(self):
         ui = Dashboard(2, 10)
         ui.ready(0, 0)
         for key in (b'd', b'D', b'f', b'F'):
@@ -306,12 +320,29 @@ class OnlineDrainTests(unittest.TestCase):
         self.assertFalse(ui.discard_requested(1))
         ui.handle_key(b'1')
         self.assertTrue(ui.wait_for_start(1, threading.Event()))
-        ui.handle_key(b'F')
+        ui.handle_key(b'1')
         ui.step(1, 1, True)
         self.assertEqual(ui.states[1]['status'], 'discarding')
         self.assertFalse(ui.episode_done(1, True))
         self.assertEqual(ui.states[1]['completed'], 0)
         self.assertEqual(ui.states[0]['status'], 'ready')
+
+    def test_auto_discard_switches_to_manual_without_stopping_running_peer(self):
+        for robot, key in ((0, b'0'), (1, b'1')):
+            with self.subTest(robot=robot):
+                ui = Dashboard(2, 10, mode='auto')
+                ui.ready(0, 0)
+                for r in (0, 1):
+                    self.assertTrue(ui.wait_for_start(r, threading.Event()))
+                    ui.step(r, 1, False)
+                ui.handle_key(key)
+                self.assertEqual(ui.mode, 'manual')
+                self.assertTrue(ui.discard_requested(robot))
+                peer = 1 - robot
+                self.assertEqual(ui.states[peer]['status'], 'running')
+                ui.step(peer, 2, False)
+                self.assertTrue(ui.episode_done(peer, True))
+                self.assertEqual(ui.states[peer]['completed'], 1)
 
     def test_rollback_preserves_prior_progress_and_other_robot_excluding_handoff(self):
         ui = Dashboard(2, 10)
@@ -325,7 +356,7 @@ class OnlineDrainTests(unittest.TestCase):
         ui.step(0, 2, False, trainable=False)
         ui.step(0, 3, False)
         self.assertEqual(ui.total_transitions, 72)
-        ui.handle_key(b'd')
+        ui.handle_key(b'0')
         ui.discard_started(0)
         ui.discard_reset_done(0, {'state': 'ready'})
         self.assertEqual(ui.total_transitions, 70)

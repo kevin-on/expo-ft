@@ -117,9 +117,11 @@ def visible_cube_hull(vertices, rv, tv, K, dimensions, wall_height):
     return hull
 
 
-def detect(im, plate, *, require_on_plate=True):
+def detect(im, plate, *, require_on_plate=True, saturation_min=135):
     hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([4, 135, 75]), np.array([32, 255, 255]))
+    # Camera-specific saturation separates the orange cube from warm wood.
+    # Apply the same threshold during calibration and ordinary capture.
+    mask = cv2.inRange(hsv, np.array([4, saturation_min, 75]), np.array([32, 255, 255]))
     # Generous ROI includes elevated cubes above the far edge, not just floor polygon.
     x0, y0 = np.floor(plate.min(axis=0) - [45, 120]).astype(int)
     x1, y1 = np.ceil(plate.max(axis=0) + [45, 30]).astype(int)
@@ -176,7 +178,7 @@ def fit(im, cal, plate_size, cube_size):
     plane_error = np.sqrt(
         np.mean(np.sum((project(floor, rv, tv, K) - plate) ** 2, axis=1))
     )
-    cont = detect(im, plate)
+    cont = detect(im, plate, saturation_min=cal.get("orange_saturation_min", 135))
     observed = edge_samples(cont, 80)
     H = cv2.getPerspectiveTransform(
         plate.astype("float32"), floor[:, :2].astype("float32")
@@ -294,6 +296,9 @@ def validate_calibration(cal):
     ):
         raise ValueError("Invalid cube/plate dimensions")
     wall_height = cal.get("plate_wall_height_mm", 0)
+    saturation = cal.get("orange_saturation_min", 135)
+    if not isinstance(saturation, int) or not 0 <= saturation <= 255:
+        raise ValueError("orange_saturation_min must be an integer between 0 and 255")
     if not np.isfinite(wall_height) or not 0 <= wall_height < cal["cube_size_mm"]:
         raise ValueError("Plate wall height must be smaller than the cube")
 
@@ -339,7 +344,8 @@ def calibrate(images, cal):
         if list(image.shape[:2][::-1]) != cal["image_size"]:
             raise ValueError("Image resolution differs from plate calibration")
         contours[(index + start_corner) % 4] = detect(
-            image, old_plate, require_on_plate=False
+            image, old_plate, require_on_plate=False,
+            saturation_min=cal.get("orange_saturation_min", 135),
         )
     centers = np.asarray([contour.mean(0) for contour in contours])
     distances_between = np.linalg.norm(centers[:, None] - centers[None, :], axis=2)

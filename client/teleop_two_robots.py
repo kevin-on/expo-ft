@@ -322,6 +322,10 @@ def draw(screen, robots, message, xyz_input=None):
 def dashboard(screen, robots):
     screen.nodelay(True)
     try:
+        curses.use_default_colors()
+    except curses.error:
+        pass
+    try:
         curses.curs_set(0)
     except curses.error:
         pass

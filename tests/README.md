@@ -22,8 +22,10 @@ The isolated tests are regression coverage for current behavior, not disposable
 implementation experiments. Preserve them when cleaning up measurement scripts.
 Their fakes avoid robot/GPU imports; they do not replace real-model verification.
 
-`test_rollout_dashboard_isolated.py` covers resumed counters and live transition
-display. `test_rollout_timing.py` and `client/tests/test_frame_timing.py` cover
+`test_rollout_dashboard_isolated.py` covers resumed counters, live transition
+display and numeric start/stop controls. `test_terminal_keys.py` covers Korean
+shortcut equivalents, split UTF-8 reads and escape-sequence filtering.
+`test_rollout_timing.py` and `client/tests/test_frame_timing.py` cover
 shared eval/online timing, clock domains, chunk provenance, human/handoff ages,
 and TUI reset/hide behavior. The receiver's metric formatting can be checked
 without RAM transport or GPU execution:

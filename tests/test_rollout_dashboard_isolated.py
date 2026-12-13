@@ -175,6 +175,109 @@ class DashboardTests(unittest.TestCase):
         ui.ready(1, 160)
         self.assertEqual([s['status'] for s in ui.states], ['ready', 'ready'])
 
+    def test_number_starts_ready_or_discards_only_its_active_robot(self):
+        for robot in (0, 1):
+            key = str(robot).encode()
+            for active in ('starting', 'running', 'human'):
+                with self.subTest(robot=robot, active=active):
+                    ui = Dashboard(2, 80, mode='auto')
+                    ui.ready(0, 0)
+                    ui.handle_key(key)
+                    self.assertEqual(ui.states[robot]['status'], 'starting')
+                    ui.states[robot]['status'] = active
+                    ui.handle_key(key)
+                    self.assertEqual(ui.mode, 'manual')
+                    self.assertTrue(ui.discard_requested(robot))
+                    self.assertEqual(ui.states[1-robot]['status'], 'ready')
+                    ui.handle_key(key)  # Repeated presses cannot rearm the attempt.
+                    self.assertTrue(ui.discard_requested(robot))
+
+    def test_number_ignores_inactive_states_and_legacy_discard_keys_are_removed(self):
+        for state in ('connecting', 'resetting', 'waiting policy', 'blocked', 'done'):
+            with self.subTest(state=state):
+                ui = Dashboard(2, 80)
+                ui.states[1]['status'] = state
+                ui.handle_key(b'1')
+                self.assertEqual(ui.states[1]['status'], state)
+        ui = Dashboard(2, 80)
+        ui.ready(0, 0)
+        ui.handle_key(b' ')
+        for key in (b'd', b'D', b'f', b'F'):
+            ui.handle_key(key)
+        self.assertEqual([s['status'] for s in ui.states], ['starting', 'starting'])
+        ui.step(0, 1, False)
+        ui.handle_key(b' ')
+        self.assertEqual([s['status'] for s in ui.states], ['running', 'starting'])
+
+    def test_number_discard_stops_attempt_and_waits_for_explicit_retry(self):
+        ui = Dashboard(2, 80, mode='auto')
+        ui.ready(0, 0)
+        ui.handle_key(b' ')
+        reset_done = threading.Event()
+        peer_done = threading.Event()
+        actions, discarded, resets = [0, 0], [], []
+
+        class Env:
+            def __init__(self, robot):
+                self.robot = robot
+            def start_episode(self):
+                return {'robot': self.robot}
+            def step(self, action):
+                actions[self.robot] += 1
+                return action, 'policy'
+            def get_observation(self):
+                return {}
+            def get_info_for_step(self):
+                return True, True, 1., 0.
+            def discard_episode(self):
+                discarded.append(self.robot)
+            def reset_only(self):
+                resets.append(self.robot)
+            def close(self):
+                pass
+
+        def transition(robot, step, record, timing):
+            ui.step(robot, step + 1, False, timing=timing)
+            if robot == 1 and actions[1] == 1:
+                ui.handle_key(b'1')
+
+        def reset(robot, result):
+            ui.discard_reset_done(robot, result)
+            reset_done.set()
+
+        def end(robot, length, success):
+            result = ui.episode_done(robot, success)
+            if robot == 0:
+                peer_done.set()
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(collect_round, [Env(0), Env(1)], lambda obs: [[1.]],
+                1, 10000, reset_done=True,
+                wait_for_start=lambda robot, stop: ui.wait_for_start(robot, stop),
+                check_session=ui.check, on_transition=transition, on_episode_end=end,
+                discard_requested=ui.discard_requested,
+                on_discard=lambda robot, length: ui.discard_started(robot),
+                on_attempt_reset=reset)
+            try:
+                self.assertTrue(reset_done.wait(2))
+                self.assertTrue(peer_done.wait(2))
+                self.assertEqual(actions, [1, 1])
+                self.assertEqual(discarded, [1])
+                self.assertEqual(resets, [1])
+                self.assertEqual(ui.mode, 'manual')
+                self.assertEqual(ui.states[1]['status'], 'ready')
+                self.assertFalse(future.done())
+                self.assertEqual(ui.total_transitions, 1)
+                ui.handle_key(b'1')
+                results = future.result(timeout=2)
+                self.assertEqual([len(records) for records, _ in results], [1, 1])
+                self.assertEqual(actions, [1, 2])
+                self.assertEqual([s['completed'] for s in ui.states], [1, 1])
+                self.assertEqual(ui.total_transitions, 2)
+            finally:
+                ui.handle_key(b'q')
+
     def run_collector(self, abort=False, reset_first=False, reset_failure=False):
         ui = Dashboard(2, 80)
         ui.ready(0, 0)
