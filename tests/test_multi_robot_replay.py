@@ -25,6 +25,9 @@ class MultiRobotReplayTest(unittest.TestCase):
     def test_original_nstep_terminal_and_timeout_semantics(self):
         self.run_case("test_original_nstep_terminal_and_timeout_semantics")
 
+    def test_next_prompt_matches_sampling_observation(self):
+        self.run_case("test_next_prompt_matches_sampling_observation")
+
     def test_mixed_batches_resume_from_saved_rngs(self):
         self.run_case("test_mixed_batches_resume_from_saved_rngs")
 
@@ -59,9 +62,10 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
         return dict(data,
                     image={key: np.full((2, 2, 3), 100, np.uint8) for key in cameras},
                     image_mask={key: True for key in cameras},
-                    tokenized_prompt=np.zeros(2, int), tokenized_prompt_mask=np.ones(2, bool))
+                    tokenized_prompt=np.asarray(data["state"], dtype=int),
+                    tokenized_prompt_mask=np.array([True, data["state"][1] % 2 == 0]))
 
-    def make_processor(replan_steps=2):
+    def make_processor(replan_steps=2, delay=0):
         config = SimpleNamespace(
             data=SimpleNamespace(create=lambda *_: None), assets_dirs=None,
             model=SimpleNamespace(action_dim=2, action_horizon=4, max_token_len=2),
@@ -69,7 +73,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
         with patch.object(PiReplayBuffer, "_build_transform_pipeline",
                           return_value=(input_transform, lambda value: value)):
             buffer = PiReplayBuffer(np.zeros(2), 32, config, resize_size=2,
-                                    replan_steps=replan_steps, discount=0.5)
+                                    replan_steps=replan_steps, delay=delay, discount=0.5)
         buffer.seed(7)
         return BatchProcessor(buffer, buffer, None, 4, 1, 0, False, False)
 
@@ -134,6 +138,26 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
             check(3, 0, 97.5, 1, 1, [3, 3])
             # A timeout retains its continuation mask but invalidates the window.
             check(3, 1, 115, 1, 0, [4, 0])
+
+        def test_next_prompt_matches_sampling_observation(self):
+            from expo_ft.agents.alg.batch_utils import (
+                prepare_actor_sampling_batch, prepare_actor_sampling_batch_delayed,
+                prepare_critic_batch,
+            )
+
+            for delay in (0, 1):
+                with self.subTest(delay=delay):
+                    processor = make_processor(replan_steps=3, delay=delay)
+                    append_episode(processor, 1, [0] * 10)
+                    batch = next(processor.replay_buffer.get_iterator(queue_size=1, sample_args={"batch_size": 32}))
+                    prepare_critic_batch(batch, 2, 2, 2, 4, 3)
+                    for prepare in (prepare_actor_sampling_batch, prepare_actor_sampling_batch_delayed):
+                        inputs = prepare(batch)
+                        state = np.asarray(inputs["state"])
+                        np.testing.assert_array_equal(inputs["tokenized_prompt"], state.astype(int))
+                        expected_mask = np.column_stack([np.ones(len(state), bool), state[:, 1] % 2 == 0])
+                        np.testing.assert_array_equal(inputs["tokenized_prompt_mask"], expected_mask)
+                        self.assertTrue(np.any(inputs["tokenized_prompt"] != batch["tokenized_prompt"]))
 
         def test_mixed_batches_resume_from_saved_rngs(self):
             demos = [dict(observations={"state": np.array([9, index], np.float32)},

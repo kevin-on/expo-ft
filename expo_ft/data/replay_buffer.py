@@ -500,9 +500,13 @@ class PiReplayBuffer(Dataset):
             {
                 **{f"next_{k}": v for k, v in nxt.items()},
                 "next_state": next_st,
+                "next_tokenized_prompt": _dd["tokenized_prompt"][next_indices],
+                "next_tokenized_prompt_mask": _dd["tokenized_prompt_mask"][next_indices],
 
                 **{f"next_delayed_{k}": v for k, v in nd.items()},
                 "next_delayed_state": nd_st,
+                "next_delayed_tokenized_prompt": _dd["tokenized_prompt"][next_delayed_indices],
+                "next_delayed_tokenized_prompt_mask": _dd["tokenized_prompt_mask"][next_delayed_indices],
                 # H-window starting at t'-delay; its first `delay` slots are the
                 # executed prefix [t'-delay, t') for the delay>replan backup.
                 "next_delayed_actions": self.dataset_dict["actions"][next_delayed_indices],
