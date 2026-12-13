@@ -50,12 +50,12 @@ def test_sampling_is_stateless_and_streams_are_separate():
     np.testing.assert_array_equal(sampler().sample(**args), expected)
 
 
-def processor(buffers, offline, rank, world_size):
+def processor(buffers, offline, rank, world_size, *, robot_datasets=None):
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('batch',))
     data = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('batch'))
     return BatchProcessor(buffers[0], offline, data, 64 // world_size, 20, 0, True, False,
                           replay_buffers=buffers, utd_axis=True,
-                          distributed_sampler=sampler(rank, world_size))
+                          distributed_sampler=sampler(rank, world_size), robot_datasets=robot_datasets)
 
 
 def populate(buffers):
@@ -103,6 +103,45 @@ def test_replay_restore_reproduces_sampling_and_data(tmp_path, make_buffer, num_
     after = processor(restored, make_buffer(), 0, 2).next_batch(jax.random.PRNGKey(4), update_step=13)
     for a, b in zip(jax.tree.leaves(before), jax.tree.leaves(after)):
         np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize('num_robot', [1, 2])
+def test_seeded_replay_resume_matches_on_every_learner_rank(tmp_path, make_buffer, monkeypatch, num_robot):
+    from test_robot_replay import demos
+
+    datasets = [demos(robot, 12 + 4 * robot) for robot in range(num_robot)]
+    reference = [make_buffer(robot + 1) for robot in range(num_robot)]
+    full = processor(reference, make_buffer(), 0, 1, robot_datasets=datasets)
+    step = 1
+    for robot, buffer in enumerate(reference):
+        records = [transition(robot, 100 + index, index == 19, success=robot == 0)
+                   for index in range(20)]
+        save_replay_buffer_batch(tmp_path / f'robot-{robot}', records, start_step=step)
+        step += len(records)
+        for record in records:
+            buffer.insert(record)
+    expected = full.next_batch(jax.random.PRNGKey(4), update_step=13)
+    parts = []
+    for rank in range(2):
+        buffers = [make_buffer(999 - robot) for robot in range(num_robot)]
+        proc = processor(buffers, make_buffer(), rank, 2, robot_datasets=datasets)
+        # Saved replay is shared, but each host must reconstruct its own buffers.
+        with monkeypatch.context() as patch:
+            patch.setattr(jax, 'process_index', lambda: rank)
+            for robot, buffer in enumerate(buffers):
+                restore_replay_buffer(tmp_path / f'robot-{robot}', buffer, up_to_step=step - 1)
+                buffer.restore_success_marks()
+        for actual, original in zip(buffers, reference):
+            assert len(actual) == len(original)
+            assert actual._insert_index == original._insert_index
+            for key in original.dataset_dict:
+                np.testing.assert_array_equal(actual.dataset_dict[key][:len(actual)],
+                                              original.dataset_dict[key][:len(original)], err_msg=key)
+        parts.append(proc.next_batch(jax.random.PRNGKey(4), update_step=13))
+    combined = jax.tree.map(lambda a, b: np.concatenate((a, b), axis=1), parts[0][0], parts[1][0])
+    actor = jax.tree.map(lambda a, b: np.concatenate((a, b), axis=0), parts[0][1], parts[1][1])
+    for actual, target in zip(jax.tree.leaves((combined, actor)), jax.tree.leaves(expected[:2])):
+        np.testing.assert_array_equal(actual, target)
 
 
 def test_actor_with_no_successes_returns_none(make_buffer):

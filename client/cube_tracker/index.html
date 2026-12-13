@@ -123,6 +123,12 @@ kbd { font-size: 11px; font-family: inherit; font-weight: 500; display: inline-f
 @media(max-width:440px) { body { padding: 12px; } .samples { gap: 8px; } .sample { padding: 8px; height: 300px; } .column-headers { gap: 8px; } .column-header { padding-inline: 8px; } .stats { gap: 12px; } .stat-cell + .stat-cell { padding-left: 12px; } .outcomes { gap: 4px; } .outcomes button { flex-direction: column; gap: 4px; padding: 6px 3px; } }
 
 .capture-controls { display:flex; justify-content:center; gap:7px; padding:6px 0; }
+.calibration-instructions { text-align:center; font-size:12px; line-height:1.5; padding:0 5px 6px; }
+.calibration-instructions strong { display:block; color:#385344; margin-bottom:3px; }
+.calibration-progress { display:flex; justify-content:center; gap:7px; margin:5px 0; }
+.calibration-progress span { width:8px; height:8px; border-radius:50%; background:#e2e9e4; }
+.calibration-progress .done { background:#608c75; }
+.calibration-progress .next { background:#efb15e; outline:2px solid #f9e7ce; }
 .capture-status { text-align:center; font-size:11px; color:#72807a; min-height:16px; margin-bottom:12px; }
 #save-status { font-size:12px; color:#597063; }
 #save-root { max-width:65vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -134,7 +140,7 @@ dialog svg { width:100%; max-height:72vh; display:block; }
 </head>
 <body><main>
 <header class="row">
- <div><h1>Cube capture</h1><div class="dimensions">Pick experiment · 200 × 200 mm plate · 30 mm cube</div></div>
+ <div><h1>Cube capture</h1><div id="plate-dimensions" class="dimensions">Pick experiment · Inner plate area · 30 mm cube</div></div>
  <div class="controls"><label>Experiment <input id="experiment-name" type="text" aria-label="Experiment name" placeholder="Untitled experiment"></label><label>Robots <select id="robot-count"><option value="1">1</option><option value="2">2</option></select></label><button id="sample" class="primary" type="button">Capture all <kbd>Space</kbd></button></div>
 </header>
 <div id="warning" class="notice" hidden></div>
@@ -164,7 +170,21 @@ const labels={unlabeled:'Pending',success:'Success',failure:'Fail'};
 const colors={unlabeled:'#ffaf48',success:'#41bd90',failure:'#eb8188'};
 const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const now=()=>new Date().toISOString();
-let state={robots:[],robot_count:0,records:[],experiment_name:''},rawState=null,busy=false,undo=null,nameTimer=null,nameDirty=false,nameSaving=false;
+let state={robots:[],robot_count:0,records:[],experiment_name:''},rawState=null,busy=false,undo=null,nameTimer=null,nameDirty=false,nameSaving=false,calibrationTask=null;
+const CORNERS=['top-left','top-right','bottom-right','bottom-left'];
+function calibrationFor(record){return state.calibration_history?.[record.calibration_id]||state.calibrations?.[record.robot_id]||{};}
+function plateDimensions(cal={},result={}){
+ const dimensions=result.plate_dimensions_mm||cal.plate_dimensions_mm;
+ return dimensions||[result.plate_size_mm||cal.plate_size_mm||200,result.plate_size_mm||cal.plate_size_mm||200];
+}
+function plotDimensions(cal={},result={}){
+ const dimensions=plateDimensions(cal,result);
+ return ['BC','DA'].includes(cal.robot_edge)?[dimensions[1],dimensions[0]]:dimensions;
+}
+function recordDimensions(record){return record?plotDimensions(calibrationFor(record),record.result||{}):null;}
+function activeDimensions(robot){return plotDimensions(state.calibrations?.[robot]);}
+function sizeText(dimensions){return dimensions.map(v=>Number(v.toFixed(1))).join(' × ')+' mm';}
+function calibrationBlocked(robot){return ['capturing','error'].includes(state.calibration_progress?.[robot]?.status);}
 function warn(text){$('warning').hidden=!text;$('warning').textContent=text;}
 function announce(text){$('announcement').textContent=text;}
 function visibleRobots(){return state.robots.slice(0,state.robot_count);}
@@ -175,7 +195,7 @@ function pending(robot){const r=current(robot);return r&&r.outcome==='unlabeled'
 function placement(record,cal){
  const p=record.result,base={...record,record_id:record.capture_id,robot_id:Number(record.robot_id),outcome:record.outcome||'unlabeled'};
  if(!p)return {...base,x_mm:null,y_mm:null,angle_deg:null,footprint_mm:[]};
- const turns={AB:0,BC:3,CD:2,DA:1}[cal.robot_edge];
+ const turns={AB:0,BC:3,CD:2,DA:1}[cal.robot_edge]||0;
  const rotate=([x,y])=>[[x,y],[-y,x],[-x,-y],[y,-x]][turns];
  const axes=q=>{const [x,y]=rotate(q);return [y,x];};
  const [x,y]=axes([p.x_mm,p.y_mm]);
@@ -191,7 +211,7 @@ async function refresh(){
  rawState=await api('/api/state');
  const superseded=new Set(rawState.records.map(r=>r.supersedes));
  state={...rawState,robots:rawState.robots.map(Number),robot_count:state.robot_count||rawState.robots.length,
- records:rawState.records.filter(r=>!r.deleted&&!superseded.has(r.capture_id)).map(r=>placement(r,rawState.calibrations[r.robot_id]))};
+ records:rawState.records.filter(r=>!r.deleted&&!superseded.has(r.capture_id)).map(r=>placement(r,rawState.calibration_history?.[r.calibration_id]||rawState.calibrations[r.robot_id]))};
  render();
  $('save-root').textContent=state.save_root;$('save-root').title=state.save_root;
 }
@@ -214,13 +234,28 @@ async function saveName(){
  if(nameDirty&&!nameTimer)nameTimer=setTimeout(saveName,400);
 }
 async function capture(robot,recapture=false){
+ if(calibrationBlocked(robot))return;
  const r=current(robot);
  const ok=await mutate('/api/capture',{robot:String(robot),replace_id:recapture&&r?r.record_id:null},()=>{undo=null;});
  if(ok){const saved=current(robot);announce('Robot '+robot+': captured and saved');if(saved.error)warn('Robot '+robot+': '+saved.error+' — image saved; use Recapture.');}
 }
-async function captureAll(){for(const robot of visibleRobots())await capture(robot);}
+async function captureAll(){if(visibleRobots().some(calibrationBlocked))return;for(const robot of visibleRobots())await capture(robot);}
+async function calibrate(robot,action){
+ if(busy)return;
+ calibrationTask={robot:Number(robot),action};setBusy(true);warn('');renderDraft();
+ $('save-status').textContent=action==='capture'&&state.calibration_progress?.[robot]?.count===3?'Computing calibration…':'Updating calibration…';
+ try{
+  await api('/api/calibration',{robot:String(robot),action});await refresh();
+  const progress=state.calibration_progress?.[robot];
+  $('save-status').textContent=progress?.status==='complete'?'Calibration applied · '+sizeText(activeDimensions(robot))+' inner area':action==='cancel'?'Calibration cancelled · records unchanged':'Calibration photos saved separately from trajectories';
+  if(progress?.status==='complete')announce('Robot '+robot+': calibration applied. Ready for normal Capture.');
+ }catch(e){
+  try{await refresh();}catch(_){}
+  warn(e.message);$('save-status').textContent='Calibration not applied · retry or cancel';
+ }finally{calibrationTask=null;setBusy(false);}
+}
 async function changeOutcome(id,outcome){if(OUTCOMES.includes(outcome))await mutate('/api/record',{capture_id:id,outcome});}
-async function upsert(robot,outcome){const r=pending(robot);if(r&&r.result)await changeOutcome(r.record_id,outcome);}
+async function upsert(robot,outcome){if(calibrationBlocked(robot))return;const r=pending(robot);if(r&&r.result)await changeOutcome(r.record_id,outcome);}
 async function removeRecord(id){await mutate('/api/record',{capture_id:id,deleted:true},()=>{undo=id;});}
 async function restoreDeleted(){if(undo)await mutate('/api/record',{capture_id:undo,deleted:false},()=>{undo=null;});}
 function robotStats(robot,records=state.records){
@@ -235,9 +270,21 @@ function renderRobotHeaders(){
  $('robot-headers').className='column-headers'+(state.robot_count===1?' single':'');
  $('robot-headers').innerHTML=visibleRobots().map(robot=>`<div class="column-header"><h3 class="robot-title"><span class="robot-dot"></span>Robot ${robot}</h3>${statsMarkup(robot)}</div>`).join('');
 }
-function plotMarkup(content,title){
- let grid='';for(let v=-80;v<=80;v+=20)grid+=`<path class="${v===0?'zero':'grid'}" d="M${v} -100V100 M-100 ${v}H100"/>`;
- return `<div class="plot-wrap"><svg class="plot" viewBox="-101 -101 202 202" role="img" aria-label="${esc(title)}"><title>${esc(title)}</title><rect class="robot" x="-7" y="-112" width="14" height="6" rx="2"/><path d="M-4 -106V-102H-2 M4 -106V-102H2" stroke="#8ca592" stroke-width="1.1" fill="none"/><rect class="plate" x="-100" y="-100" width="200" height="200" rx="1"/>${grid}${content}</svg></div>`;
+function plotMarkup(content,title,dimensions=[200,200],viewport=dimensions){
+ const [w,h]=dimensions,[hw,hh]=[w/2,h/2],[vw,vh]=viewport.map(v=>v/2);
+ let grid='';
+ for(let v=Math.ceil(-hw/20)*20;v<hw;v+=20)grid+=`<path class="${v===0?'zero':'grid'}" d="M${v} ${-hh}V${hh}"/>`;
+ for(let v=Math.ceil(-hh/20)*20;v<hh;v+=20)grid+=`<path class="${v===0?'zero':'grid'}" d="M${-hw} ${v}H${hw}"/>`;
+ return `<div class="plot-wrap"><svg class="plot" viewBox="${-vw-1} ${-vh-1} ${2*vw+2} ${2*vh+2}" role="img" aria-label="${esc(title)}"><title>${esc(title)}</title><rect class="robot" x="-7" y="${-hh-12}" width="14" height="6" rx="2"/><path d="M-4 ${-hh-6}V${-hh-2}H-2 M4 ${-hh-6}V${-hh-2}H2" stroke="#8ca592" stroke-width="1.1" fill="none"/><rect class="plate" x="${-hw}" y="${-hh}" width="${w}" height="${h}" rx="1"/>${grid}${content}</svg></div>`;
+}
+function calibrationMarkup(robot,progress){
+ const count=Math.min(progress.count||0,4),failed=progress.status==='error',next=Math.min(count,3),dimensions=activeDimensions(robot);
+ const cube=state.calibrations?.[robot]?.cube_size_mm||30,[w,h]=dimensions;
+ const positions=[[-w/2,-h/2],[w/2-cube,-h/2],[w/2-cube,h/2-cube],[-w/2,h/2-cube]];
+ const corners=positions.map(([x,y],i)=>`<rect x="${x}" y="${y}" width="${cube}" height="${cube}" rx=".5" fill="${i===next?'#efb15e':i<count?'#608c75':'none'}" fill-opacity="${i===next?'.95':'.25'}" stroke="${i===next?'#ffdaa0':i<count?'#8ccba7':'#738379'}" stroke-width="${i===next?1.4:.8}" ${i>count?'stroke-dasharray="3 3"':''}/>`).join('');
+ const working=calibrationTask?.robot===robot&&calibrationTask.action==='capture';
+ const title=failed?'Calibration needs another attempt':working&&count===3?'Computing and applying calibration…':`Corner ${next+1} / 4 · ${CORNERS[next]}`;
+ return `<article class="sample"><div class="capture-controls">${failed?`<button class="primary" data-calibrate="${robot}" data-calibration-action="start">Restart calibration</button>`:`<button class="primary" data-calibrate="${robot}" data-calibration-action="capture" ${busy?'disabled':''}>${working?'Working…':'Capture '+CORNERS[next]}</button>`}<button data-calibrate="${robot}" data-calibration-action="cancel" ${busy?'disabled':''}>Cancel</button></div><div class="calibration-instructions"><strong>${title}</strong><span>${failed?esc(progress.error||'The four photos could not be fitted. Keep the plate fixed and try again.'):'Place the cube flat, aligned with both inner walls, and touching both. Keep the camera and plate fixed.'}</span></div>${plotMarkup(corners,`Robot ${robot}: calibration, robot at top, next corner ${CORNERS[next]}`,dimensions)}<div class="calibration-progress" aria-label="${count} of 4 calibration photos saved">${CORNERS.map((_,i)=>`<span class="${i<count?'done':i===next?'next':''}"></span>`).join('')}</div><div class="subtle" style="text-align:center">Four photos · Applies automatically · Not counted as trajectories</div></article>`;
 }
 function cubeMarkup(p){
  if(!p||!p.result)return "";
@@ -271,7 +318,7 @@ function showRecordPreview(row){
  if(previewRow===row&&!$('record-preview').hidden)return;
  hideRecordPreview();previewRow=row;
  const number=trajectoryNumbers().get(record.record_id),preview=$('record-preview');
- preview.innerHTML=`<div class="preview-heading"><div><strong>Robot ${record.robot_id}</strong><span class="record-trajectory">Trajectory ${number}</span></div><span class="preview-outcome ${record.outcome}">${labels[record.outcome]}</span></div>${plotMarkup(cubeMarkup(record),`Robot ${record.robot_id}, trajectory ${number}: recorded cube placement`)} `;
+ preview.innerHTML=`<div class="preview-heading"><div><strong>Robot ${record.robot_id}</strong><span class="record-trajectory">Trajectory ${number}</span></div><span class="preview-outcome ${record.outcome}">${labels[record.outcome]}</span></div>${plotMarkup(cubeMarkup(record),`Robot ${record.robot_id}, trajectory ${number}: recorded cube placement`,recordDimensions(record))} `;
  preview.hidden=false;row.classList.add('previewing');row.setAttribute('aria-describedby','record-preview');
  const position=previewPosition(row.getBoundingClientRect(),row.closest('.records-panel').getBoundingClientRect(),preview.offsetWidth,preview.offsetHeight,window.innerWidth,window.innerHeight);
  preview.style.left=position.left+'px';preview.style.top=position.top+'px';
@@ -279,11 +326,15 @@ function showRecordPreview(row){
 function renderDraft(){
  $('robot-count').innerHTML=state.robots.length===2?'<option value="1">1</option><option value="2">2</option>':`<option value="1">1 (Robot ${state.robots[0]})</option>`;
  $('robot-count').value=String(state.robot_count);$('samples').className='samples'+(state.robot_count===1?' single':'');
+ $('sample').disabled=busy||visibleRobots().some(calibrationBlocked);
  $('samples').innerHTML=visibleRobots().map(robot=>{
+  const progress=state.calibration_progress?.[robot];
+  if(calibrationBlocked(robot))return calibrationMarkup(robot,progress);
   const r=pending(robot),keys=robot===0?['A','S']:['K','L'],valid=r&&r.result;
-  const text=!r?'Place cube, then Capture':r.error?'Detection failed — Recapture':`${labels[r.outcome]} · x ${r.x_mm.toFixed(1)}, y ${r.y_mm.toFixed(1)} mm · ${r.angle_deg.toFixed(1)}°${r.result.status==='review'?' · Review fit':''}`;
-  return `<article class="sample"><div class="capture-controls"><button class="primary capture" data-capture="${robot}">Capture</button><button data-recapture="${robot}" ${!r||r.outcome!=='unlabeled'?'disabled':''}>Recapture</button><button data-image="${r?r.record_id:''}" ${!r?'disabled':''}>Frame</button></div><div class="capture-status">${esc(text)}</div>${plotMarkup(cubeMarkup(r),`Robot ${robot}: captured cube placement`)}<div class="outcomes"><button class="success" data-robot="${robot}" data-outcome="success" ${!valid?'disabled':''}>Success <kbd>${keys[0]}</kbd></button><button class="failure" data-robot="${robot}" data-outcome="failure" ${!valid?'disabled':''}>Fail <kbd>${keys[1]}</kbd></button></div></article>`;
+  const text=!r?(progress?.status==='complete'?'Calibrated · '+sizeText(activeDimensions(robot))+' inner area · Ready to capture':'Place cube, then Capture'):r.error?'Detection failed — Recapture':`${labels[r.outcome]} · x ${r.x_mm.toFixed(1)}, y ${r.y_mm.toFixed(1)} mm · ${r.angle_deg.toFixed(1)}°${r.result.status==='review'?' · Review fit':''}`;
+  return `<article class="sample"><div class="capture-controls"><button class="primary capture" data-capture="${robot}">Capture</button><button data-recapture="${robot}" ${!r||r.outcome!=='unlabeled'?'disabled':''}>Recapture</button><button data-image="${r?r.record_id:''}" ${!r?'disabled':''}>Frame</button><button data-calibrate="${robot}" data-calibration-action="start">Calibrate</button></div><div class="capture-status">${esc(text)}</div>${plotMarkup(cubeMarkup(r),`Robot ${robot}: captured cube placement`,recordDimensions(r)||activeDimensions(robot))}<div class="outcomes"><button class="success" data-robot="${robot}" data-outcome="success" ${!valid?'disabled':''}>Success <kbd>${keys[0]}</kbd></button><button class="failure" data-robot="${robot}" data-outcome="failure" ${!valid?'disabled':''}>Fail <kbd>${keys[1]}</kbd></button></div></article>`;
  }).join('');
+ if(busy)$('samples').querySelectorAll('button').forEach(el=>el.disabled=true);
 }
 function filteredRecords(){return state.records.filter(r=>$('filter-result').value==='all'||r.outcome===$('filter-result').value);}
 let overlapLeft=1,overlapRight=null; // null follows the latest capture; default is all.
@@ -316,16 +367,20 @@ function renderHistory(){
    const points=footprint(r).map(p=>displayPoint(p).join(',')).join(' ');
    return `<polygon points="${points}" fill="${colors[r.outcome]}" fill-opacity=".12" stroke="${colors[r.outcome]}" stroke-width=".7"><title>${labels[r.outcome]}</title></polygon>`;
   }).join('');
-  return `<article class="sample" data-overlap-robot="${robot}">${plotMarkup(shapes,`Robot ${robot}: recorded cube footprints`)}<div class="summary"><span><b>${s.success}</b> success</span><span><b>${s.fail}</b> fail</span>${s.pending?`<span><b>${s.pending}</b> pending</span>`:''}</div></article>`;
+  const dimensions=activeDimensions(robot),viewport=records.reduce((size,r)=>recordDimensions(r).map((v,i)=>Math.max(v,size[i])),dimensions);
+  return `<article class="sample" data-overlap-robot="${robot}">${plotMarkup(shapes,`Robot ${robot}: recorded cube footprints`,dimensions,viewport)}<div class="summary"><span><b>${s.success}</b> success</span><span><b>${s.fail}</b> fail</span>${s.pending?`<span><b>${s.pending}</b> pending</span>`:''}</div></article>`;
  }).join('');
  $('history').innerHTML=rows.slice().reverse().map(r=>`<div class="record-row" tabindex="0" data-preview-record="${esc(r.record_id)}" aria-label="Robot ${r.robot_id}, trajectory ${numbers.get(r.record_id)}, ${labels[r.outcome]}"><span class="record-identity"><span class="record-robot">Robot ${r.robot_id}</span><span class="record-trajectory">Trajectory ${numbers.get(r.record_id)}</span></span><select ${!r.result?'disabled':''} class="result-select ${r.outcome}" data-record="${esc(r.record_id)}" aria-label="Result for Robot ${r.robot_id}, recorded ${esc(r.recorded_at)}">${(r.outcome==='unlabeled'?OUTCOMES:['success','failure']).map(o=>`<option value="${o}" ${r.outcome===o?'selected':''} ${o==='unlabeled'?'disabled':''}>${labels[o]}</option>`).join('')}</select><button class="delete-record" data-delete="${esc(r.record_id)}" aria-label="Delete Robot ${r.robot_id} trajectory ${numbers.get(r.record_id)}" title="Delete record"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3L9 9M9 3L3 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div>`).join('');
  $('record-count').textContent=String(state.records.length);$('empty').textContent=rows.length?'':state.records.length?'No matching records.':'No records yet. Place a cube and press Capture.';$('empty').hidden=rows.length>0;
  $('export-json').disabled=$('export-csv').disabled=$('clear').disabled=!state.records.length;$('undo-delete').disabled=!undo;
 }
-function render(){renderRobotHeaders();if(!nameDirty&&!nameSaving)$('experiment-name').value=state.experiment_name;renderDraft();renderHistory();}
+function render(){
+ const sizes=visibleRobots().map(robot=>sizeText(activeDimensions(robot))),unique=[...new Set(sizes)];
+ $('plate-dimensions').textContent='Pick experiment · '+(unique.length===1?unique[0]:sizes.map((size,i)=>'R'+visibleRobots()[i]+' '+size).join(' / '))+' inner plate area · 30 mm cube';
+ renderRobotHeaders();if(!nameDirty&&!nameSaving)$('experiment-name').value=state.experiment_name;renderDraft();renderHistory();if(busy)document.querySelectorAll('#sample,#samples button,#history select,#history button,#clear,#undo-delete,#robot-count').forEach(el=>el.disabled=true);}
 function showImage(id){
  const r=state.records.find(r=>r.record_id===id);if(!r)return;
- const cal=state.calibrations[r.robot_id],p=r.result;
+ const cal=calibrationFor(r),p=r.result;
  const points=a=>a.map(q=>q.join(',')).join(' ');
  let overlay='';
  if(p){
@@ -337,8 +392,8 @@ function showImage(id){
  $('image-dialog').showModal();
 }
 // Same flat JSON fields as the sampler, with capture ID and coordinate convention.
-function exportData(){return state.records.map(r=>({experiment_name:$('experiment-name').value,robot_id:r.robot_id,x:r.x_mm,y:r.y_mm,angle:r.angle_deg,footprint:r.footprint_mm,success:r.outcome==='unlabeled'?null:r.outcome==='success',recorded_at:r.recorded_at,capture_id:r.record_id,coordinate_frame:'plate-centered-x-away-y-right',image_path:r.image_path,...(r.source?.collection_attempt_id?{collection_attempt_id:r.source.collection_attempt_id}:{})}));}
-function csvData(data){const fields=['experiment_name','robot_id','x','y','angle','footprint','success','recorded_at','capture_id','coordinate_frame','image_path','collection_attempt_id'];const cell=v=>'"'+(v==null?'':typeof v==='object'?JSON.stringify(v):String(v)).replace(/"/g,'""')+'"';return '\uFEFF'+fields.join(',')+'\r\n'+data.map(r=>fields.map(k=>cell(r[k])).join(',')).join('\r\n')+'\r\n';}
+function exportData(){return state.records.map(r=>({experiment_name:$('experiment-name').value,robot_id:r.robot_id,x:r.x_mm,y:r.y_mm,angle:r.angle_deg,footprint:r.footprint_mm,success:r.outcome==='unlabeled'?null:r.outcome==='success',recorded_at:r.recorded_at,capture_id:r.record_id,coordinate_frame:'plate-centered-x-away-y-right',image_path:r.image_path,calibration_id:r.calibration_id,plate_dimensions_mm:recordDimensions(r).slice().reverse(),...(r.source?.collection_attempt_id?{collection_attempt_id:r.source.collection_attempt_id}:{})}));}
+function csvData(data){const fields=['experiment_name','robot_id','x','y','angle','footprint','success','recorded_at','capture_id','coordinate_frame','image_path','calibration_id','plate_dimensions_mm','collection_attempt_id'];const cell=v=>'"'+(v==null?'':typeof v==='object'?JSON.stringify(v):String(v)).replace(/"/g,'""')+'"';return '\uFEFF'+fields.join(',')+'\r\n'+data.map(r=>fields.map(k=>cell(r[k])).join(',')).join('\r\n')+'\r\n';}
 function download(format){const data=exportData(),stamp=now().replace(/[:.]/g,'-'),text=format==='json'?JSON.stringify(data,null,2):csvData(data),url=URL.createObjectURL(new Blob([text],{type:format==='json'?'application/json;charset=utf-8':'text/csv;charset=utf-8'})),a=document.createElement('a');a.href=url;a.download=`cube-records_${stamp}.${format}`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
 
 $('experiment-name').addEventListener('input',()=>{nameDirty=true;clearTimeout(nameTimer);$('save-status').textContent='Saving name…';nameTimer=setTimeout(saveName,400);});
@@ -346,7 +401,8 @@ $('sample').addEventListener('click',()=>{if(!busy)captureAll();});
 $('robot-count').addEventListener('change',()=>{state.robot_count=Number($('robot-count').value);render();});
 $('samples').addEventListener('click',event=>{
  const b=event.target.closest('button');if(!b||b.disabled)return;
- if(b.dataset.capture!==undefined)capture(b.dataset.capture);
+ if(b.dataset.calibrate!==undefined)calibrate(b.dataset.calibrate,b.dataset.calibrationAction);
+ else if(b.dataset.capture!==undefined)capture(b.dataset.capture);
  else if(b.dataset.recapture!==undefined)capture(b.dataset.recapture,true);
  else if(b.dataset.image)showImage(b.dataset.image);
  else if(b.dataset.outcome)upsert(Number(b.dataset.robot),b.dataset.outcome);

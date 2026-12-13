@@ -11,6 +11,7 @@ is authorized to access physical hardware merely because it is named a test.
 | --- | --- |
 | `cpu/` | Replay mixing and restore, multi-robot barriers/RPC, mirror/eval/config and conversion; Python3.11, `cpu/requirements.txt`, openpi-client; CPU JAX |
 | `cpu/test_distributed_sampler.py` | Replacement sampling, small/empty pools, rank slices, success filtering, post-insertion batch timing and replay-restore reproduction |
+| `test_replay_initialization.py`, `test_split_demo_profile.py` | Ordered per-robot demo paths, resume seed metadata and profile-to-container routing; stdlib only |
 | `distributed/` `test_*.py` | RAM transport, TLS, corruption/failover, relay supervision, policy contract, cancellation and checkpoint resume; standard unittest, xxhash/numpy/websockets as used by each test |
 | `../client/tests/` | Mocked HID/camera/RPC, teleop vertical/bounds/reset, collection persistence/video; client test dependencies, no device access |
 | `test_async_video_isolated.py` | Video ownership/backpressure/drain, terminal response before encoding completes |

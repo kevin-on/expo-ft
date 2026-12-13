@@ -453,7 +453,8 @@ letters/digits/underscores/hyphens; choose a new value for fresh training.
 | `DELTA_RUN_ROOT`, `ILIAD_RUN_ROOT`, `WS_LINK_ROOT` | Output roots used by the launcher |
 | `DELTA_CHECKPOINT`, `ILIAD_CHECKPOINT` | Same SFT content at each machine's local path |
 | `DELTA_BASE_PARAMS`, `ILIAD_BASE_PARAMS` | Matching local base for a compact checkpoint |
-| `ASSET_ID`, `DEMO` | SFT's normalization asset ID; separate converted HDF5 demo path |
+| `ASSET_ID` | SFT's normalization asset ID |
+| `ROBOT_DEMOS` | Bash array with exactly one converted HDF5 demo path per robot in index order |
 | `NUM_ROBOTS`, `NUM_UPDATES`, `WARMUP_EPISODES`, `MAX_STEPS` | Robot count, updates per completed round, warmup per robot, online transition limit |
 | `BATCH_SIZE`, `UTD_RATIO`, `FSDP_DEVICES`, `CHECKPOINT_INTERVAL` | Global batch, critic minibatches/update, sharding, automatic save boundary |
 | `WANDB_PROJECT`, `WANDB_GROUP`, `WANDB_KEY_FILE` | Dataset-level tracking and protected credential location |
@@ -482,7 +483,7 @@ provides a default, and keep fresh/resume launchers consistent.
 
 **SFT owns normalization.** For mixed20 SFT with robot0_10 demos, actor input
 normalization and action unnormalization use the mixed20 checkpoint's embedded
-stats on learner and inference. `DEMO` only selects replay initialization. Do not
+stats on learner and inference. `ROBOT_DEMOS` only selects replay initialization. Do not
 substitute robot0_10 stats or recompute normalization during launch. The loader
 restores the SFT config and checks its identity; EXPO optimizer/critic settings
 come from `configs/model/expo_ft_pi_config.py`.
@@ -494,6 +495,48 @@ The recent robot0 baseline is `NUM_ROBOTS=1`, `NUM_UPDATES=3`, `BATCH_SIZE=64`,
 `replan_steps=8`, `delay=0`, episode updates and `configs/task/pick.py`.
 For two robots set `NUM_ROBOTS=2`; one round then includes both episodes.
 Robot count must remain unchanged when resuming an existing run.
+
+Use `ROBOT_DEMOS` in the profile for both one-robot and two-robot runs. Each
+entry initializes the corresponding robot's replay buffer:
+
+```bash
+NUM_ROBOTS=1
+ROBOT_DEMOS=("/path/to/robot0_hdf5")
+```
+
+For two robots:
+
+```bash
+NUM_ROBOTS=2
+ROBOT_DEMOS=("/path/to/robot0_hdf5" "/path/to/robot1_hdf5")
+```
+
+The array must contain exactly one nonempty absolute path per robot, without
+Apptainer bind delimiters `:` or `,`. The learner binds each read-only at the same
+absolute path inside the container and passes repeated `--robot_dataset_path=...`
+flags, seeding each buffer from its corresponding dataset. Keeping the real paths
+in checkpoint metadata lets resume detect a changed path or robot order. These
+datasets must already use the model's canonical frame (including
+robot1 mirroring during conversion); initialization does not mirror them again.
+This uses `offline_ratio=0`, as set by `run_role.sh`. Inference does not load or
+mount demos. The same SFT checkpoint/config/normalization still serves both robots.
+The current launcher accepts only this array form; remove the old `DEMO` field
+when updating an older profile.
+
+For direct `train_pi_robo.py` use, pass one `--robot_dataset_path=PATH` per robot
+in index order and omit `--dataset_path`; `--num_data` limits episodes separately
+for each path. New runs using this mode record their ordered paths and limit in
+`checkpoints/replay_seed.json`. Resume must use the same mode, ordered paths and
+limit, and preserve the dataset contents at those paths. The marker checks paths
+and the episode limit, not dataset contents. Restoring an existing run reloads
+these demos before its saved per-robot online replay on every learner node; this
+option cannot retrofit legacy checkpoints or add a robot to a one-robot checkpoint.
+
+The Python entrypoint retains `--dataset_path` for compatibility with older
+checkpoints: those runs seeded the entire demo dataset into buffer0. Use their
+original legacy resume command/settings, rather than converting that saved run
+to `--robot_dataset_path`. This compatibility flag is not a second demo setting
+in new launcher profiles.
 
 ### Launch and readiness
 
@@ -731,6 +774,25 @@ robots use `--robots 0 1` and separate client sockets. On the Mac forward WS por
 camera producer. Capture/results/deletions persist immediately; switching save
 roots does not erase old records. It does not start rollout or automatically
 merge records into ILIAD. The socket option must be present when the client starts.
+
+In the Cube web, **Calibrate** captures top-left, top-right, bottom-right and
+bottom-left with the robot shown at the top. Place the cube flat against both
+inner walls, aligned with the edges. The fourth Capture automatically fits and
+applies calibration; no center capture or Apply step is required. Geometry in
+`configs/cube_tracker/geometry.json` uses the supplied STL's **185.12892 mm inner
+square**, 8.3325 mm rim height above the floor, and the 3MF's 30 mm printed cube.
+It assumes the plate was printed at the STL's original scale.
+Calibration photos are separate from trajectories. `calibration_state.json`
+under the save root preserves progress, active calibration and old versions;
+old records retain their original coordinates. Failed fits leave the previous
+calibration active. Shared `configs/cube_tracker/robot-{0,1}.json` files own the
+current calibration: completing four captures also atomically updates that robot's
+file. New and resumed web sessions read the shared value; historical records keep
+their original calibration by ID. Do not copy calibration into a per-run directory
+or override `--calibration-dir` for ordinary online/eval launches. This option selects
+an alternative **read/write** config directory; offline demos never update it.
+Camera/plate movement requires recalibration. Updating this feature requires restarting only the Cube web
+server with the same arguments, then refreshing the browser.
 
 Changing the socket path only requires matching WS client/web settings, not a
 learner or actor restart. Reconnecting the robot client can reset hardware, so

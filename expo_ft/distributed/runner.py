@@ -49,7 +49,7 @@ def run_learner(flags, agent, buffers, batch_processor, checkpoint_manager, chec
                 *, channel=None, policy_exchange=None, contract=None):
     import wandb
     from expo_ft.data.replay_buffer import (
-        restore_robot_replay_buffers, save_replay_buffer_batch,
+        prepare_robot_replay_resume, restore_replay_buffer, save_replay_buffer_batch,
     )
     from expo_ft.utils.robot_round import updates_for_round
 
@@ -81,10 +81,16 @@ def run_learner(flags, agent, buffers, batch_processor, checkpoint_manager, chec
         progress = RolloutProgress(len(buffers), saved_progress)
         combine_rng = replicate(np.asarray(state['combine_rng'], dtype=np.uint32), replicated_sharding)
         inference_rng = state['inference_rng']
-        # Old checkpoints have no TUI totals; rebuild them during the same read.
-        restore_robot_replay_buffers(directory, buffers, up_to_step=step, group=group,
-            abandoned_dir=directory / 'abandoned-replay' / session,
-            on_restore=progress.record if saved_progress is None and group.leader else None)
+        group.call(lambda: prepare_robot_replay_resume(
+            directory, up_to_step=step, num_robot=len(buffers),
+            abandoned_dir=directory / 'abandoned-replay' / session))
+        for index, buffer in enumerate(buffers):
+            # Old checkpoints have no TUI totals. Rebuild them during the existing
+            # replay read, rather than reading all saved images a second time.
+            restore_replay_buffer(directory / f'robot-{index}', buffer, up_to_step=start_step,
+                on_restore=(lambda record, robot=index: progress.record(robot, record))
+                           if saved_progress is None and group.leader else None)
+            buffer.restore_success_marks()
         progress = RolloutProgress(len(buffers), group.call(progress.snapshot))
     version = step
     policy_started = time.monotonic()

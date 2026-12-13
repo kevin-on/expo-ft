@@ -21,6 +21,7 @@ from expo_ft.agents import initialize_checkpoint_dir
 from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
 from expo_ft.data.replay_buffer import create_replay_buffer, _critic_key_to_storage
 from expo_ft.data.batch_processor import BatchProcessor
+from expo_ft.data.replay_initialization import resolve_demo_paths, check_replay_seed
 from expo_ft.env.env_client import EnvClientWrapper
 from expo_ft.env.droid_utils import process_droid_dataset
 from expo_ft.utils.log_utils import EpisodeState, TrainingStats
@@ -51,7 +52,7 @@ flags.DEFINE_integer("num_updates", 0, "Upstream-style fixed number of gradient 
 flags.DEFINE_integer("step_interval", 1, "One gradient update per this many collected transitions. update_type=step runs it every step_interval env steps; episode/batch runs the accumulated equivalent at the episode boundary (remainder carries over).")
 flags.DEFINE_integer("batch_size", 64, "Mini batch size.")
 flags.DEFINE_integer("max_steps", 500_000, "Number of training steps.")
-flags.DEFINE_integer("num_data", 0, "Max number of offline demo episodes to load (0 = all).")
+flags.DEFINE_integer("num_data", 0, "Max demo episodes per dataset path (0 = all).")
 flags.DEFINE_boolean("tqdm", True, "Use tqdm progress bar.")
 flags.DEFINE_boolean("checkpoint_model", False, "Save agent checkpoint during training.")
 flags.DEFINE_integer("checkpoint_interval", 0, "Save agent checkpoint every N steps. When 0 and checkpoint_model=True, no interval saving (save at end only).")
@@ -77,6 +78,9 @@ flags.DEFINE_integer(
 flags.DEFINE_float("sim_latency", 0.0, "Simulated extra inference latency in ms added to each sample_actions call; 0 disables.")
 
 flags.DEFINE_string("dataset_path", "", "Path to preprocessed HDF5 demonstration episodes.")
+flags.DEFINE_multi_string("robot_dataset_path", [],
+                         "Preprocessed HDF5 demos for one robot; repeat in robot index order. "
+                         "Requires one path per robot, offline_ratio=0, and no dataset_path.")
 flags.DEFINE_enum("split_role", "local", ["local", "learner", "inference", "colocated"],
                   "local: legacy loop; learner/inference: remote split; colocated: split roles sharing learner GPUs.")
 flags.DEFINE_string("split_mailbox", "", "Local socket/marker directory shared with this machine's RAM transport process.")
@@ -104,6 +108,10 @@ def main(_):
     init_logging()
     from expo_ft.utils.model_config import configure_training
     model_record = configure_training(FLAGS) if FLAGS.config.model_cls == "EXPOLearner" else None
+    demo_paths = None
+    if FLAGS.split_role != "inference":
+        demo_paths = resolve_demo_paths(FLAGS.dataset_path, FLAGS.robot_dataset_path,
+                                       FLAGS.num_robot, FLAGS.offline_ratio)
     if FLAGS.rollout_dashboard or FLAGS.rollout_mode == "manual":
         if FLAGS.split_role not in ("inference", "colocated"):
             raise ValueError("Rollout dashboard/manual mode requires split inference or colocated mode")
@@ -183,22 +191,25 @@ def main(_):
         overwrite=FLAGS.overwrite,
         resume=FLAGS.resume,
     )
+    learner_group.call(lambda: check_replay_seed(
+        checkpoint_dir_path, FLAGS.robot_dataset_path, FLAGS.num_data, resuming))
 
     if learner_group.leader:
         init_wandb(checkpoint_dir_path, resuming, FLAGS.project_name, FLAGS.run_name)
         wandb.config.update(FLAGS.flag_values_dict(), allow_val_change=resuming)
 
     if FLAGS.config_task.env_type == "droid":
-        dataset = process_droid_dataset(
-            FLAGS.dataset_path,
-            FLAGS.config_task,
-            num_data=FLAGS.num_data,
-        )
+        datasets = []
+        for index, path in enumerate(demo_paths):
+            dataset = process_droid_dataset(path, FLAGS.config_task, num_data=FLAGS.num_data)
+            if not dataset:
+                raise ValueError(f"No demos loaded from {path}.")
+            logging.info("Loaded %d demo transitions from %s (%s)", len(dataset), path,
+                         f"robot-{index}" if FLAGS.robot_dataset_path else "shared dataset")
+            datasets.append(dataset)
     else:
         raise ValueError(f"Unsupported dataset type: {FLAGS.config_task.env_type}")
-    if not dataset:
-        raise ValueError(f"No demos loaded from {FLAGS.dataset_path}.")
-    example_action = dataset[0]['actions'][np.newaxis]
+    example_action = datasets[0][0]['actions'][np.newaxis]
 
     model_cls = FLAGS.config.model_cls
     # BCLearner uses human-intervention chunks for the actor batch only (no critic).
@@ -254,7 +265,8 @@ def main(_):
         offline_ratio=FLAGS.offline_ratio,
         actor_success_only=actor_success_only,
         use_dagger_hil_sampling=use_dagger_hil_sampling,
-        dataset=dataset,
+        dataset=datasets[0] if not FLAGS.robot_dataset_path else None,
+        robot_datasets=datasets if FLAGS.robot_dataset_path else None,
         replay_buffers=replay_buffers if multi_robot or split else None,
         utd_axis=learner_group.size > 1,
         distributed_sampler=distributed_sampler,

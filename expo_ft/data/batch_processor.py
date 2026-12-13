@@ -30,6 +30,7 @@ class BatchProcessor:
         utd_axis=False,
         distributed_sampler=None,
         sample_on_demand=False,
+        robot_datasets=None,
     ):
         if sample_on_demand and replay_buffers is None:
             replay_buffers = [replay_buffer]
@@ -38,6 +39,14 @@ class BatchProcessor:
                 raise ValueError('Distributed replay sampling requires UTD layout and online robot buffers')
             if distributed_sampler.local_batch_size != batch_size:
                 raise ValueError('Sampler and processor local batch sizes differ')
+        if robot_datasets is not None:
+            buffers = replay_buffers if replay_buffers is not None else [replay_buffer]
+            if dataset is not None or offline_ratio != 0:
+                raise ValueError('Robot datasets require offline_ratio=0 and no shared dataset')
+            if len(robot_datasets) != len(buffers) or any(not data for data in robot_datasets):
+                raise ValueError('Require one nonempty demo dataset per robot replay buffer')
+            for buffer, data in zip(buffers, robot_datasets):
+                buffer.insert_dataset(data)
         if dataset is not None:
             # offline_ratio=0: seed demos into the online replay buffer only.
             if offline_ratio == 0 or use_dagger_hil_sampling:

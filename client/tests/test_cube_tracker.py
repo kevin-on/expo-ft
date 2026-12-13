@@ -295,6 +295,100 @@ class RecorderTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_four_corners_apply_without_rewriting_records_and_survive_restart(self):
+        revised = dict(self.cal, calibration_id="four-corners-new", plate_size_mm=185.12892,
+                       plate_dimensions_mm=[185.12892, 185.12892])
+        with (patch("client.cube_tracker.server.request_snapshot", return_value=(self.metadata, self.png)),
+              patch("client.cube_tracker.server.estimate", return_value={"status": "fit"}),
+              patch("client.cube_tracker.server.calibrate", return_value=revised) as fit):
+            old = self.r.capture("0")
+            self.r.calibration("0", "start")
+            for _ in range(2):
+                self.r.calibration("0", "capture")
+            fit.assert_not_called()
+            self.assertEqual(self.r.calibrations["0"], self.cal)
+            self.r.close()
+            self.r = Recorder(self.r.root, {"0": self.cal}, {"0": "unused.sock"})
+            self.addCleanup(self.r.close)
+            self.assertEqual(self.r.state()["calibration_progress"]["0"]["count"], 2)
+            with self.assertRaisesRegex(ValueError, "Finish or cancel"):
+                self.r.capture("0")
+            self.r.calibration("0", "capture")
+            result = self.r.calibration("0", "capture")
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(len(fit.call_args.args[0]), 4)
+            self.assertEqual(fit.call_args.args[1]["cube_size_mm"], 30)
+            self.assertEqual(fit.call_args.args[1]["calibration_plate_dimensions_mm"], [185.12892] * 2)
+            self.assertEqual(self.r.records, [old])
+            fresh = self.r.capture("0")
+            self.assertEqual(fresh["calibration_id"], "four-corners-new")
+            self.assertEqual(old["calibration_id"], self.cal["calibration_id"])
+            self.r.close()
+            self.r = Recorder(self.r.root, {"0": self.cal}, {"0": "unused.sock"})
+            self.addCleanup(self.r.close)
+            self.assertEqual(self.r.calibrations["0"]["calibration_id"], "four-corners-new")
+            self.assertEqual(self.r.calibration_history[old["calibration_id"]], self.cal)
+            self.assertEqual(len(self.r.records), 2)
+            self.assertEqual(len(self.r.calibrations["0"]["corner_samples"]), 4)
+
+    def test_shared_calibration_reused_by_new_and_resumed_runs(self):
+        shared = Path(self.tmp.name) / "shared"
+        shared.mkdir()
+        self.r.calibration_dir = shared
+        revised = dict(self.cal, calibration_id="shared-fit")
+        with (patch("client.cube_tracker.server.request_snapshot", return_value=(self.metadata, self.png)),
+              patch("client.cube_tracker.server.estimate", return_value={"status": "fit"}),
+              patch("client.cube_tracker.server.calibrate", return_value=revised)):
+            old = self.r.capture("0")
+            self.r.calibration("0", "start")
+            for _ in range(4):
+                self.r.calibration("0", "capture")
+        current = json.loads((shared / "robot-0.json").read_text())
+        self.assertEqual(current["calibration_id"], "shared-fit")
+        self.assertNotIn("corner_samples", current)
+        self.r.close()
+        for root in (self.r.root, Path(self.tmp.name) / "new-run"):
+            recorder = Recorder(root, {"0": current}, {"0": "unused.sock"}, calibration_dir=shared)
+            try:
+                self.assertEqual(recorder.calibrations["0"], current)
+                if root == self.r.root:
+                    self.assertEqual(recorder.records, [old])
+                    self.assertEqual(recorder.calibration_history[old["calibration_id"]], self.cal)
+            finally:
+                recorder.close()
+
+    def test_rejected_calibration_keeps_previous_active_and_cancel_unblocks_capture(self):
+        with (patch("client.cube_tracker.server.request_snapshot", return_value=(self.metadata, self.png)),
+              patch("client.cube_tracker.server.calibrate", side_effect=ValueError("Wrong corner order"))):
+            self.r.calibration("0", "start")
+            for _ in range(4):
+                result = self.r.calibration("0", "capture")
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(self.r.calibrations["0"], self.cal)
+            self.assertEqual(self.r.records, [])
+            self.r.calibration("0", "cancel")
+            self.assertNotIn("0", self.r.state()["calibration_progress"])
+            self.assertEqual(self.r.capture("0")["error"], "No orange candidate")
+
+    def test_calibration_persistence_failure_does_not_install_fit(self):
+        with patch("client.cube_tracker.server.request_snapshot", return_value=(self.metadata, self.png)):
+            self.r.calibration("0", "start")
+            for _ in range(3):
+                self.r.calibration("0", "capture")
+            from client.cube_tracker.server import atomic_write
+            def fail_state(path, data):
+                if path.name == "calibration_state.json":
+                    raise OSError("Disk full")
+                atomic_write(path, data)
+            with (patch("client.cube_tracker.server.calibrate", return_value=dict(self.cal, calibration_id="new")),
+                  patch("client.cube_tracker.server.atomic_write", side_effect=fail_state)):
+                with self.assertRaisesRegex(OSError, "Disk full"):
+                    self.r.calibration("0", "capture")
+            self.assertEqual(self.r.calibrations["0"], self.cal)
+            self.assertEqual(self.r.calibration_progress["0"]["count"], 3)
+            self.assertEqual(len(list((self.r.root / "calibration-images").glob("*.png"))), 3)
+            self.assertFalse(self.r.capture_lock.locked())
+
     def test_http_capture_state_and_path_restrictions(self):
         server = make_server(self.r, 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -332,6 +426,12 @@ class RecorderTests(unittest.TestCase):
                 self.assertIs(json.load(f)["success"], False)
             with urlopen(url + "/api/state") as f:
                 self.assertEqual(len(json.load(f)["records"]), 1)
+            with urlopen(Request(url + "/api/calibration", data=b'{"robot":"0","action":"start"}',
+                                 headers={"X-Cube-Tracker": "1"})) as f:
+                self.assertEqual(json.load(f)["count"], 0)
+            with urlopen(Request(url + "/api/calibration", data=b'{"robot":"0","action":"cancel"}',
+                                 headers={"X-Cube-Tracker": "1"})) as f:
+                self.assertEqual(json.load(f)["status"], "cancelled")
             with urlopen(url + "/" + record["image_path"]) as f:
                 self.assertEqual(f.read(), self.png)
             for path in ["/images/../../calibration.json", "/records.jsonl"]:

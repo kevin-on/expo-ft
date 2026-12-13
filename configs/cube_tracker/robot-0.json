@@ -21,32 +21,55 @@
   ],
   "plate_corners_px": [
     [
-      811,
-      752
+      814.4232673981171,
+      749.6890653659398
     ],
     [
-      1053,
-      830
+      1059.7062686907311,
+      830.3002477109782
     ],
     [
-      827,
-      1018
+      827.0149752036968,
+      1024.943861047388
     ],
     [
-      564,
-      881
+      560.3591303723299,
+      884.1973420036327
     ]
   ],
   "corner_order": "A far, B right, C near, D left; manually selected near inner floor boundary on first frame",
-  "calibration_id": "robot0-side1080-prototype-20261004",
+  "calibration_id": "38651013_right-corners-7fcf252ff2ff",
   "camera_id": "38651013_right",
   "image_size": [
     1920,
     1080
   ],
-  "plate_size_mm": 200,
-  "cube_size_mm": 30,
+  "plate_size_mm": 185.12892,
+  "cube_size_mm": 30.0,
   "accuracy_validated": false,
-  "notes": "Prototype only: manually selected plate floor corners; physical scale and placement accuracy not verified. Recalibrate after camera/plate movement. No robot-coordinate or robot1 mirror alignment.",
-  "robot_edge": "AB"
+  "notes": "Automatic four-corner calibration; central placement accuracy not independently verified.",
+  "robot_edge": "AB",
+  "calibration_plate_dimensions_mm": [
+    185.12892,
+    185.12892
+  ],
+  "plate_wall_height_mm": 8.3325,
+  "plate_wall_thickness_mm": 2.92308,
+  "geometry_source": "square_plate_small_x19over13.stl: inner XY 2.92308..188.052, floor Z 1.6675, rim Z 10; STL coordinates interpreted as mm at print scale 1. Box_30.3mf: millimeter units, 25 mm mesh with build scale 1.2 = 30 mm. These are design dimensions, not physical measurements.",
+  "plate_dimensions_mm": [
+    185.12892,
+    185.12892
+  ],
+  "calibration_quality": {
+    "method": "four-corner-cube-silhouettes",
+    "dimensions_source": "known-inner-plate",
+    "contour_rmse_px": [
+      0.7686011456657724,
+      1.177647876393308,
+      1.5153082634385613,
+      1.0538317004267697
+    ],
+    "cube_size_mm": 30.0
+  },
+  "calibration_source_root": "/scr/kevinon/workspace/expo-ft-fork/data/cube-positions/r0-1008xy-sftm20-2k-demo10-u3-1011-1051"
 }

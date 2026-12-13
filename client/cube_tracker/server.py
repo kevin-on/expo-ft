@@ -6,6 +6,7 @@ import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 import argparse
+import copy
 from datetime import datetime, timezone
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +21,17 @@ import uuid
 import cv2
 import numpy as np
 from .bridge import request_snapshot
-from .estimator import estimate, validate_calibration
+from .estimator import calibrate, estimate, validate_calibration
+
+GEOMETRY_PATH = Path(__file__).resolve().parents[2] / "configs/cube_tracker/geometry.json"
+
+
+def shared_calibration(cal, source_root):
+    """Keep capture images in their run; shared config contains the reusable fit."""
+    result = copy.deepcopy(cal)
+    result.pop("corner_samples", None)
+    result["calibration_source_root"] = str(source_root)
+    return result
 
 
 def atomic_write(path, data):
@@ -36,26 +47,65 @@ def atomic_write(path, data):
 
 
 class Recorder:
-    def __init__(self, root, calibrations, sockets, offline_frames=None):
+    def __init__(self, root, calibrations, sockets, offline_frames=None, geometry=None,
+                 calibration_dir=None):
         self.root = Path(root).expanduser().absolute()
         self.root.mkdir(parents=True, exist_ok=True)
         self.lockfile = (self.root / ".recorder.lock").open("a")
         try:
             fcntl.flock(self.lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.calibrations, self.sockets = calibrations, sockets
+            self.calibrations, self.sockets = copy.deepcopy(calibrations), sockets
+            self.geometry = copy.deepcopy(geometry) if geometry is not None else json.loads(GEOMETRY_PATH.read_text())
             self.offline_frames = offline_frames or {}
+            self.calibration_dir = Path(calibration_dir).resolve() if calibration_dir is not None else None
+            if self.offline_frames:
+                self.calibration_dir = None  # Offline demos never replace live calibration.
             self.capture_lock = threading.Lock()
             self.records_lock = threading.Lock()
             for cal in calibrations.values():
                 validate_calibration(cal)
             config_path = self.root / "calibration.json"
+            original = calibrations
             if config_path.exists():
-                if json.loads(config_path.read_text()) != calibrations:
+                original = json.loads(config_path.read_text())
+                if set(original) != set(calibrations) or any(
+                    original[r][k] != calibrations[r][k]
+                    for r in calibrations
+                    for k in ("camera_id", "image_size", "robot_edge", "K", "cube_size_mm")
+                ):
                     raise ValueError(
                         "Save root has different calibration; use a new save root"
                     )
             else:
                 atomic_write(config_path, json.dumps(calibrations, indent=2).encode())
+            # Keep calibration.json as the original session calibration. A single
+            # atomic state file commits the new active calibration, its history
+            # and corner captures together; old trajectory coordinates never change.
+            self.calibration_history = {c["calibration_id"]: c for c in original.values()}
+            self.calibration_progress = {}
+            state_path = self.root / "calibration_state.json"
+            if state_path.exists():
+                saved = json.loads(state_path.read_text())
+                for robot, cal in saved["active"].items():
+                    validate_calibration(cal)
+                    if robot not in calibrations or any(
+                        cal[k] != calibrations[robot][k] for k in ("camera_id", "image_size", "robot_edge", "K")
+                    ):
+                        raise ValueError("Saved calibration camera differs from this session")
+                if set(saved["active"]) != set(calibrations):
+                    raise ValueError("Saved calibration robot selection differs from this session")
+                self.calibrations = saved["active"]
+                self.calibration_history = saved["history"]
+                self.calibration_progress = saved["progress"]
+            if self.calibration_dir is not None:
+                # Common config owns future captures, including resumed runs.
+                # Keep old fits by ID for already recorded positions.
+                for robot, cal in calibrations.items():
+                    if self.calibrations[robot]["calibration_id"] != cal["calibration_id"]:
+                        self.calibration_progress.pop(robot, None)
+                    self.calibration_history.setdefault(cal["calibration_id"], copy.deepcopy(cal))
+                self.save_calibration_state(copy.deepcopy(calibrations), self.calibration_history,
+                                            self.calibration_progress)
             settings_path = self.root / "session.json"
             self.settings = (
                 json.loads(settings_path.read_text())
@@ -63,6 +113,7 @@ class Recorder:
                 else {"experiment_name": ""}
             )
             (self.root / "images").mkdir(exist_ok=True)
+            (self.root / "calibration-images").mkdir(exist_ok=True)
             records_path = self.root / "records.jsonl"
             self.records = (
                 [
@@ -83,9 +134,14 @@ class Recorder:
     def state(self):
         with self.records_lock:
             records = list(self.records)
+            calibrations = copy.deepcopy(self.calibrations)
+            history = copy.deepcopy(self.calibration_history)
+            progress = copy.deepcopy(self.calibration_progress)
         return dict(
-            robots=list(self.calibrations),
-            calibrations=self.calibrations,
+            robots=list(calibrations),
+            calibrations=calibrations,
+            calibration_history=history,
+            calibration_progress=progress,
             records=records,
             save_root=str(self.root),
             offline=bool(self.offline_frames),
@@ -155,12 +211,102 @@ class Recorder:
             self.settings = settings
         return settings
 
+    def snapshot(self, robot):
+        """Read the existing client's fresh raw frame; never open a camera here."""
+        cal = self.calibrations[robot]
+        requested = time.time_ns() / 1e6
+        if robot in self.offline_frames:
+            png = Path(self.offline_frames[robot]).read_bytes()
+            meta = dict(camera_id=cal["camera_id"], offline=True,
+                        frame_timestamp_ms=None, requested_ms=requested, raw_unmirrored=True)
+        else:
+            meta, png = request_snapshot(self.sockets[robot])
+            if meta["frame_timestamp_ms"] <= meta["requested_ms"]:
+                raise ValueError("Snapshot predates capture request")
+        if meta["camera_id"] != cal["camera_id"] or meta.get("raw_unmirrored") is not True:
+            raise ValueError("Snapshot camera/eye or coordinate convention differs from calibration")
+        image = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+        if image is None or list(image.shape[:2][::-1]) != cal["image_size"]:
+            raise ValueError("Snapshot resolution differs from calibration; recalibrate")
+        return meta, png, image
+
+    def save_calibration_state(self, active, history, progress):
+        with self.records_lock:
+            atomic_write(self.root / "calibration_state.json", json.dumps(
+                dict(active=active, history=history, progress=progress),
+                indent=2, allow_nan=False,
+            ).encode())
+            self.calibrations, self.calibration_history, self.calibration_progress = active, history, progress
+
+    def calibration(self, robot, action):
+        if robot not in self.calibrations:
+            raise ValueError("Unknown robot")
+        if action not in ("start", "capture", "cancel"):
+            raise ValueError("Unknown calibration action")
+        if not self.capture_lock.acquire(blocking=False):
+            raise RuntimeError("A capture is already in progress")
+        try:
+            progress = copy.deepcopy(self.calibration_progress)
+            active = copy.deepcopy(self.calibrations)
+            history = copy.deepcopy(self.calibration_history)
+            if action == "cancel":
+                progress.pop(robot, None)
+            elif action == "start":
+                progress[robot] = dict(status="capturing", count=0, samples=[],
+                                       started_at=datetime.now(timezone.utc).isoformat())
+            else:
+                draft = progress.get(robot)
+                if not draft or draft["status"] != "capturing" or draft["count"] >= 4:
+                    raise ValueError("Start calibration before capturing corners")
+                meta, png, image = self.snapshot(robot)
+                image_path = "calibration-images/" + uuid.uuid4().hex + ".png"
+                atomic_write(self.root / image_path, png)
+                draft["samples"].append(dict(corner=draft["count"], image_path=image_path, source=meta))
+                draft["count"] += 1
+                try:
+                    if draft["count"] == 4:
+                        images = [cv2.imread(str(self.root / s["image_path"])) for s in draft["samples"][:-1]] + [image]
+                        if any(im is None for im in images):
+                            raise ValueError("A saved corner image is missing; restart calibration")
+                        try:
+                            new_cal = calibrate(images, dict(active[robot], **self.geometry))
+                            new_cal["geometry_source"] = self.geometry["geometry_source"]
+                            validate_calibration(new_cal)
+                        except ValueError as exc:
+                            # Failed fits retain the old active calibration and all
+                            # four source frames. A restart begins a separate draft.
+                            draft.update(status="error", error=str(exc))
+                        else:
+                            new_cal["corner_samples"] = copy.deepcopy(draft["samples"])
+                            active[robot] = new_cal
+                            history[new_cal["calibration_id"]] = new_cal
+                            draft.update(status="complete", calibration_id=new_cal["calibration_id"],
+                                         quality=new_cal.get("calibration_quality"),
+                                         completed_at=datetime.now(timezone.utc).isoformat())
+                    self.save_calibration_state(active, history, progress)
+                except Exception:
+                    (self.root / image_path).unlink(missing_ok=True)
+                    raise
+                if draft["status"] == "complete" and self.calibration_dir is not None:
+                    # Run history/photos are already durable. Keep them even if
+                    # writing shared config fails, and surface the failure.
+                    atomic_write(self.calibration_dir / f"robot-{robot}.json", json.dumps(
+                        shared_calibration(active[robot], self.root), indent=2, allow_nan=False,
+                    ).encode() + b"\n")
+                return progress[robot]
+            self.save_calibration_state(active, history, progress)
+            return progress.get(robot, {"status": "cancelled"})
+        finally:
+            self.capture_lock.release()
+
     def capture(self, robot, replace_id=None):
         if robot not in self.calibrations:
             raise ValueError("Unknown robot")
         if not self.capture_lock.acquire(blocking=False):
             raise RuntimeError("A capture is already in progress")
         try:
+            if self.calibration_progress.get(robot, {}).get("status") in ("capturing", "error"):
+                raise ValueError("Finish or cancel calibration before capturing a trajectory")
             if replace_id:
                 previous = [r for r in self.active_records() if r["robot_id"] == robot]
                 if not previous or previous[-1]["capture_id"] != replace_id:
@@ -172,32 +318,7 @@ class Recorder:
                         "Use Capture for a new position after marking an outcome"
                     )
             cal = self.calibrations[robot]
-            requested = time.time_ns() / 1e6
-            if robot in self.offline_frames:
-                png = Path(self.offline_frames[robot]).read_bytes()
-                meta = dict(
-                    camera_id=cal["camera_id"],
-                    offline=True,
-                    frame_timestamp_ms=None,
-                    requested_ms=requested,
-                    raw_unmirrored=True,
-                )
-            else:
-                meta, png = request_snapshot(self.sockets[robot])
-                if meta["frame_timestamp_ms"] <= meta["requested_ms"]:
-                    raise ValueError("Snapshot predates capture request")
-            if (
-                meta["camera_id"] != cal["camera_id"]
-                or meta.get("raw_unmirrored") is not True
-            ):
-                raise ValueError(
-                    "Snapshot camera/eye or coordinate convention differs from calibration"
-                )
-            image = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
-            if image is None or list(image.shape[:2][::-1]) != cal["image_size"]:
-                raise ValueError(
-                    "Snapshot resolution differs from calibration; recalibrate"
-                )
+            meta, png, image = self.snapshot(robot)
             result, error = None, None
             try:
                 result = estimate(image, cal)
@@ -250,7 +371,7 @@ def make_server(recorder, port=8765):
                 self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
             elif path == "/api/state":
                 self.reply(200, recorder.state())
-            elif re.fullmatch(r"/images/[a-f0-9]{32}\.png", path):
+            elif re.fullmatch(r"/(?:images|calibration-images)/[a-f0-9]{32}\.png", path):
                 file = recorder.root / path.lstrip("/")
                 if file.is_file():
                     self.reply(200, file.read_bytes(), "image/png")
@@ -265,6 +386,7 @@ def make_server(recorder, port=8765):
                 "/api/record",
                 "/api/settings",
                 "/api/clear",
+                "/api/calibration",
             ):
                 self.reply(404, dict(error="Not found"))
                 return
@@ -291,6 +413,8 @@ def make_server(recorder, port=8765):
                     )
                 elif self.path == "/api/settings":
                     result = recorder.settings_update(data["experiment_name"])
+                elif self.path == "/api/calibration":
+                    result = recorder.calibration(str(data["robot"]), data["action"])
                 else:
                     result = recorder.clear()
                 self.reply(200, result)
@@ -311,7 +435,8 @@ def main():
     ap.add_argument("--save-root", type=Path, required=True)
     ap.add_argument("--robots", nargs="+", choices=["0", "1"], default=["0", "1"])
     ap.add_argument(
-        "--calibration-dir", type=Path, default=Path("configs/cube_tracker")
+        "--calibration-dir", type=Path, default=GEOMETRY_PATH.parent,
+        help="Shared per-robot calibration configs; successful calibration updates these files",
     )
     ap.add_argument(
         "--socket-dir", type=Path, default=Path(f"/tmp/expo-cube-tracker-{os.getuid()}")
@@ -334,7 +459,8 @@ def main():
         for r in args.robots
     }
     sockets = {r: args.socket_dir / f"robot-{r}.sock" for r in args.robots}
-    recorder = Recorder(args.save_root, calibrations, sockets, offline)
+    recorder = Recorder(args.save_root, calibrations, sockets, offline,
+                        calibration_dir=args.calibration_dir)
     server = make_server(recorder, args.port)
     print(
         f"Cube recorder: http://127.0.0.1:{server.server_port} | saving to {recorder.root}",

@@ -1,11 +1,8 @@
 """Batch persistence, legacy compatibility and multi-robot checkpoint cursors."""
 import importlib.util
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import pickle
-import queue
-import threading
 from types import SimpleNamespace
 
 import jax
@@ -14,8 +11,6 @@ import pytest
 
 from conftest import transition
 from expo_ft.data import replay_buffer as persistence
-from expo_ft.distributed.channel import encode, decode
-from expo_ft.distributed.learner_group import LearnerGroup
 
 
 def save_round(root, start=1, lengths=(5, 7), *, legacy=False):
@@ -207,127 +202,3 @@ def test_recorded_wan_fixture_accepts_legacy_and_batch_files(tmp_path):
             assert (a["length"], a["success"], a["records_sha256"]) == (
                 b["length"], b["success"], b["records_sha256"])
             assert len(a["sources"]) == 3 and len(b["sources"]) == 1
-
-
-def replay_groups(count):
-    """Real single-host group or two hosts with the production payload codec."""
-    if count == 1:
-        return [LearnerGroup()]
-    messages = queue.Queue()
-    barrier = threading.Barrier(count, timeout=10)
-    class Group:
-        size = count
-        def __init__(self, rank):
-            self.leader = rank == 0
-        def call(self, function):
-            if self.leader:
-                try:
-                    value = function()
-                    messages.put(encode({'result': value}))
-                    return value
-                except Exception as exc:
-                    messages.put(encode({'error': str(exc)}))
-                    raise
-            message = decode(messages.get(timeout=10))
-            if 'error' in message:
-                raise RuntimeError(message['error'])
-            return message['result']
-        def barrier(self, name):
-            barrier.wait()
-    return [Group(rank) for rank in range(count)]
-
-
-@pytest.mark.parametrize('hosts', [1, 2])
-@pytest.mark.parametrize('robots', [1, 2])
-def test_shared_restore_reads_once_and_matches_seeded_replay(
-        tmp_path, make_buffer, monkeypatch, hosts, robots):
-    step = 1
-    for legacy in (False, True):
-        for robot in range(robots):
-            records = [transition(robot, i, i == 6, True, hil=i == 2) for i in range(7)]
-            for i, record in enumerate(records):
-                record['observations']['side'] = np.full((3, 5, 3), 10 * robot + i, np.uint8)
-            records[1]['actions'][:] = -1  # historical dummy polling record
-            if legacy:
-                for offset, record in enumerate(records):
-                    persistence.save_replay_buffer_transition(
-                        tmp_path / f'robot-{robot}', record, step=step + offset)
-            else:
-                persistence.save_replay_buffer_batch(tmp_path / f'robot-{robot}', records, start_step=step)
-            step += len(records)
-    cutoff = step - 1
-    suffix = tmp_path / 'robot-0/buffers' / f'{step:012d}-{step+2:012d}.pkl'
-    suffix.write_bytes(b'corrupt abandoned tail must not be read')
-    def seeded():
-        result = [make_buffer(robot) for robot in range(robots)]
-        for robot, buffer in enumerate(result):
-            for i in range(4):
-                buffer.insert(transition(robot, 100 + i, i == 3, True, hil=True))
-        return result
-    expected = seeded()
-    for robot, buffer in enumerate(expected):
-        persistence.restore_replay_buffer(tmp_path / f'robot-{robot}', buffer, up_to_step=cutoff)
-        buffer.restore_success_marks()
-    required = set(tmp_path.glob('robot-*/buffers/*.pkl')) - {suffix}
-    reads = []
-    load = persistence._load_replay_file
-    def counted_load(start, end, path):
-        reads.append(Path(path))
-        return load(start, end, path)
-    monkeypatch.setattr(persistence, '_load_replay_file', counted_load)
-    groups = replay_groups(hosts)
-    actual = [seeded() for _ in groups]
-    progress = [[] for _ in groups]
-    def restore_host(rank):
-        persistence.restore_robot_replay_buffers(tmp_path, actual[rank], up_to_step=cutoff,
-            group=groups[rank], abandoned_dir=tmp_path / 'abandoned',
-            on_restore=lambda robot, record: progress[rank].append((
-                robot, record['observations']['state'].tolist(), record['observations']['side'].tobytes())))
-    with ThreadPoolExecutor(max_workers=hosts) as executor:
-        list(executor.map(restore_host, range(hosts)))
-    assert len(reads) == len(required) and set(reads) == required
-    assert not suffix.exists() and (tmp_path / 'abandoned/robot-0' / suffix.name).exists()
-    assert all(items == progress[0] for items in progress)
-    assert len(progress[0]) == 12 * robots  # excludes demos and dummy records
-    for host in actual:
-        for old, new in zip(expected, host):
-            equal_buffers(old, new)
-
-
-@pytest.mark.parametrize('hosts', [1, 2])
-def test_shared_restore_failure_reaches_peer_and_preserves_tail(tmp_path, make_buffer, hosts):
-    save_round(tmp_path)
-    # Fail on the second batch, after a valid first batch has been inserted.
-    corrupt = next((tmp_path / 'robot-1/buffers').glob('*.pkl'))
-    corrupt.write_bytes(b'broken checkpoint')
-    suffix = tmp_path / 'robot-0/buffers/000000000013.pkl'
-    suffix.write_bytes(b'abandoned')
-    groups = replay_groups(hosts)
-    buffers = [[make_buffer(), make_buffer(2)] for _ in groups]
-    def restore_host(rank):
-        with pytest.raises((pickle.UnpicklingError, RuntimeError)):
-            persistence.restore_robot_replay_buffers(tmp_path, buffers[rank], up_to_step=12,
-                group=groups[rank], abandoned_dir=tmp_path / 'abandoned')
-    with ThreadPoolExecutor(max_workers=hosts) as executor:
-        list(executor.map(restore_host, range(hosts)))
-    assert suffix.read_bytes() == b'abandoned'
-    assert not (tmp_path / 'abandoned').exists()
-
-
-def test_shared_restore_cleans_tail_only_after_all_hosts_insert(tmp_path, make_buffer, monkeypatch):
-    save_round(tmp_path)
-    suffix = tmp_path / 'robot-0/buffers/000000000013.pkl'
-    suffix.write_bytes(b'abandoned')
-    groups = replay_groups(2)
-    buffers = [[make_buffer(), make_buffer(2)] for _ in groups]
-    finish = persistence._finish_robot_replay_resume
-    def checked_finish(*args, **kwargs):
-        assert [[len(b) for b in host] for host in buffers] == [[5, 7], [5, 7]]
-        return finish(*args, **kwargs)
-    monkeypatch.setattr(persistence, '_finish_robot_replay_resume', checked_finish)
-    def restore_host(rank):
-        persistence.restore_robot_replay_buffers(tmp_path, buffers[rank], up_to_step=12,
-            group=groups[rank], abandoned_dir=tmp_path / 'abandoned')
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        list(executor.map(restore_host, range(2)))
-    assert not suffix.exists()

@@ -1,0 +1,7 @@
+{
+  "calibration_plate_dimensions_mm": [185.12892, 185.12892],
+  "cube_size_mm": 30.0,
+  "plate_wall_height_mm": 8.3325,
+  "plate_wall_thickness_mm": 2.92308,
+  "geometry_source": "square_plate_small_x19over13.stl: inner XY 2.92308..188.052, floor Z 1.6675, rim Z 10; STL coordinates interpreted as mm at print scale 1. Box_30.3mf: millimeter units, 25 mm mesh with build scale 1.2 = 30 mm. These are design dimensions, not physical measurements."
+}

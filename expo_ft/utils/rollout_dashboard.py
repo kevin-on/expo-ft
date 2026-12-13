@@ -11,6 +11,7 @@ import tty
 
 from expo_ft.env.rollout_timing import RolloutMetrics, format_rollout_metrics
 from expo_ft.env.reset_guard import guard_notice
+from expo_ft.env.terminal_keys import TerminalKeys
 
 
 class RolloutProgress:
@@ -56,7 +57,7 @@ class RolloutDashboard:
         self.lines = 0
         self.log_handler = None
         self.old_handlers = None
-        self.escape = None
+        self.keys = TerminalKeys()
 
     def check(self):
         if self.quit_requested:
@@ -96,6 +97,7 @@ class RolloutDashboard:
             # Never carry start keys typed during reset/update into a new round.
             if self.fd is not None:
                 termios.tcflush(self.fd, termios.TCIFLUSH)
+            self.keys.reset()
             self.round, self.policy = round_id + 1, policy
             self.phase = "Rollout"
             for state in self.states:
@@ -112,14 +114,18 @@ class RolloutDashboard:
                 self.message = f"Mode: {self.mode}; running episodes continue"
             elif key == b"q":
                 self.quit_requested = True
-            elif key.lower() in (b'd', b'f'):
-                robot = 0 if key.lower() == b'd' else 1
-                if (robot < len(self.states) and self.states[robot]['status'] in
-                        ('starting', 'running', 'human')):
+            elif key in (b'0', b'1'):
+                robot = int(key)
+                status = self.states[robot]['status'] if robot < len(self.states) else 'unavailable'
+                if status in ('starting', 'running', 'human'):
+                    self.mode = 'manual'
                     self.states[robot]['status'] = 'discarding'
-                    self.message = f'Discard robot {robot}: stop actions, release stream, then reset'
+                    self.message = f'MANUAL; discard robot {robot}: stop actions, release stream, then reset'
+                elif status == 'ready':
+                    self.states[robot]['status'] = 'starting'
+                    self.message = f'Start: {robot}'
                 else:
-                    self.message = 'Discard ignored: requires an active episode'
+                    self.message = f'Robot {robot}: {status}; start/stop ignored'
             elif key in (b"r", b"t"):
                 robot = 0 if key == b"r" else 1
                 if (robot < len(self.states) and (self.states[robot]['status'] == 'blocked'
@@ -128,14 +134,18 @@ class RolloutDashboard:
                     self.message = f"Reset robot {robot}; press start after READY"
                 else:
                     self.message = "Reset ignored: requires a BLOCKED robot or manual READY robot"
-            elif key in (b"0", b"1", b" "):
-                robots = range(len(self.states)) if key == b" " else [int(key)]
+            elif key == b" ":
+                robots = range(len(self.states))
                 started = []
                 for robot in robots:
                     if robot < len(self.states) and self.states[robot]["status"] == "ready":
                         self.states[robot]["status"] = "starting"
                         started.append(str(robot))
                 self.message = "Start: " + ", ".join(started) if started else "No READY robot; start ignored"
+            else:
+                self.message = f'Unrecognized key {key.decode("utf-8", "replace")!r}; use 0/1 to start/stop'
+            logging.info('TUI key=%r mode=%s robots=%s message=%s', key, self.mode,
+                         [s['status'] for s in self.states], self.message)
             self.condition.notify_all()
 
     def wait_for_start(self, robot, stopped, reset=None):
@@ -208,6 +218,7 @@ class RolloutDashboard:
             state.update(status='blocked' if result['state'] == 'blocked' else 'ready',
                          steps=0, human=0, seconds=0., started=None, attempt_transitions=0,
                          notice=guard_notice(result) or 'Attempt discarded; ready for a new rollout')
+            self.message = f'Robot {robot} attempt discarded; {state["status"].upper()}'
             self.metrics[robot].reset()
             self.condition.notify_all()
 
@@ -215,8 +226,8 @@ class RolloutDashboard:
         with self.condition:
             rows = [f"Online FT | {self.mode.upper()} | Round {self.round} | Policy {self.policy} | {self.phase}",
                     f"Total transitions: {self.total_transitions:,} (online replay; excludes demos and handoff polls)",
-                    "0/1: start robot  Space: start READY robots  r/t: reset robot0/1 (manual READY or BLOCKED)  m: auto/manual  q: stop",
-                    "D/F: discard active episode for robot0/1 (no replay/update; reset then READY)",
+                    "0/1: start READY robot / stop active robot  Space: start READY robots",
+                    "Stop: discard attempt + MANUAL + reset. r/t: reset READY/BLOCKED  m: auto/manual  q: quit (Korean keys accepted)",
                     "Robot  Status          Step     Episodes   Success       Last       Seconds  Human  Transitions"]
             for robot, state in enumerate(self.states):
                 count = state["completed"]
@@ -245,20 +256,8 @@ class RolloutDashboard:
                         if not keys:
                             self.quit_requested = True
                         else:
-                            for key in keys:
-                                # An arrow/function key may arrive across reads;
-                                # never interpret its numeric CSI bytes as starts.
-                                if self.escape == "prefix":
-                                    self.escape = "sequence" if key in (ord('['), ord('O')) else None
-                                    continue
-                                if self.escape == "sequence":
-                                    if 0x40 <= key <= 0x7e:
-                                        self.escape = None
-                                    continue
-                                if key == 0x1b:
-                                    self.escape = "prefix"
-                                    continue
-                                self.handle_key(bytes([key]))
+                            for key in self.keys.feed(keys):
+                                self.handle_key(key)
                 self.draw()
                 self.closed.wait(.1)
         except BaseException:

@@ -12,6 +12,59 @@ def fill(buffer, robot, length=12, success=True):
         buffer.insert(transition(robot, index, index == length - 1, success))
 
 
+def demos(robot, length=12):
+    records = [transition(robot, index, index == length - 1, success=True) for index in range(length)]
+    for record in records:
+        # The HDF5 demo loader supplies neither flag; seeding marks both.
+        record.pop('is_hil')
+        record.pop('is_success')
+    return records
+
+
+@pytest.mark.parametrize('num_robot', [1, 2])
+def test_demos_seed_only_their_robot_and_are_available_to_actor(make_buffer, num_robot):
+    buffers = [make_buffer(index + 1) for index in range(num_robot)]
+    offline = make_buffer(99)
+    datasets = [demos(index, 12 + index * 4) for index in range(num_robot)]
+    processor = BatchProcessor(buffers[0], offline, None, 64, 2, 0, True, False,
+                               replay_buffers=buffers, robot_datasets=datasets)
+    assert len(offline) == 0
+    for robot, buffer in enumerate(buffers):
+        assert len(buffer) == len(datasets[robot])
+        assert np.all(buffer.dataset_dict['state'][:len(buffer), 0] == robot)
+        assert np.all(buffer.dataset_dict['is_success'][:len(buffer)])
+        assert np.all(buffer.dataset_dict['is_hil'][:len(buffer)])
+        assert 'is_success' not in datasets[robot][0]  # no mutation of source data
+    batch, actor, _ = processor.next_batch(jax.random.PRNGKey(0))
+    assert set(np.asarray(batch['state'])[:, 0]) == set(range(num_robot))
+    assert set(np.asarray(actor['state'])[:, 0]) == set(range(num_robot))
+    # No action chunk spans robot boundaries.
+    assert np.all(np.asarray(batch['actions'])[:, :, 0] == np.asarray(batch['state'])[:, 0, None])
+
+
+def test_legacy_shared_demos_still_seed_only_robot0(make_buffer):
+    buffers = [make_buffer(), make_buffer(2)]
+    BatchProcessor(buffers[0], make_buffer(3), None, 16, 1, 0, True, False,
+                   replay_buffers=buffers, dataset=demos(7))
+    assert [len(b) for b in buffers] == [12, 0]
+    assert np.all(buffers[0].dataset_dict['state'][:12, 0] == 7)
+
+
+@pytest.mark.parametrize('extra', [
+    {'dataset': demos(9)}, {'offline_ratio': .5},
+    {'robot_datasets': [demos(0)]}, {'robot_datasets': [demos(0), []]},
+])
+def test_invalid_robot_seeding_does_not_partially_fill_buffers(make_buffer, extra):
+    buffers = [make_buffer(), make_buffer(2)]
+    kwargs = dict(offline_ratio=0, robot_datasets=[demos(0), demos(1)])
+    kwargs.update(extra)
+    with pytest.raises(ValueError):
+        BatchProcessor(buffers[0], make_buffer(3), None, 16, 1,
+                       actor_success_only=True, use_dagger_hil_sampling=False,
+                       replay_buffers=buffers, **kwargs)
+    assert [len(b) for b in buffers] == [0, 0]
+
+
 def test_chunks_and_nstep_do_not_cross_robots(make_buffer):
     buffers = [make_buffer(1), make_buffer(2)]
     # Interleaving insertion in wall-clock time must not interleave storage.

@@ -21,6 +21,7 @@ if [[ "$ROLE" == inference && ${ROLLOUT_DASHBOARD:-false} == true ]]; then
     PTY=(--pty)
 fi
 if [[ "$ROLE" == learner ]]; then
+    configure_learner_demos
     JOB=$DELTA_JOB; NODE=$DELTA_NODE; STAGE=$DELTA_STAGE; IMAGE=$DELTA_IMAGE
     SOURCE=$DELTA_SOURCE; PERSIST=$DELTA_RUN
     CACHE_TAG=sync-EXPOLearner-n$DELTA_GPUS
@@ -88,13 +89,15 @@ if [[ "$RANK" == 0 ]]; then
     flock -n 9 || { echo "$ROLE is already running for $RUN" >&2; exit 1; }
 fi
 if [[ "$ROLE" == learner ]]; then
-    [[ -d "$DEMO" ]] || { echo "Missing HDF5 demos: $DEMO" >&2; exit 1; }
+    for demo in "${DEMO_SOURCES[@]}"; do
+        [[ -d "$demo" ]] || { echo "Missing HDF5 demos: $demo" >&2; exit 1; }
+    done
     require_file "$WANDB_KEY_FILE"
     if [[ "$RANK" == 0 && -e "$PERSIST/checkpoints" ]]; then
-        # A startup failure may leave only W&B's ID, with no trained state.
+        # A startup failure may leave only W&B/replay-seed metadata, with no trained state.
         # Archive that metadata; never overwrite checkpoints or replay records.
         if [[ -L "$PERSIST/checkpoints" || ! -d "$PERSIST/checkpoints" ]] || \
-            [[ -n $(find "$PERSIST/checkpoints" -mindepth 1 ! -name wandb_id.txt -print -quit) ]]; then
+            [[ -n $(find "$PERSIST/checkpoints" -mindepth 1 ! -name wandb_id.txt ! -name replay_seed.json -print -quit) ]]; then
             echo 'Saved training/replay exists; use an explicit resume or a fresh RUN' >&2; exit 1
         fi
         ARCHIVE=$(mktemp -d "$PERSIST/startup-retry.XXXXXX")
@@ -121,7 +124,9 @@ BIND=$SOURCE:/opt/expo-ft:ro,$CHECKPOINT:/checkpoint:ro,$STAGE/model-cache:/mode
 [[ ${#SFT_ARGS[@]} == 0 ]] || BIND+=,$BASE_PARAMS:/initial-sft-base:ro
 BIND+=,$PERSIST/link:/link:ro,$PERSIST:/output/$RUN,$LOCAL/cache:/cache,$LOCAL/mailbox:/mailbox
 BIND+=,$STAGE/$JAX_CACHE_NAME:/home/kon/.cache/jax/$CACHE_TAG
-[[ "$ROLE" != learner ]] || BIND+=,$DEMO:/demo:ro
+if [[ "$ROLE" == learner ]]; then
+    for demo_bind in "${DEMO_BINDS[@]}"; do BIND+=,$demo_bind; done
+fi
 LOG_NAME=$ROLE
 if [[ "$NODE_COUNT" == 2 ]]; then
     [[ "$FSDP_DEVICES" == 1 ]] || { echo 'Two-node learner requires FSDP_DEVICES=1' >&2; exit 1; }
@@ -185,7 +190,7 @@ if [[ "$ROLE" == learner ]]; then
     fi
     # train_pi_robo creates the checkpoint directory before initializing it.
     # The preflight above archives only startup metadata and refuses trained state.
-    ARGS+=(--overwrite --dataset_path=/demo --batch_size="$BATCH_SIZE" --utd_ratio="$UTD_RATIO"
+    ARGS+=(--overwrite "${DEMO_ARGS[@]}" --batch_size="$BATCH_SIZE" --utd_ratio="$UTD_RATIO"
         --split_warmup_episodes="${WARMUP_EPISODES:-10}" --num_updates="$NUM_UPDATES" --fsdp_devices="$FSDP_DEVICES" --offline_ratio=0
         --max_steps="$MAX_STEPS" --checkpoint_model --checkpoint_buffer
         --checkpoint_interval="$CHECKPOINT_INTERVAL" --project_name="$WANDB_PROJECT" --output_dir=/output)
