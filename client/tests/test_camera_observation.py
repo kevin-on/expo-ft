@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from droid.robot_env import RobotEnv
 
 from client.envs.droid_env import DroidEnv, _prepare_video_frame
 
@@ -132,8 +133,12 @@ class CameraObservationTests(unittest.TestCase):
                 self.rpc.reset_mock()
                 self.reader.read_cameras.return_value = ({'image': {
                     config['side_camera_id']: side, config['wrist_camera_id']: wrist}}, {})
-                env = DroidEnv(**config, image_size=(180, 320), launch_controller=False)
+                with patch('droid.robot_env.RobotEnv.__init__', autospec=True,
+                           side_effect=RobotEnv.__init__) as initialize:
+                    env = DroidEnv(**config, image_size=(180, 320), launch_controller=False)
                 try:
+                    self.assertTrue({'robot_ip', 'robot_port', 'gripper_port', 'gripper_device'}
+                                    .isdisjoint(initialize.call_args.kwargs))
                     views = {}
                     for camera_id in (config['side_camera_id'], config['wrist_camera_id']):
                         serial, eye = camera_id.rsplit('_', 1)
