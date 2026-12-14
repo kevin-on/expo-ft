@@ -399,11 +399,12 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
             out_shardings=critic_sharding,
         )(critic)
 
+        # Reuse the critic's training sharding for initialization and checkpoint restore.
         target_critic = TrainState.create(
             apply_fn=critic_def.apply,
-            params=critic_params,
+            params=critic.params,
             tx=optax.GradientTransformation(lambda _: None, lambda _: None),
-        )
+        ).replace(step=critic.step)
 
         temp_def = Temperature(init_temperature)
         temp_params = temp_def.init(temp_key)["params"]
