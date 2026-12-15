@@ -334,8 +334,17 @@ class PickBlocksEnv(DroidEnv):
         eval_post_done_sleep_s=0.0,
         env_usage="train",
         release_unused_cameras=True,
+        center_drop_after_success=False,
         **kwargs,
     ):
+        self._drop_center_xy = None
+        if center_drop_after_success:
+            bounds = np.asarray(kwargs.get("bounds"), dtype=np.float64)
+            if (bounds.shape != (3, 2) or not np.isfinite(bounds).all()
+                    or np.any(bounds[:, 0] >= bounds[:, 1])):
+                raise ValueError("Center drop requires finite, increasing XYZ bounds")
+            self._drop_center_xy = bounds[:2].mean(axis=1)
+
         record_serial = normalize_zed_serial(kwargs.get("record_camera"))
         if record_serial and record_serial in {
             normalize_zed_serial(kwargs.get("side_camera_id")),
@@ -374,6 +383,11 @@ class PickBlocksEnv(DroidEnv):
             self._recorder = ZedRecorder(self.video_dir, serial=self.record_camera,
                                          resolution=record_resolution, fps=record_fps)
 
+    def discard_eval_episode(self, number):
+        super().discard_eval_episode(number)
+        # A terminal observation can finish while the dashboard is cancelling the episode.
+        self.done, self.success = False, False
+
     def _before_reset(self):
         if self.pick_detector is not None:
             self.pick_detector.reset_sequence()
@@ -381,20 +395,31 @@ class PickBlocksEnv(DroidEnv):
             self._recorder.stop()  # close out the clip of the episode that just ended
             self._recording_pending = True
         self._held_after_done = False
-        # Success: go to reset position with random x/y offset via cartesian_noise (non-blocking).
-        # The magnitude is drawn in [min, max] with a random sign per axis, so a minimum can be
-        # required; the z offset lowers the drop height below reset_joints (negative = lower).
-        lo = self.success_reset_randomize_min_magnitude
-        hi = self.success_reset_randomize_magnitude
-        mags = np.random.uniform(lo, hi, size=2)
-        signs = np.random.choice([-1.0, 1.0], size=2)
-        cartesian_noise = np.array([
-            signs[0] * mags[0],
-            signs[1] * mags[1],
-            self.success_reset_drop_height_offset, 0.0, 0.0, 0.0,
-        ], dtype=np.float64)
-        self._robot.update_joints(self.reset_joints, velocity=False, blocking=True, cartesian_noise=cartesian_noise)
-        print("reset with random x/y offset (and z drop offset): ", cartesian_noise)
+        if self._drop_center_xy is not None:
+            # Consume the result before motion so a reset retry cannot repeat the drop.
+            drop = self.done and self.success
+            self.done, self.success = False, False
+            if not drop:
+                return
+            self._robot.update_joints(self.reset_joints, velocity=False, blocking=True)
+            target = np.array(self._robot.get_ee_pose(), dtype=np.float64, copy=True)
+            if target.shape != (6,) or not np.isfinite(target).all():
+                raise ValueError("Center drop requires a finite six-value reset pose")
+            target[:2] = self._drop_center_xy
+            self._robot.update_pose(target, velocity=False, blocking=True)
+        else:
+            # Dynamic pick keeps its random offset and lower release height on every reset.
+            lo = self.success_reset_randomize_min_magnitude
+            hi = self.success_reset_randomize_magnitude
+            mags = np.random.uniform(lo, hi, size=2)
+            signs = np.random.choice([-1.0, 1.0], size=2)
+            cartesian_noise = np.array([
+                signs[0] * mags[0],
+                signs[1] * mags[1],
+                self.success_reset_drop_height_offset, 0.0, 0.0, 0.0,
+            ], dtype=np.float64)
+            self._robot.update_joints(self.reset_joints, velocity=False, blocking=True, cartesian_noise=cartesian_noise)
+            print("reset with random x/y offset (and z drop offset): ", cartesian_noise)
 
         # open gripper
         self._robot.update_gripper(0, velocity=False, blocking=True)

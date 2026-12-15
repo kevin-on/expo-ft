@@ -32,8 +32,7 @@ def get_config():
     # Pick task: no rotation needed; edit only on xyz and gripper
     config.edit_action_xyzg = True
 
-    # randomizing drop position after success
-    config.success_reset_randomize_magnitude = 0.06  # ±0.06 for x,y when randomizing drop position after success
+    config.center_drop_after_success = True
 
     # spacemouse scaling
     config.collect_max_lin_vel = 0.5
