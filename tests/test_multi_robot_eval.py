@@ -105,6 +105,7 @@ def test_main_maps_selected_robot_ports_videos_and_episode_counts(monkeypatch, t
         assert call["recover"] is False and call["lazy"] is True
         request = call["env_creation_request"]
         assert request["env_usage"] == "eval"
+        assert request["expected_robot_id"] == robot_id
         assert request["expected_task_settings"] == task_settings(task)
         np.testing.assert_array_equal(request["example_action"], task.example_action)
         assert request["video_dir"] == str(output / "videos" / f"robot{robot_id}")

@@ -519,7 +519,12 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
     module("expo_ft.data.batch_processor", BatchProcessor=lambda *a: batches)
     module("expo_ft.data.replay_buffer", create_replay_buffer=make_buffer, _critic_key_to_storage=lambda key: key)
     module("expo_ft.env.droid_utils", process_droid_dataset=lambda *a, **k: [dict(actions=np.zeros(2))])
-    module("expo_ft.env.env_client", EnvClientWrapper=lambda **kwargs: envs[kwargs["port"] - 8102])
+    def connect(*, port, env_creation_request, **kwargs):
+        slot = port - args.client_port
+        assert env_creation_request["expected_robot_id"] == slot
+        return envs[slot]
+
+    module("expo_ft.env.env_client", EnvClientWrapper=connect)
     module("expo_ft.utils.train_utils", init_logging=lambda: None, init_wandb=lambda *a: None,
            set_compilation_cache_dir=lambda *a: None)
     module("openpi")

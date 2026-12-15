@@ -69,7 +69,7 @@ class FakeEnv:
 @pytest.fixture
 def workstation(monkeypatch):
     task = ml_collections.ConfigDict(dict(
-        env=FakeEnv, env_name='fake', env_type='droid', auto_reset_steps=4,
+        env=FakeEnv, env_name='fake', env_type='droid', auto_reset_steps=4, robot_id=1,
         control_hz=10, action_space='cartesian_velocity', gripper_action_space='velocity',
         language_instruction='pick', collect_max_lin_vel=1, collect_max_rot_vel=1, model_frame=MIRRORED,
     ))
@@ -79,7 +79,7 @@ def workstation(monkeypatch):
     monkeypatch.setattr(run_client, '_env_storage', {})
     monkeypatch.setattr(run_client, '_spacemouse_policy', SimpleNamespace(
         forward=lambda *args, **kwargs: (np.zeros(7), {})))
-    return dict(env_usage='train', expected_task_settings=task_settings(task))
+    return dict(env_usage='train', expected_robot_id=1, expected_task_settings=task_settings(task))
 
 
 @contextmanager
@@ -156,6 +156,23 @@ def test_task_mismatch_rejects_before_hardware(workstation, bad_request):
         assert not FakeEnv.instances
 
 
+@pytest.mark.parametrize('actual_id, expected_id', [(1, 0), (0, 1)])
+def test_swapped_robot_profiles_rejected_before_hardware(workstation, actual_id, expected_id):
+    run_client._task_config.robot_id = actual_id
+    workstation['expected_robot_id'] = expected_id
+    with serve_workstation(workstation) as env:
+        with pytest.raises(RuntimeError, match=f'Robot ID mismatch: expected {expected_id}, got {actual_id}'):
+            env.reset()
+        assert not FakeEnv.instances
+
+
+def test_single_robot_training_accepts_robot1(workstation):
+    workstation['expected_robot_id'] = None
+    with serve_workstation(workstation) as env:
+        env.reset()
+        assert len(FakeEnv.instances) == 1
+
+
 def test_legacy_request_keeps_original_observation(workstation):
     with serve_workstation({'env_usage': 'train'}, robot_profile=False) as env:
         obs = env.reset()
@@ -179,6 +196,7 @@ def test_robot_profiles_only_override_hardware(tmp_path):
                       'def get_config():\n return ml_collections.ConfigDict(dict(bounds=np.zeros((3,2))))\n')
     profile = Path(__file__).parents[1] / 'configs/robots/robot-1.json'
     task = run_client.load_task_config(str(config), str(profile))
+    assert task.robot_id == 1
     assert task.robot_server_port == 4243
     assert isinstance(task.bounds, np.ndarray)
     assert task.model_frame.mirror_robot_coordinates is True

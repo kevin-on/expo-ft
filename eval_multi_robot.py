@@ -231,6 +231,7 @@ def main(argv=None):
         for robot_id in args.robot_ids:
             envs.append(EnvClientWrapper(host=args.client_host, port=args.client_port + robot_id,
                 env_creation_request=dict(env_usage="eval", example_action=task.example_action,
+                    expected_robot_id=robot_id,
                     expected_task_settings=task_settings(task),
                     video_dir=str(args.output_dir / "videos" / f"robot{robot_id}") if args.save_video else ""),
                 recover=False, lazy=True, timeout=args.rpc_timeout))

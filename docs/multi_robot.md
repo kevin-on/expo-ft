@@ -159,9 +159,10 @@ dtype and existing frozen/trainable parameter dtype handling are preserved.
 The original `expo_ft_pi_config.py` and its
 single-robot commands still use the separate preset/weight/assets settings.
 
-GPU binds `client_port + slot`; it never infers physical robot
-identity from the slot. To run only robot1 with the WS commands above, use
-`--num_robot=1 --client_port=8103`.
+For multi-robot training and evaluation, WS checks that the profile's
+`robot_id` matches the GPU's expected ID for `client_port + robot_id` before
+opening hardware. Single-robot training accepts either profile on `client_port`.
+To train only robot1 with the WS commands above, use `--num_robot=1 --client_port=8103`.
 
 Scheduling is explicit:
 

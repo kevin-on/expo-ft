@@ -105,8 +105,12 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                 
                 if operation == "create_env":
                     task_config = _task_config if robot_profile else load_task_config(_config_task_path)
-                    if robot_profile:
+                    if robot_profile or "expected_robot_id" in request:
                         validate_task(task_config, request.get("expected_task_settings"))
+                        expected_id = request["expected_robot_id"]
+                        actual_id = task_config.get("robot_id")
+                        if expected_id is not None and expected_id != actual_id:
+                            raise ValueError(f"Robot ID mismatch: expected {expected_id}, got {actual_id}")
                     _task_config = task_config
                     env_name = task_config.env_name
                     env_usage = request["env_usage"]
