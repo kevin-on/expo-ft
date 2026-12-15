@@ -1,7 +1,7 @@
 # Multi-robot EXPO-FT
 
-`train_multi_robot.py` runs one EXPO-FT learner and one shared online replay
-buffer. Each WS connection collects one episode per round. Robots step
+`train_multi_robot.py` runs one EXPO-FT learner with a separate online replay
+buffer for each robot. Each WS connection collects one episode per round. Robots step
 independently; inference calls share one lock and advance one agent RNG.
 All episodes finish before replay insertion, updates, or checkpointing. One
 robot uses the same path as two robots.
@@ -21,10 +21,13 @@ refreshed; parameter dtypes and compute precision are unchanged.
   physical/model coordinate transforms. Only WS reads `configs/robots/*.json`.
 - Each rollout worker owns one environment, action plan and episode. It returns
   complete transitions with the **executed** action and its subsequent outcome.
-  Human takeover discards that robot's plan; human commands stay physical.
+  Human takeover discards that robot's plan. When control returns to the
+  policy, the worker adds the release poll's reward to the last human action
+  and transfers its terminal flag and mask if the episode ended. The poll
+  adds no replay row. Ordinary zero actions from humans or the policy stay in replay.
 - The driver alone manages agent state, replay insertion, updates and saving.
-  Completed episodes enter replay in connection order, never interleaved by step.
-  This preserves the original buffer's action-chunk and episode boundaries.
+  Each complete episode enters its robot's buffer, so action chunks and
+  next observations stay on that robot.
   The next physical resets run alongside updates. All resets and GPU updates
   finish before workers read fresh initial observations for the next round.
   The final round starts no extra reset.
@@ -132,7 +135,9 @@ Run from the repository root in the learner environment:
 ```bash
 python train_multi_robot.py \
   --run_name=pick-two --output_dir=/path/to/runs \
-  --dataset_path=/path/to/model-space-demonstrations \
+  --robot_dataset_path=/path/to/robot0_20/hdf5/expo_ft/robot0_dataset \
+  --robot_dataset_path=/path/to/robot1_20/hdf5/expo_ft/robot1_dataset \
+  --offline_ratio=0 --num_data=0 \
   --config=configs/model/multi_robot_pi_config.py \
   --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
   --config_task=configs/task/pick.py \
@@ -165,7 +170,31 @@ single-robot commands still use the separate preset/weight/assets settings.
 For multi-robot training and evaluation, WS checks that the profile's
 `robot_id` matches the GPU's expected ID for `client_port + robot_id` before
 opening hardware. Single-robot training accepts either profile on `client_port`.
-To train only robot1 with the WS commands above, use `--num_robot=1 --client_port=8103`.
+To train only robot1 with the WS commands above, use `--num_robot=1 --client_port=8103`
+and pass only robot1's demo path.
+
+### Demonstrations and replay
+
+Pass one `--robot_dataset_path` per connection in ascending port order, with
+`offline_ratio=0`. Each path points to a directory of numbered, model-frame
+HDF5 episodes. `num_data` limits episodes **per path** (0 loads all). For
+example, `num_data=20` with two full datasets seeds 20 episodes per robot.
+The SFT checkpoint can still use the combined dataset.
+
+Alternatively, pass a single `--dataset_path`. With `offline_ratio=0` this seeds
+only the first robot. With a positive ratio, demos go into a separate offline
+buffer of the same capacity and supply that fraction of each batch. A ratio
+of 1 samples only demos. The two path options are mutually exclusive.
+
+`--replay_capacity` is required and counts transitions **per robot**, including
+seeded demos. Each robot overwrites its own oldest rows when full. To retain
+all demos, allow room for that robot's demos and online transitions through
+the final round.
+
+Online samples are drawn with replacement. Each robot's share is proportional
+to its eligible start rows (`max(0, len(buffer) - replan_steps)`). Success-only
+actor sampling counts just successful starts in that range. The samples are
+shuffled together before the learner update.
 
 Scheduling is explicit:
 
@@ -174,15 +203,12 @@ Scheduling is explicit:
 - Warmup counts completed online episodes **per robot**, including this round.
   With two robots, `warmup_episodes=10` permits updates after round 10 (20 total
   episodes). Values 0 and 1 permit updates after the first round. Updates also require
-  at least `batch_size` collected online transitions and more than `replan_steps`
-  rows in online replay. No warmup backlog accrues.
-- `max_steps` counts all executed transitions, including zero commands during
-  human-control handoff. The last round finishes even if it crosses the limit.
-- Sampling uses the original shared replay distribution, proportional to stored
-  transitions. There is no per-robot quota. With `offline_ratio=0`, demonstrations
-  seed the online buffer once; other ratios use the existing offline mixer.
-- The iterator keeps no unconsumed sampled batches at round boundaries, so its
-  saved RNG identifies the next sample on resume.
+  at least `batch_size` collected online transitions. When sampling online,
+  at least one robot buffer must have more than `replan_steps` rows.
+  No warmup backlog accrues.
+- `max_steps` and checkpoint numbers count online replay transitions across
+  robots, excluding demos and release polls. The last round finishes even
+  if it crosses the limit.
 
 Logs report each robot's measured control Hz roughly once per second
 and at episode end. This rate uses action-dispatch intervals, including inference,
@@ -192,7 +218,8 @@ success, episode lengths and human intervention rates.
 `robotN/had_intervention` and `robotN/success_without_intervention` are episode
 0/1 indicators. Their `training/` counterparts average those indicators across
 the current round (0, 0.5 or 1 with two robots). `training/intervention_rate`
-is total human-controlled steps divided by total steps in that round.
+is total human-controlled steps divided by total control steps in that round.
+Control Hz, episode length and intervention rates include release polls.
 Set `WANDB_MODE=disabled` for local-only runs. Videos use the
 WS-side path supplied by the GPU under `<output_dir>/<run_name>/videos/robotN`.
 That path must be writable on the WS, even if the machines have separate disks.
@@ -223,7 +250,8 @@ Logs go to `<output_dir>/<run_name>/rollout.log` unless you set `--rollout_log`.
 Each robot runs once per round. A finished robot waits in DONE for its peers.
 The next round starts only after all resets, updates and saving finish.
 Live Hz uses up to ten recent step intervals, including human control and the
-wait for the next step. Counts include live online steps. Resume rebuilds
+wait for the next step. The step counter includes release polls. The live
+transition total counts only rows going into online replay. Resume rebuilds
 per-robot totals and the last verdict through the restored checkpoint.
 `Policy` shows the aggregate transition count at the last online update.
 It stays at zero during warmup or with `--num_updates=0`, including after resume.
@@ -257,10 +285,13 @@ records the resolved SFT config and the SHA-256 of the declared `norm_stats.json
 Resume and EXPO evaluation reject missing or mismatched records, including
 older runs that lack this information.
 
-The driver reads the latest checkpoint's step metadata, restores the
-model, replays complete episodes through its recorded round, and restores replay
-and batch-mixing RNGs. New rounds replace records after the checkpoint. Keep the same
-connection-to-robot assignment. `max_steps`, output location, connection address,
+Resume requires the same demo paths in the same order, `num_data`, and
+per-robot capacity. Older shared-buffer runs cannot resume here. The driver
+reloads demos, restores complete rounds to each robot's buffer, and restores
+the model and RNGs for robot selection, replay and offline mixing. Sampling
+is on demand, with no prefetched batches left at checkpoint time. New rounds
+replace records after the checkpoint. Keep the same connection-to-robot
+assignment. `max_steps`, output location, connection address,
 RPC timeout and checkpoint cadence may change.
 
 A disconnect, RPC timeout or rollout exception aborts the round and closes the
@@ -339,7 +370,7 @@ JAX_PLATFORMS=cpu python -m pytest tests -q
 
 Install pytest, the client dependencies and CPU JAX/Flax/Orbax for these checks. The replay
 test supplies only the OpenPI transform fixture in an isolated subprocess; the
-buffer and sampling code under test are the actual upstream implementation.
+buffer, batch sampling and replay restore code run directly.
 SFT config tests use the installed OpenPI recipe and checkpoint code; without
 OpenPI they are skipped.
 Camera integration tests check both robot profiles against `client/droid`, or

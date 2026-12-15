@@ -24,15 +24,16 @@ class RobotProgress:
         self.last = "-"
         self.status = "RESETTING"
         self.step_times = deque(maxlen=11)
-        self.steps = self.human = 0
+        self.steps = self.human = self.handoffs = 0
         self.started = None
         self.seconds = 0.0
 
-    def record_step(self, now, is_hil):
+    def record_step(self, now, is_hil, *, handoff):
         with self.lock:
             self.step_times.append(now)
             self.steps += 1
             self.human += int(is_hil)
+            self.handoffs += int(handoff)
             self.status = "HUMAN" if is_hil else "RUNNING"
 
     def record_episode(self, episode):
@@ -85,7 +86,7 @@ class TrainingDashboard:
             self.round = round_id
             self.phase = "Rollout"
             for robot in self.robots:
-                robot.steps = robot.human = 0
+                robot.steps = robot.human = robot.handoffs = 0
                 robot.seconds = 0.0
                 robot.step_times.clear()
                 robot.status = "STARTING" if self.auto else "READY"
@@ -141,7 +142,7 @@ class TrainingDashboard:
         for i, robot in enumerate(self.robots):
             running = robot.started is not None
             seconds = time.monotonic() - robot.started if running else robot.seconds
-            transitions = robot.transitions + (robot.steps if running else 0)
+            transitions = robot.transitions + (robot.steps - robot.handoffs if running else 0)
             total += transitions
             rate = robot.successes / robot.episodes if robot.episodes else 0
             hz = live_hz(robot.step_times) if running else None

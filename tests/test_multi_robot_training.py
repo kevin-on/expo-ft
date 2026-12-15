@@ -101,30 +101,30 @@ class Agent:
 
 
 class Buffer(list):
-    def __init__(self):
+    def __init__(self, batches=None, replan_steps=2):
         super().__init__([None] * 3)  # Seeded demonstrations.
         self.rng = jax.random.PRNGKey(37)
+        self.batches = batches
+        self.replan_steps = replan_steps
+
+    def num_eligible(self):
+        return max(0, len(self) - self.replan_steps)
+
+    def insert_episode(self, episode):
+        self.extend(episode["transitions"])
+        self.batches.episodes.append((episode["transitions"], episode["success"]))
+        self.batches.events.append(("inserted", len(self.batches.episodes)))
 
 
 class Batches:
-    def __init__(self, events):
+    def __init__(self, events, num_robot=2, replan_steps=2):
         self.events = events
         self.episodes = []
-        self.replay_buffer = Buffer()
+        self.replay_buffers = [Buffer(self, replan_steps) for _ in range(num_robot)]
+        self.robot_rng = np.random.default_rng(42)
         self.offline_replay_buffer = Buffer()
         self.calls = 0
         self.combine_keys = []
-
-    def on_episode_start(self):
-        self.current = []
-
-    def insert_transition(self, transition):
-        self.current.append(transition)
-        self.replay_buffer.append(transition)
-
-    def on_episode_done(self, success):
-        self.episodes.append((self.current, success))
-        self.events.append(("inserted", len(self.episodes)))
 
     def next_batch(self, rng):
         self.calls += 1
@@ -138,13 +138,52 @@ def arguments(**overrides):
     return SimpleNamespace(**dict(
         max_steps=10, replan_steps=2, num_updates=2, warmup_episodes=0,
         batch_size=1, utd_ratio=7, config_task=SimpleNamespace(control_hz=100000),
-        rollout_dashboard=False, rollout_mode="auto",
+        rollout_dashboard=False, rollout_mode="auto", offline_ratio=0, robot_dataset_path=[],
     ) | overrides)
 
 
 def initial_state():
     return dict(round=0, steps=0, episodes=0,
                 combine_rng=np.asarray(jax.random.PRNGKey(29)).tolist())
+
+
+@pytest.mark.parametrize("dataset,paths,ratio,expected", [
+    (None, ["r0", "r1"], 0, [["r0"], ["r1"]]),
+    ("both", [], 0, [["both"], []]),
+    ("both", [], .5, [[], [], ["both"]]),
+])
+def test_demo_routing_and_per_path_limit(monkeypatch, dataset, paths, ratio, expected):
+    args = arguments(dataset_path=dataset, robot_dataset_path=paths, offline_ratio=ratio,
+                     config=None, config_task=SimpleNamespace(language_instruction="pick"),
+                     num_robot=2, num_data=20, seed=42, replay_capacity=100)
+
+    def load(path, task, num_data):
+        assert num_data == 20
+        return [dict(path=path, actions=np.zeros(7))]
+
+    created = []
+
+    def create(seed, capacity, **kwargs):
+        assert capacity == 100
+        rows = []
+        created.append((seed, rows))
+        return SimpleNamespace(insert_dataset=lambda data: rows.extend(r["path"] for r in data),
+                               num_eligible=lambda: 1)
+
+    monkeypatch.setitem(sys.modules, "expo_ft.data.replay_buffer", SimpleNamespace(create_replay_buffer=create))
+    monkeypatch.setitem(sys.modules, "expo_ft.env.droid_utils", SimpleNamespace(process_droid_dataset=load))
+    trainer.initialize_replay(args, trainer.demo_paths(args), ())
+    assert created == list(zip([42, 43, 42], expected))
+
+
+@pytest.mark.parametrize("dataset,paths,ratio", [
+    (None, [], 0), (None, ["r0"], 0), (None, ["r0", " "], 0),
+    ("both", ["r0", "r1"], 0), (None, ["r0", "r1"], .5),
+])
+def test_reject_missing_or_conflicting_demo_sources(dataset, paths, ratio):
+    with pytest.raises(ValueError, match="robot_dataset_path"):
+        trainer.demo_paths(arguments(dataset_path=dataset, robot_dataset_path=paths,
+                                     num_robot=2, offline_ratio=ratio))
 
 
 def run_rounds(args, agent, batches, envs, state=None, dashboard=None):
@@ -156,7 +195,7 @@ def run_rounds(args, agent, batches, envs, state=None, dashboard=None):
 def test_complete_round_barrier_and_fixed_updates_for_one_or_many_robots(num_robot):
     events = []
     envs = [Env(slot, slot + 2, events) for slot in range(num_robot)]
-    batches = Batches(events)
+    batches = Batches(events, num_robot)
     round_steps = sum(env.length for env in envs)
     args = arguments(max_steps=2 * round_steps)
     rounds = run_rounds(args, Agent(events), batches, envs)
@@ -220,10 +259,11 @@ def test_warmup_also_waits_for_aggregate_transition_count():
 
 def test_updates_wait_until_replay_has_a_complete_sampling_window():
     events = []
-    envs = [Env(slot, 1, events) for slot in range(2)]
-    batches = Batches(events)
-    batches.replay_buffer.clear()
-    args = arguments(max_steps=4, replan_steps=3)
+    envs = [Env(0, 1, events), Env(1, 3, events)]
+    batches = Batches(events, replan_steps=3)
+    for buffer in batches.replay_buffers:
+        buffer.clear()
+    args = arguments(max_steps=8, replan_steps=3)
     rounds = run_rounds(args, Agent(events), batches, envs)
 
     assert [item[3]["updates"] for item in rounds] == [0, 2]
@@ -236,7 +276,7 @@ def test_concurrent_inference_advances_one_shared_rng_without_overlap():
     envs = [Env(slot, 2, events, barrier) for slot in range(4)]
     agent = Agent(events)
     args = arguments(max_steps=8, replan_steps=1, num_updates=1)
-    final_agent, _, state, _ = run_rounds(args, agent, Batches(events), envs)[0]
+    final_agent, _, state, _ = run_rounds(args, agent, Batches(events, 4), envs)[0]
 
     expected_rng = agent.rng
     expected_keys = []
@@ -253,7 +293,7 @@ def test_concurrent_inference_advances_one_shared_rng_without_overlap():
 def test_resume_state_advances_to_complete_round_then_stops():
     events = []
     env = Env(0, 3, events)
-    batches = Batches(events)
+    batches = Batches(events, 1)
     state = initial_state() | dict(round=7, steps=10, episodes=9)
     before = copy.deepcopy(state)
     args = arguments(max_steps=12)
@@ -277,7 +317,7 @@ def test_resume_state_advances_to_complete_round_then_stops():
 def test_zero_updates_keeps_collecting_without_sampling_batches():
     events = []
     env = Env(0, 1, events)
-    batches = Batches(events)
+    batches = Batches(events, 1)
     args = arguments(max_steps=2, num_updates=0)
     rounds = run_rounds(args, Agent(events), batches, [env])
 
@@ -295,7 +335,7 @@ def test_zero_updates_keeps_collecting_without_sampling_batches():
 def test_round_interventions_include_warmup_and_weight_steps_by_episode_length(
         monkeypatch, successes, human_indices, expected):
     events = []
-    episodes = [dict(success=success, rollout_hz=15,
+    episodes = [dict(success=success, rollout_hz=15, control_steps=length,
                      transitions=[dict(is_hil=i in human) for i in range(length)])
                 for success, human, length in zip(successes, human_indices, (2, 4))]
     monkeypatch.setattr(trainer, "collect_round", lambda *args: episodes)
@@ -423,7 +463,7 @@ def test_training_dashboard_starts_independently_and_waits_for_the_round():
 
     envs = [Arm(i, 3, events) for i in range(2)]
     with ThreadPoolExecutor(max_workers=1) as driver:
-        run = driver.submit(run_rounds, arguments(max_steps=12), Learner(events), batches, envs, dashboard=ui)
+        run = driver.submit(run_rounds, arguments(max_steps=8), Learner(events), batches, envs, dashboard=ui)
         try:
             wait_for(["READY", "READY"])
             ui.handle_key("t")
@@ -448,7 +488,13 @@ def test_training_dashboard_starts_independently_and_waits_for_the_round():
             release.set()
             ui.stop()
     assert [env.resets for env in envs] == [2, 3]
-    assert [r.transitions for r in ui.robots] == [6, 6]
+    assert [r.steps for r in ui.robots] == [3, 3]
+    assert [r.transitions for r in ui.robots] == [4, 4]
+    assert [state["steps"] for _, _, state, _ in rounds] == [4, 8]
+    assert all(len(rows) == 2 for rows, _ in batches.episodes)
+    for *_, metrics in rounds:
+        assert metrics["robot0/steps"] == 3
+        assert metrics["robot0/intervention_rate"] == metrics["training/intervention_rate"] == 1 / 3
     assert [r.successes for r in ui.robots] == [0, 2]
     assert [metrics["updates"] for *_, metrics in rounds] == [2, 2]
 
@@ -545,12 +591,10 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
                          transitions=[dict(round=round_id, slot=slot, index=i)
                                       for i in range(length)])
                     for slot, length in enumerate((count // 2, count - count // 2))]
-        for episode in episodes:
-            batches.on_episode_start()
-            for transition in episode["transitions"]:
-                batches.insert_transition(transition)
-            batches.on_episode_done(episode["success"])
-        batches.replay_buffer.rng = jax.random.PRNGKey(total + 100)
+        for slot, (buffer, episode) in enumerate(zip(batches.replay_buffers, episodes)):
+            buffer.insert_episode(episode)
+            buffer.rng = jax.random.PRNGKey(total + 100 + slot)
+        batches.robot_rng.permutation(total)
         batches.offline_replay_buffer.rng = jax.random.PRNGKey(total + 200)
         state = dict(round=round_id, steps=total, episodes=2 * round_id,
                      combine_rng=np.asarray(jax.random.PRNGKey(total + 300)).tolist())
@@ -581,9 +625,11 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     assert agent.version == 3
     assert state == checkpoint_state
     assert len(restored_batches.episodes) == 6
-    assert len(restored_batches.replay_buffer) == 3 + 25
-    assert all(row["round"] <= 3 for row in restored_batches.replay_buffer[3:])
-    np.testing.assert_array_equal(restored_batches.replay_buffer.rng, state["replay_rng"])
+    assert [len(b) for b in restored_batches.replay_buffers] == [3 + 12, 3 + 13]
+    for slot, buffer in enumerate(restored_batches.replay_buffers):
+        assert all(row["round"] <= 3 and row["slot"] == slot for row in buffer[3:])
+        np.testing.assert_array_equal(buffer.rng, state["replay_rngs"][slot])
+    assert restored_batches.robot_rng.bit_generator.state == state["robot_rng"]
     np.testing.assert_array_equal(restored_batches.offline_replay_buffer.rng, state["offline_rng"])
 
     # Replace the uncheckpointed round, continue fixed step thresholds, save the final tail.
@@ -594,7 +640,8 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     assert saved == [8, 25, 35, 37]
     final_batches = Batches(events)
     _, final_state = restore_round(manager, agent, final_batches, records, restore_model)
-    assert (final_state["round"], final_state["steps"], len(final_batches.replay_buffer)) == (6, 37, 40)
+    assert (final_state["round"], final_state["steps"]) == (6, 37)
+    assert sum(map(len, final_batches.replay_buffers)) == 6 + 37
     assert [len(rows) for rows, _ in final_batches.episodes[6:8]] == [2, 2]
 
 
@@ -676,7 +723,7 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
     def make_buffer(**kwargs):
         buffer = Buffer()
         buffer.dataset_dict = dict(state=np.zeros((1, 2)), actions=np.zeros((1, 2, 2)))
-        buffer.get_iterator = lambda **kwargs: iter(())
+        buffer.insert_dataset = buffer.extend
         buffer.convert_to_critic_format = lambda example: (np.zeros((1, 2, 2, 3)),
                                                            example["state"], example["actions"])
         return buffer

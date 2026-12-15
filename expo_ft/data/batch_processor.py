@@ -1,5 +1,6 @@
 """BatchProcessor: fetches and mixes training batches from replay buffers."""
 import jax
+import numpy as np
 
 from expo_ft.agents import restore_replay_buffer
 from expo_ft.data.replay_buffer import PiReplayBuffer
@@ -16,8 +17,8 @@ class BatchProcessor:
     """
     def __init__(
         self,
-        replay_buffer: PiReplayBuffer,
-        offline_replay_buffer: PiReplayBuffer,
+        replay_buffer: PiReplayBuffer | list[PiReplayBuffer],
+        offline_replay_buffer: PiReplayBuffer | None,
         data_sharding,
         batch_size: int,
         utd_ratio: int,
@@ -26,6 +27,12 @@ class BatchProcessor:
         use_dagger_hil_sampling: bool,  # True for RTCLearner: actor batch from HIL chunks only
         dataset=None,
     ):
+        # The round driver seeds each robot before constructing the processor.
+        self.replay_buffers = replay_buffer if isinstance(replay_buffer, list) else None
+        if self.replay_buffers is not None:
+            replay_buffer = self.replay_buffers[0]
+            self.robot_rng = np.random.default_rng(replay_buffer._seed)
+            self._robot_batches = {}
         if dataset is not None:
             # offline_ratio=0: seed demos into the online replay buffer only.
             if offline_ratio == 0 or use_dagger_hil_sampling:
@@ -43,16 +50,17 @@ class BatchProcessor:
         self.use_dagger_hil_sampling = use_dagger_hil_sampling
 
         replay_batch_multiplier = 1.0 if use_dagger_hil_sampling else (1 - offline_ratio)
-        self.replay_iterator = replay_buffer.get_iterator(
-            sample_args={
-                "batch_size": int(batch_size * utd_ratio * replay_batch_multiplier),
-            },
-            data_sharding=data_sharding,
-        )
+        online_size = int(batch_size * utd_ratio * replay_batch_multiplier)
+        if self.replay_buffers is not None:
+            self.replay_iterator = self._online_batches(online_size)
+        else:
+            self.replay_iterator = replay_buffer.get_iterator(
+                sample_args={"batch_size": online_size}, data_sharding=data_sharding)
 
         self.offline_iterator = None
         if offline_ratio > 0 and not use_dagger_hil_sampling:
             self.offline_iterator = offline_replay_buffer.get_iterator(
+                queue_size=1 if self.replay_buffers is not None else 3,
                 sample_args={
                     "batch_size": int(batch_size * utd_ratio * offline_ratio),
                 },
@@ -95,6 +103,9 @@ class BatchProcessor:
         if self.use_dagger_hil_sampling or self.offline_ratio == 0:
             batch = next(self.replay_iterator)
             new_rng = combine_rng
+        elif self.replay_buffers is not None and self.offline_ratio == 1:
+            batch = next(self.offline_iterator)
+            new_rng = combine_rng
         else:
             online_batch = next(self.replay_iterator)
             offline_batch = next(self.offline_iterator)
@@ -120,7 +131,37 @@ class BatchProcessor:
 
         return batch, actor_batch, new_rng
 
+    def _online_batches(self, batch_size):
+        # Sample on demand, after the current round has entered every buffer.
+        while True:
+            yield self._sample_robots(batch_size)
+
+    def _sample_robots(self, batch_size, *, success_only=False):
+        """Draw uniformly over eligible starts, but construct each window on its own robot."""
+        counts = np.array([b.num_eligible(success_only=success_only) for b in self.replay_buffers])
+        if not counts.sum() or not batch_size:
+            if success_only:
+                return None
+            raise ValueError("No eligible robot replay samples available")
+        allocation = self.robot_rng.multinomial(batch_size, counts / counts.sum())
+        if batch_size not in self._robot_batches:
+            self._robot_batches[batch_size] = self.replay_buffer.allocate_sample_batch(batch_size)
+        batch = self._robot_batches[batch_size]
+        start = 0
+        for buffer, n in zip(self.replay_buffers, allocation):
+            if n:
+                end = start + int(n)
+                buffer.sample_jax(int(n), success_only=success_only,
+                                  out={key: value[start:end] for key, value in batch.items()})
+                start = end
+
+        # Advanced indexing also detaches this batch from the reusable host storage.
+        order = self.robot_rng.permutation(batch_size)
+        return self.replay_buffer._convert_to_openpi_format({k: v[order] for k, v in batch.items()})
+
     def _sample_buffer(self, buffer, batch_size, **sample_kwargs):
+        if self.replay_buffers is not None and buffer is self.replay_buffer:
+            return self._sample_robots(batch_size, **sample_kwargs)
         raw = buffer.sample_jax(batch_size, **sample_kwargs)
         if raw is None:
             return None

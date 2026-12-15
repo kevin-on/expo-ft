@@ -22,9 +22,10 @@ def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, 
     action_type = "policy"
     last_dispatch = None
     first_dispatch = reported_at = None
-    reported_steps = 0
+    control_steps = reported_steps = 0
     while not stopped.is_set():
-        if not plan and action_type != "human":
+        polling = action_type == "human"
+        if not plan and not polling:
             # Pi05 preprocessing mutates its input; replay keeps the raw observation.
             plan.extend(sample_actions(deepcopy(observation))[:replan_steps])
         # RPC and inference time are part of the control period.
@@ -34,36 +35,50 @@ def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, 
                 return
         if stopped.is_set():
             return
-        command = plan.popleft() if plan else np.zeros_like(action)
+        command = np.zeros_like(action) if polling else plan.popleft()
         last_dispatch = time.monotonic()
         if first_dispatch is None:
             first_dispatch = reported_at = last_dispatch
         elif last_dispatch - reported_at >= 1:
-            hz = (len(transitions) - reported_steps) / (last_dispatch - reported_at)
+            hz = (control_steps - reported_steps) / (last_dispatch - reported_at)
             logging.info("Robot %d: %.1f Hz (target %.1f)", robot_id, hz, control_hz)
-            reported_at, reported_steps = last_dispatch, len(transitions)
+            reported_at, reported_steps = last_dispatch, control_steps
         action, action_type = env.step(command)
+        control_steps += 1
         if action_type == "human":
+            is_hil = True
             plan.clear()
+        elif action_type == "policy":
+            is_hil = False
+        else:
+            raise ValueError(f"Unsupported action type: {action_type}")
+        handoff = polling and not is_hil
         next_observation = env.get_observation()
         if progress is not None:
-            progress.record_step(time.monotonic(), action_type == "human")
+            progress.record_step(time.monotonic(), is_hil, handoff=handoff)
         next_observation = model_inputs(next_observation)
         done, success, reward, mask = env.get_info_for_step()
-        transitions.append(dict(
-            observations=observation, actions=action, rewards=reward,
-            masks=mask, dones=done, is_hil=action_type == "human",
-        ))
+        if handoff:
+            # The release poll has no policy action. Keep its outcome on the last human action.
+            previous = transitions[-1]
+            previous["rewards"] = previous["rewards"] + reward
+            if done:
+                previous.update(dones=True, masks=mask)
+        else:
+            transitions.append(dict(
+                observations=observation, actions=action, rewards=reward,
+                masks=mask, dones=done, is_hil=is_hil,
+            ))
         observation = next_observation
         if stopped.is_set():
             return
         if done:
             elapsed = last_dispatch - first_dispatch
-            hz = (len(transitions) - 1) / elapsed if elapsed > 0 else None
+            hz = (control_steps - 1) / elapsed if elapsed > 0 else None
             logging.info("Robot %d episode: %s Hz (target %.1f)",
                          robot_id, f"{hz:.1f}" if hz is not None else "—", control_hz)
-            return dict(transitions=transitions, success=bool(success), rollout_hz=hz)
-        if max_steps is not None and len(transitions) >= max_steps:
+            return dict(transitions=transitions, control_steps=control_steps, success=bool(success), rollout_hz=hz)
+        if max_steps is not None and control_steps >= max_steps:
             raise RuntimeError(f"Robot {robot_id} did not terminate at max_steps={max_steps}")
 
 

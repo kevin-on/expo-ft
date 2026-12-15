@@ -1,4 +1,4 @@
-"""Original replay/processor integration with real CPU JAX, without VLA assets.
+"""Single and per-robot replay integration with real CPU JAX, without VLA assets.
 
 OpenPI input transforms and eager learner imports are bypassed only in child
 processes; running this alongside other tests cannot replace their modules.
@@ -28,12 +28,16 @@ class MultiRobotReplayTest(unittest.TestCase):
     def test_next_prompt_matches_sampling_observation(self):
         self.run_case("test_next_prompt_matches_sampling_observation")
 
+    def test_robot_batches_follow_eligible_starts(self):
+        self.run_case("test_robot_batches_follow_eligible_starts")
+
     def test_mixed_batches_resume_from_saved_rngs(self):
         self.run_case("test_mixed_batches_resume_from_saved_rngs")
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
     import types
+    from tempfile import TemporaryDirectory
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -56,6 +60,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
 
     sys.modules["expo_ft.agents"].restore_replay_buffer = restore_replay_buffer
     from expo_ft.data.batch_processor import BatchProcessor
+    from train_multi_robot import restore_round, save_round
 
     def input_transform(data):
         cameras = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
@@ -65,7 +70,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
                     tokenized_prompt=np.asarray(data["state"], dtype=int),
                     tokenized_prompt_mask=np.array([True, data["state"][1] % 2 == 0]))
 
-    def make_processor(replan_steps=2, delay=0):
+    def make_buffer(replan_steps=2, delay=0, seed=7):
         config = SimpleNamespace(
             data=SimpleNamespace(create=lambda *_: None), assets_dirs=None,
             model=SimpleNamespace(action_dim=2, action_horizon=4, max_token_len=2),
@@ -74,8 +79,21 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
                           return_value=(input_transform, lambda value: value)):
             buffer = PiReplayBuffer(np.zeros(2), 32, config, resize_size=2,
                                     replan_steps=replan_steps, delay=delay, discount=0.5)
-        buffer.seed(7)
+        buffer.seed(seed)
+        return buffer
+
+    def make_processor(replan_steps=2, delay=0):
+        buffer = make_buffer(replan_steps, delay)
         return BatchProcessor(buffer, buffer, None, 4, 1, 0, False, False)
+
+    def episode(robot, length, success):
+        rows = []
+        for i in range(length):
+            state = np.array([robot, i], np.float32)
+            done = i == length - 1
+            rows.append(dict(observations={"state": state}, actions=state,
+                             rewards=float(done and success), masks=float(not done), dones=done))
+        return dict(transitions=rows, success=success)
 
     def append_episode(processor, robot, rewards, success=False, hil=(), terminal_mask=0):
         processor.on_episode_start()
@@ -159,49 +177,55 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
                         np.testing.assert_array_equal(inputs["tokenized_prompt_mask"], expected_mask)
                         self.assertTrue(np.any(inputs["tokenized_prompt"] != batch["tokenized_prompt"]))
 
+        def test_robot_batches_follow_eligible_starts(self):
+            buffers = [make_buffer(seed=7), make_buffer(seed=8)]
+            buffers[0].insert_episode(episode(0, 4, False))
+            buffers[1].insert_episode(episode(1, 20, True))
+            batches = BatchProcessor(buffers, None, None, 32, 16, 0, True, False)
+            critic, actor, _ = batches.next_batch(jax.random.PRNGKey(107))
+
+            # Excluding two tail rows per robot leaves 2 and 18 starts.
+            expected = np.random.default_rng(7).multinomial(512, [.1, .9])
+            robots = np.asarray(critic["state"])[:, 0]
+            np.testing.assert_array_equal(np.bincount(robots.astype(int)), expected)
+            np.testing.assert_array_equal(critic["next_state"][:, 0], robots)
+            np.testing.assert_array_equal(critic["next_tokenized_prompt"], critic["next_state"])
+            self.assertTrue(np.all(np.asarray(critic["actions"])[:, :, 0] == robots[:, None]))
+            np.testing.assert_array_equal(actor["state"][:, 0], np.ones(32))
+
         def test_mixed_batches_resume_from_saved_rngs(self):
-            demos = [dict(observations={"state": np.array([9, index], np.float32)},
-                          actions=np.array([9, index], np.float32), rewards=float(index == 5),
-                          masks=float(index != 5), dones=index == 5)
-                     for index in range(6)]
+            def rebuild(ratio):
+                buffers = [make_buffer(seed=7), make_buffer(seed=8)]
+                offline = None
+                if ratio:
+                    offline = make_buffer()
+                    offline.insert_dataset(episode(9, 6, True)["transitions"])
+                return BatchProcessor(buffers, offline, None, 16, 2, ratio, True, False)
 
-            def rebuild():
-                replay = make_processor().replay_buffer
-                offline = make_processor().replay_buffer
-                processor = BatchProcessor(replay, offline, None, 16, 2, .5, True, False, demos)
-                processor.replay_iterator = replay.get_iterator(queue_size=1, sample_args={"batch_size": 16})
-                processor.offline_iterator = offline.get_iterator(queue_size=1, sample_args={"batch_size": 16})
-                append_episode(processor, 1, [0] * 5)
-                append_episode(processor, 2, [0] * 5 + [1], success=True)
-                return processor
+            args = SimpleNamespace(max_steps=11, checkpoint_interval=0)
+            manager = SimpleNamespace(all_steps=lambda: [11], wait_until_finished=lambda: None)
+            agent = SimpleNamespace(cache_infer_params=lambda: None)
+            episodes = [episode(0, 5, False), episode(1, 6, True)]
+            for ratio in (0, .5, 1):
+                with self.subTest(ratio=ratio), TemporaryDirectory() as directory:
+                    batches = rebuild(ratio)
+                    for buffer, rollout in zip(batches.replay_buffers, episodes):
+                        buffer.insert_episode(rollout)
+                    _, _, rng = batches.next_batch(jax.random.PRNGKey(107))
+                    state = dict(round=1, steps=11, episodes=2, combine_rng=np.asarray(rng).tolist())
+                    save_round(args, manager, agent, batches, episodes, state, Path(directory), lambda *a: None)
+                    expected = batches.next_batch(rng)
 
-            uninterrupted = rebuild()
-            combine_rng = jax.random.PRNGKey(107)
-            for _ in range(2):
-                _, _, combine_rng = uninterrupted.next_batch(combine_rng)
-            # A new completed episode must be visible to the very next batch.
-            append_episode(uninterrupted, 3, [0] * 7 + [1], success=True)
-            saved_rngs = [np.asarray(buffer.rng).tolist() for buffer in
-                          (uninterrupted.replay_buffer, uninterrupted.offline_replay_buffer)]
-            saved_combine_rng = np.asarray(combine_rng).tolist()
-            expected = uninterrupted.next_batch(combine_rng)
-
-            restored = rebuild()
-            append_episode(restored, 3, [0] * 7 + [1], success=True)
-            for buffer, rng in zip((restored.replay_buffer, restored.offline_replay_buffer), saved_rngs):
-                buffer.rng = jax.device_put(np.asarray(rng, dtype=np.uint32))
-            actual = restored.next_batch(np.asarray(saved_combine_rng, dtype=np.uint32))
-            self.assertEqual(jax.tree.structure(actual), jax.tree.structure(expected))
-            for actual_leaf, expected_leaf in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
-                np.testing.assert_array_equal(actual_leaf, expected_leaf)
-            np.testing.assert_array_equal(restored.replay_buffer.rng, uninterrupted.replay_buffer.rng)
-            np.testing.assert_array_equal(restored.offline_replay_buffer.rng,
-                                          uninterrupted.offline_replay_buffer.rng)
-            critic, actor, _ = actual
-            self.assertEqual(np.count_nonzero(np.asarray(critic["state"])[:, 0] == 9), 16)
-            self.assertTrue(np.any(np.asarray(critic["state"])[:, 0] == 3))
-            self.assertEqual(np.count_nonzero(np.asarray(actor["state"])[:, 0] == 9), 8)
-            self.assertTrue(np.asarray(actor["is_success"]).all())
+                    resumed = rebuild(ratio)
+                    _, saved = restore_round(manager, agent, resumed, Path(directory), lambda m, a, step: a)
+                    actual = resumed.next_batch(np.asarray(saved["combine_rng"], np.uint32))
+                    self.assertEqual(jax.tree.structure(actual), jax.tree.structure(expected))
+                    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+                        np.testing.assert_array_equal(x, y)
+                    critic, actor, _ = actual
+                    self.assertEqual(np.count_nonzero(np.asarray(critic["state"])[:, 0] == 9), 32 * ratio)
+                    self.assertEqual(np.count_nonzero(np.asarray(actor["state"])[:, 0] == 9), 16 * ratio)
+                    self.assertTrue(np.asarray(actor["is_success"]).all())
 
     unittest.main(argv=[sys.argv[0], f"ReplayCases.{sys.argv[2]}"], verbosity=2)
 elif __name__ == "__main__":

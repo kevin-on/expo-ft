@@ -343,6 +343,11 @@ class PiReplayBuffer(Dataset):
         self._insert_index = (self._insert_index + 1) % self._capacity
         self._size = min(self._size + 1, self._capacity)
     
+    def insert_episode(self, episode):
+        """Insert one completed rollout with its known success label."""
+        for transition in episode["transitions"]:
+            self.insert(dict(transition, is_success=episode["success"]))
+
     def insert_dataset(self, dataset):
         """Load offline demos; mark as HIL/success so they enter actor sampling pools."""
         for transition in dataset:
@@ -423,9 +428,32 @@ class PiReplayBuffer(Dataset):
             episode_ends.append(dataset_len)
         return episode_starts, episode_ends
     
-    def _gather(self, role: str, arr: np.ndarray, indices: np.ndarray) -> np.ndarray:
+    def num_eligible(self, *, success_only=False):
+        end = max(0, len(self) - self._replan_steps)
+        return np.count_nonzero(self.dataset_dict["is_success"][:end]) if success_only else end
+
+    def allocate_sample_batch(self, batch_size):
+        """Allocate one host batch shared by all robot slices."""
+        def allocate(array):
+            return np.empty((batch_size, *array.shape[1:]), dtype=array.dtype)
+
+        data = self.dataset_dict
+        batch = {key: allocate(array) for key, array in data.items()}
+        next_keys = [k for st in self._gather_storage for k in (st, st + "_mask")]
+        for key in [*next_keys, "state", "tokenized_prompt", "tokenized_prompt_mask"]:
+            batch["next_" + key] = allocate(data[key])
+            batch["next_delayed_" + key] = batch["next_" + key] if self._delay == 0 else allocate(data[key])
+        batch["next_delayed_actions"] = allocate(data["actions"])
+        batch["valids"] = np.empty(batch_size, dtype=np.float32)
+        return batch
+
+    def _gather(self, role: str, arr: np.ndarray, indices: np.ndarray, out=None) -> np.ndarray:
         """Row gather through the reused staging arena (big tensors only)."""
         n = len(indices)
+        if out is not None:
+            if arr.ndim < 3 or n < _GATHER_MIN_ROWS:
+                return np.take(arr, indices, axis=0, out=out[role])
+            return _take_rows(arr, indices, out=out[role])
         if arr.ndim < 3 or n < _GATHER_MIN_ROWS:
             return arr[indices]
         key = (role, n, arr.shape[1:], arr.dtype)
@@ -436,20 +464,14 @@ class PiReplayBuffer(Dataset):
             self._stage[key] = out
         return _take_rows(arr, indices, out=out)
 
-    def sample_jax(self, batch_size: int, keys=None, data_sharding=None,
-                       hil_only: bool = False, success_only: bool = False):
+    def _sample_indices(self, batch_size, hil_only, success_only):
         n_step = self._replan_steps  # critic reward window: one executed chunk
         assert len(self) >= n_step, "Replay buffer size must be greater than the sample window"
         if not hasattr(self, "rng"):
             self.rng = jax.random.PRNGKey(self._seed or 42)
 
-        if keys is None:
-            skipped = {_critic_key_to_storage(c) for c in ALL_CAMERA_KEYS} - set(self._gather_storage)
-            skipped |= {k + "_mask" for k in skipped}
-            keys = [k for k in self.dataset_dict.keys() if k not in skipped]
-
         key, rng = jax.random.split(self.rng)
-        max_start = len(self) - n_step
+        max_start = self.num_eligible()
         if hil_only:
             eligible_indices = np.flatnonzero(self.dataset_dict["hil_chunk"][:max_start])
             if len(eligible_indices) == 0:
@@ -474,8 +496,23 @@ class PiReplayBuffer(Dataset):
                 key, (batch_size,), minval=0, maxval=max_start
             )
         self.rng = rng
+        return indices
 
-        jax_dataset_dict = {k: self._gather(k, self.dataset_dict[k], indices) for k in keys}
+    def sample_jax(self, batch_size: int, keys=None, data_sharding=None,
+                   hil_only: bool = False, success_only: bool = False, out=None):
+        """Sample JAX arrays or write into a slice of a shared host batch."""
+        indices = self._sample_indices(batch_size, hil_only, success_only)
+        if indices is None:
+            return None
+        if out is not None:
+            indices = np.asarray(indices, dtype=np.int64)
+        n_step = self._replan_steps
+        if keys is None:
+            skipped = {_critic_key_to_storage(c) for c in ALL_CAMERA_KEYS} - set(self._gather_storage)
+            skipped |= {k + "_mask" for k in skipped}
+            keys = [k for k in self.dataset_dict.keys() if k not in skipped]
+
+        jax_dataset_dict = {k: self._gather(k, self.dataset_dict[k], indices, out) for k in keys}
 
         next_indices = (indices + n_step) % self._capacity
         # Obs `delay` env-steps before next_state (env time t' - delay). Used by
@@ -485,7 +522,7 @@ class PiReplayBuffer(Dataset):
 
         _dd = self.dataset_dict
         img_keys = [k for st in self._gather_storage for k in (st, st + "_mask")]
-        nxt = {k: self._gather("next_" + k, _dd[k], next_indices) for k in img_keys}
+        nxt = {k: self._gather("next_" + k, _dd[k], next_indices, out) for k in img_keys}
         next_st = _dd["state"][next_indices]
 
         if self._delay == 0:
@@ -494,7 +531,7 @@ class PiReplayBuffer(Dataset):
             nd = nxt
             nd_st = next_st
         else:
-            nd = {k: self._gather("nd_" + k, _dd[k], next_delayed_indices) for k in img_keys}
+            nd = {k: self._gather("next_delayed_" + k, _dd[k], next_delayed_indices, out) for k in img_keys}
             nd_st = _dd["state"][next_delayed_indices]
 
         jax_dataset_dict.update(
@@ -543,6 +580,12 @@ class PiReplayBuffer(Dataset):
                 _idx = (indices - j) % self._capacity
                 _cross |= np.asarray(self.dataset_dict["dones"][_idx]) > 0.5
             jax_dataset_dict["valids"] = jax_dataset_dict["valids"] * (1.0 - _cross.astype(np.float32))
+
+        if out is not None:
+            # Images already occupy their destination. Copy the derived n-step fields.
+            for key, value in jax_dataset_dict.items():
+                out[key][...] = value
+            return out
 
         def to_jax_array(x):
             """Recursively convert numpy arrays to JAX arrays, handling nested dicts."""

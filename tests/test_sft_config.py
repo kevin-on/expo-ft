@@ -94,7 +94,8 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
     run = tmp_path / "online"
     train = SimpleNamespace(config=config, config_task=task, resume=False, num_robot=2, replan_steps=3,
                             num_updates=2, warmup_episodes=1, replay_capacity=200, batch_size=4, utd_ratio=1,
-                            offline_ratio=0, num_data=0, seed=42, dataset_path="demos")
+                            offline_ratio=0, num_data=0, seed=42, dataset_path=None,
+                            robot_dataset_path=["r0", "r1"])
     evaluate = SimpleNamespace(policy="expo", training_run=run, replan_steps=None)
     cameras = ("base_0_rgb", "left_wrist_0_rgb")
     settings = training_settings(train, run, cameras)
@@ -105,6 +106,9 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
     train.resume = True
     assert training_settings(train, run, cameras) == settings
     assert evaluation_config(evaluate, task)[1] == 3
+    for change in (dict(robot_dataset_path=["r1", "r0"]), dict(num_data=10), dict(replay_capacity=400)):
+        with pytest.raises(ValueError, match="same model, task, replay"):
+            training_settings(SimpleNamespace(**(vars(train) | change)), run, cameras)
 
     def expect_rejection():
         with pytest.raises(ValueError, match="SFT config or normalization"):
@@ -113,6 +117,9 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
             evaluation_config(evaluate, task)
 
     path = run / "settings.json"
+    path.write_text(json.dumps({k: v for k, v in settings.items() if k != "replay_layout"}))
+    with pytest.raises(ValueError, match="same model, task, replay"):
+        training_settings(train, run, cameras)
     path.write_text(json.dumps({k: v for k, v in settings.items() if k != "sft"}))
     expect_rejection()
     path.write_text(json.dumps(settings))

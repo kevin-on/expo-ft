@@ -25,7 +25,7 @@ class Robot:
         if self.status == "RUNNING":
             return live_hz(self.step_times)
 
-    def record_step(self, now, is_hil):
+    def record_step(self, now, is_hil, *, handoff):
         self.step_times.append(now)
         self.steps += 1
 

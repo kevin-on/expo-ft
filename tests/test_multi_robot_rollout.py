@@ -79,9 +79,9 @@ class MultiRobotRolloutTest(unittest.TestCase):
     def test_executed_action_outcome_pairing_and_human_handoff(self):
         env = ScriptedEnv([[
             step(100, "human", reward=1),
-            step(200, "human", reward=2),
+            step(0, "human", reward=2),
             step(0, reward=3),
-            step(300, reward=4),
+            step(0, reward=4),
             step(301, reward=5, done=True, success=True),
         ]])
         sampled = []
@@ -89,23 +89,25 @@ class MultiRobotRolloutTest(unittest.TestCase):
         def sample(obs):
             self.assertNotIn("robot_metadata", obs)
             sampled.append(obs["cartesian_position"].item())
-            start = 10 if len(sampled) == 1 else 30
+            start = 10 if len(sampled) == 1 else 0
             return np.array([[start], [start + 1], [start + 2]])
 
         episode = collect_round([env], sample, 2, 100000)[0]
         transitions = episode["transitions"]
         self.assertEqual(sampled, [0, 3])
-        self.assertEqual([command.item() for command in env.commands], [10, 0, 0, 30, 31])
+        self.assertEqual([command.item() for command in env.commands], [10, 0, 0, 0, 1])
+        self.assertEqual(episode["control_steps"], 5)
         self.assertEqual([t["observations"]["cartesian_position"].item() for t in transitions],
-                         [0, 1, 2, 3, 4])
-        self.assertEqual([t["actions"].item() for t in transitions], [100, 200, 0, 300, 301])
-        self.assertEqual([t["rewards"] for t in transitions], [1, 2, 3, 4, 5])
-        self.assertEqual([t["is_hil"] for t in transitions], [True, True, False, False, False])
-        self.assertEqual([t["dones"] for t in transitions], [False, False, False, False, True])
-        self.assertEqual([t["masks"] for t in transitions], [1, 1, 1, 1, 0])
+                         [0, 1, 3, 4])
+        # Keep the human and policy zeros on either side of the release poll.
+        self.assertEqual([t["actions"].item() for t in transitions], [100, 0, 0, 301])
+        self.assertEqual([t["rewards"] for t in transitions], [1, 5, 4, 5])
+        self.assertEqual([t["is_hil"] for t in transitions], [True, True, False, False])
+        self.assertEqual([t["dones"] for t in transitions], [False, False, False, True])
+        self.assertEqual([t["masks"] for t in transitions], [1, 1, 1, 0])
         self.assertTrue(episode["success"])
 
-    def test_terminal_zero_handoff_is_a_real_transition(self):
+    def test_terminal_handoff_finishes_the_last_human_transition(self):
         env = ScriptedEnv([[step(7, "human"), step(0, reward=1, done=True, success=True)]])
         samples = []
 
@@ -115,12 +117,14 @@ class MultiRobotRolloutTest(unittest.TestCase):
 
         episode = collect_round([env], sample, 2, 100000)[0]
         self.assertEqual(len(samples), 1)
-        self.assertEqual(len(episode["transitions"]), 2)
+        self.assertTrue(episode["success"])
+        self.assertEqual(episode["control_steps"], 2)
+        self.assertEqual(len(episode["transitions"]), 1)
         last = episode["transitions"][-1]
-        self.assertEqual(last["observations"]["cartesian_position"].item(), 1)
-        self.assertEqual(last["actions"].item(), 0)
+        self.assertEqual(last["observations"]["cartesian_position"].item(), 0)
+        self.assertEqual(last["actions"].item(), 7)
         self.assertEqual((last["rewards"], last["masks"], last["dones"], last["is_hil"]),
-                         (1, 0, True, False))
+                         (1, 0, True, True))
 
     def test_policy_preprocessing_cannot_mutate_replay_observations(self):
         env = ScriptedEnv([[step(10), step(11, done=True)]])
