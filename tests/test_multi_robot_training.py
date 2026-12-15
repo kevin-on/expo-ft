@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 import sys
 import threading
 import time
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 
 from expo_ft.env.contract import MODEL_KEYS
+from expo_ft.env.training_dashboard import TrainingDashboard, TrainingStopped
 import train_multi_robot as trainer
 from train_multi_robot import restore_round, save_round, training_rounds
 
@@ -62,6 +64,10 @@ class Agent:
         self.version = 0
         self.events = events
         self.inference = {"active": 0, "max_active": 0}
+
+    @property
+    def critic(self):
+        return SimpleNamespace(step=self.version)
 
     def replace(self, **changes):
         result = copy.copy(self)
@@ -132,6 +138,7 @@ def arguments(**overrides):
     return SimpleNamespace(**dict(
         max_steps=10, replan_steps=2, num_updates=2, warmup_episodes=0,
         batch_size=1, utd_ratio=7, config_task=SimpleNamespace(control_hz=100000),
+        rollout_dashboard=False, rollout_mode="auto",
     ) | overrides)
 
 
@@ -140,9 +147,9 @@ def initial_state():
                 combine_rng=np.asarray(jax.random.PRNGKey(29)).tolist())
 
 
-def run_rounds(args, agent, batches, envs, state=None):
+def run_rounds(args, agent, batches, envs, state=None, dashboard=None):
     with ThreadPoolExecutor(max_workers=len(envs)) as workers:
-        return list(training_rounds(args, agent, batches, envs, state or initial_state(), None, workers))
+        return list(training_rounds(args, agent, batches, envs, state or initial_state(), None, workers, dashboard))
 
 
 @pytest.mark.parametrize("num_robot", [1, 3])
@@ -342,6 +349,167 @@ def test_reset_overlaps_updates_but_initial_observation_waits_for_both():
     assert all(events.index(("reset_done", 2, slot)) < min(first_observations) for slot in range(2))
 
 
+def test_dashboard_drains_input_before_round_and_individual_ready():
+    ui = TrainingDashboard(2, 10, "manual")
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb"), os.fdopen(writer, "wb", buffering=0) as keys:
+        ui._fd = reader
+        keys.write(b"0 1rt")
+        ui.ready(1)
+        assert [r.status for r in ui.robots] == ["READY", "READY"]
+
+        ui.handle_key("r")
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            try:
+                # Both start keys arrive while robot0 is resetting. Only robot1 is READY.
+                start = worker.submit(ui.wait_for_start, 0, lambda: keys.write(b"01"))
+                with ui.condition:
+                    assert ui.condition.wait_for(lambda: ui.robots[1].status == "STARTING", timeout=2)
+                    assert ui.robots[0].status == "READY"
+                ui.handle_key("0")
+                assert start.result(timeout=2) is ui.robots[0]
+            finally:
+                ui.stop()
+
+
+def test_dashboard_skips_split_escape_sequences_and_stops_on_eof():
+    ui = TrainingDashboard(2, 10, "manual")
+    ui.ready(1)
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb"), ui.condition:
+        ui._fd = reader
+        with os.fdopen(writer, "wb", buffering=0) as keys:
+            for chunk in (b"\x1b[1~\x1b[1;9D\x1b[", b"1;5A\x1bO", b"1P\x1b[20",
+                          b"0~01 m rt q\x1b[201~"):
+                keys.write(chunk)
+                ui._read_pending()
+                assert [r.status for r in ui.robots] == ["READY", "READY"]
+                assert not ui.auto and not ui.stopped.is_set()
+            keys.write(b"1")
+            ui._read_pending()
+            assert [r.status for r in ui.robots] == ["READY", "STARTING"]
+        ui._read_pending()
+        assert ui.stopped.is_set()
+
+
+def test_training_dashboard_starts_independently_and_waits_for_the_round():
+    events = []
+    ui = TrainingDashboard(2, 10, "manual")
+    batches = Batches(events)
+    resetting, release, updated = threading.Event(), threading.Event(), threading.Event()
+
+    class Arm(Env):
+        def reset_only(self):
+            if self.slot == 1 and self.resets == 1:
+                resetting.set()
+                assert release.wait(5)
+            super().reset_only()
+
+        def step(self, action):
+            super().step(action)
+            return action, "human" if self.index == 1 else "policy"
+
+    class Learner(Agent):
+        def update(self, *args):
+            ui.handle_key(" ")
+            updated.set()
+            return super().update(*args)
+
+    def wait_for(statuses):
+        deadline = time.monotonic() + 5
+        while [r.status for r in ui.robots] != statuses:
+            assert time.monotonic() < deadline, ui.lines()
+            time.sleep(0.005)
+
+    envs = [Arm(i, 3, events) for i in range(2)]
+    with ThreadPoolExecutor(max_workers=1) as driver:
+        run = driver.submit(run_rounds, arguments(max_steps=12), Learner(events), batches, envs, dashboard=ui)
+        try:
+            wait_for(["READY", "READY"])
+            ui.handle_key("t")
+            assert resetting.wait(5)
+            ui.handle_key("1")
+            ui.handle_key("0")
+            wait_for(["DONE", "RESETTING"])
+            assert ui.robots[0].human == 1
+            assert not batches.episodes and not updated.is_set()
+            release.set()
+            wait_for(["DONE", "READY"])
+            assert not any(e[0] == "observe" and e[2] == 1 for e in events)
+            ui.handle_key("m")  # Auto starts robot1, then switch back for round two.
+            ui.handle_key("m")
+            assert updated.wait(5)
+            wait_for(["READY", "READY"])
+            assert all(r.steps == 0 and not r.step_times for r in ui.robots)
+            assert len(batches.episodes) == 2
+            ui.handle_key(" ")
+            rounds = run.result(timeout=5)
+        finally:
+            release.set()
+            ui.stop()
+    assert [env.resets for env in envs] == [2, 3]
+    assert [r.transitions for r in ui.robots] == [6, 6]
+    assert [r.successes for r in ui.robots] == [0, 2]
+    assert [metrics["updates"] for *_, metrics in rounds] == [2, 2]
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_dashboard_quit_or_reset_error_wakes_idle_and_blocked_workers(failure):
+    events = []
+    ui = TrainingDashboard(2, 10, "manual")
+    batches = Batches(events)
+    blocked = threading.Event()
+
+    class Arm(Env):
+        def start_episode(self):
+            blocked.set()
+            assert self.closed.wait(5)
+            raise OSError("closed")
+
+        def reset_only(self):
+            if self.resets:
+                raise RuntimeError("manual reset failed")
+            super().reset_only()
+
+    envs = [Arm(i, 2, events) for i in range(2)]
+    with ThreadPoolExecutor(max_workers=1) as driver:
+        run = driver.submit(run_rounds, arguments(), Agent(events), batches, envs, dashboard=ui)
+        try:
+            deadline = time.monotonic() + 5
+            while ui.robots[0].status != "READY":
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            ui.handle_key("0")
+            assert blocked.wait(5)
+            if failure:
+                ui.handle_key("t")
+                with pytest.raises(RuntimeError, match="manual reset failed"):
+                    run.result(timeout=5)
+            else:
+                ui.handle_key("q")
+                with pytest.raises(TrainingStopped):
+                    run.result(timeout=5)
+        finally:
+            ui.stop()
+    assert all(env.closed.is_set() for env in envs)
+    assert not batches.episodes and not batches.calls
+
+
+@pytest.mark.parametrize("warmup, updates, policy_step", [(10, 2, 0), (0, 0, 0), (1, 2, 4)])
+def test_dashboard_policy_step_survives_resume(tmp_path, warmup, updates, policy_step):
+    events = []
+    ui = TrainingDashboard(2, 10, "auto")
+    args = arguments(max_steps=4, warmup_episodes=warmup, num_updates=updates)
+    batches = Batches(events)
+    envs = [Env(i, 2, events) for i in range(2)]
+    (agent, episodes, state, _), = run_rounds(args, Agent(events), batches, envs, dashboard=ui)
+    manager = SimpleNamespace(all_steps=lambda: [4], wait_until_finished=lambda: None)
+    save_round(args, manager, agent, batches, episodes, state, tmp_path, lambda *_: None)
+    restored = TrainingDashboard(2, 10, "manual")
+    restore_round(manager, Agent(events), Batches(events), tmp_path, lambda *_, step: agent, restored)
+    assert restored.policy_step == ui.policy_step == policy_step
+
+
 def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     events = []
     checkpoints = tmp_path / "checkpoints"
@@ -405,7 +573,11 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     assert saved == [8, 25]  # Manual saves work with interval=0 and coalesce with interval saves.
 
     restored_batches = Batches(events)
-    agent, state = restore_round(manager, Agent(events), restored_batches, records, restore_model)
+    ui = TrainingDashboard(2, 10, "manual")
+    agent, state = restore_round(manager, Agent(events), restored_batches, records, restore_model, ui)
+    assert [(r.episodes, r.successes, r.last, r.transitions) for r in ui.robots] == [
+        (3, 0, "FAIL", 12), (3, 3, "SUCCESS", 13)]
+    assert (ui.round, ui.policy_step) == (3, 25)
     assert agent.version == 3
     assert state == checkpoint_state
     assert len(restored_batches.episodes) == 6

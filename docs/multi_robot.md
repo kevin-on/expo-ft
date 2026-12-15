@@ -181,8 +181,8 @@ Scheduling is explicit:
 - The iterator keeps no unconsumed sampled batches at round boundaries, so its
   saved RNG identifies the next sample on resume.
 
-The terminal reports each robot's measured control Hz roughly once per second
-and at episode end. It measures action-dispatch intervals, including inference,
+Logs report each robot's measured control Hz roughly once per second
+and at episode end. This rate uses action-dispatch intervals, including inference,
 observation and RPC time, excluding reset/update waits. A one-action episode has
 no measured interval. WandB receives episode Hz, round/update counts, per-slot
 success, episode lengths and human intervention rates.
@@ -199,6 +199,31 @@ bounded pending work and two FFmpeg threads; shutdown finishes outstanding saves
 If encoding falls behind, the next completed episode waits for the prior save
 instead of accumulating an unbounded queue. The video playback
 rate remains 30 FPS and is not the measured control Hz.
+
+### Interactive training
+
+Training starts automatically by default. Add `--rollout_dashboard --rollout_mode=manual`
+to the training command in an interactive terminal (`ssh -tt`, `srun --pty`).
+Use `--rollout_dashboard` alone for an automatic start with the same controls.
+Logs go to `<output_dir>/<run_name>/rollout.log` unless you set `--rollout_log`.
+
+- `0` / `1` start one READY slot. Space starts all READY slots. With one WS
+  connection use `0`, even if the connected profile is robot1.
+- `r` / `t` repeat reset for a READY slot in manual mode. A reset adds no
+  episode. Start and reset keys only apply to slots already READY when pressed.
+  Escape sequences and bracketed paste are ignored.
+- `m` toggles manual/auto. Auto starts waiting robots. Running episodes continue.
+- `q` or loss of terminal input stops training without requesting a checkpoint.
+  An incomplete round is dropped.
+  An RPC already executing on the workstation can still finish.
+
+Each robot runs once per round. A finished robot waits in DONE for its peers.
+The next round starts only after all resets, updates and saving finish.
+Live Hz uses up to ten recent step intervals, including human control and the
+wait for the next step. Counts include live online steps. Resume rebuilds
+per-robot totals and the last verdict through the restored checkpoint.
+`Policy` shows the aggregate transition count at the last online update.
+It stays at zero during warmup or with `--num_updates=0`, including after resume.
 
 ## Checkpoints and failures
 

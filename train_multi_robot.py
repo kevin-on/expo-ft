@@ -1,9 +1,11 @@
 """EXPO-FT on parallel robots: collect complete episodes, then update one learner."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import logging
 from pathlib import Path
 import pickle
+import sys
 import threading
 
 from absl import app, flags
@@ -11,7 +13,8 @@ from ml_collections import config_flags
 import numpy as np
 
 from expo_ft.env.contract import task_settings
-from expo_ft.env.rollout import collect_round
+from expo_ft.env.rollout import collect_round, wait_for_workers
+from expo_ft.env.training_dashboard import TrainingDashboard
 
 FLAGS = flags.FLAGS
 config_flags.DEFINE_config_file("config", "configs/model/multi_robot_pi_config.py", "EXPO-FT model config.", lock_config=False)
@@ -37,15 +40,23 @@ flags.DEFINE_integer("seed", 42, "Initial RNG seed.")
 flags.DEFINE_integer("fsdp_devices", 1, "FSDP devices within this single process.")
 flags.DEFINE_integer("checkpoint_interval", 10_000, "Save when a completed round crosses N total transitions, and at the end; zero saves only at the end.")
 flags.DEFINE_boolean("resume", False, "Resume the latest completed checkpoint in this run.")
+flags.DEFINE_boolean("rollout_dashboard", False, "Show interactive training controls in the terminal.")
+flags.DEFINE_enum("rollout_mode", "auto", ["auto", "manual"], "Initial rollout mode. Manual requires --rollout_dashboard.")
+flags.DEFINE_string("rollout_log", None, "Log file when using the dashboard (default: RUN_DIR/rollout.log).")
 
 
-def training_rounds(args, agent, batches, envs, state, replicated_sharding, reset_workers):
+def training_rounds(args, agent, batches, envs, state, replicated_sharding, reset_workers, dashboard=None):
     """Yield only at complete round boundaries; callers handle logs and persistence."""
     import jax
 
     infer_lock = threading.Lock()
     combine_rng = np.asarray(state["combine_rng"], dtype=np.uint32)
-    resets = [reset_workers.submit(env.reset_only) for env in envs] if state["steps"] < args.max_steps else []
+
+    def begin_resets():
+        if dashboard:
+            dashboard.check()
+            return [reset_workers.submit(dashboard.reset_for_round, i, env.reset_only) for i, env in enumerate(envs)]
+        return [reset_workers.submit(env.reset_only) for env in envs]
 
     def sample(observation):
         nonlocal agent
@@ -53,10 +64,12 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
             actions, agent, _ = agent.sample_actions(observation)
             return np.array(jax.device_get(actions), copy=True)
 
+    resets = begin_resets() if state["steps"] < args.max_steps else []
     while state["steps"] < args.max_steps:
-        for reset in as_completed(resets):
-            reset.result()
-        episodes = collect_round(envs, sample, args.replan_steps, args.config_task.control_hz)
+        wait_for_workers(resets, dashboard)
+        if dashboard:
+            dashboard.ready(state["round"] + 1)
+        episodes = collect_round(envs, sample, args.replan_steps, args.config_task.control_hz, dashboard)
         round_steps = sum(len(episode["transitions"]) for episode in episodes)
         for episode in episodes:
             batches.on_episode_start()
@@ -66,12 +79,15 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
 
         steps = state["steps"] + round_steps
         completed = state["episodes"] + len(episodes)
-        resets = [reset_workers.submit(env.reset_only) for env in envs] if steps < args.max_steps else []
+        resets = begin_resets() if steps < args.max_steps else []
         can_update = (completed >= args.warmup_episodes * len(envs) and steps >= args.batch_size
                       and len(batches.replay_buffer) > args.replan_steps)
         updates = args.num_updates if can_update else 0
         metrics = {"round": state["round"] + 1, "episodes": completed, "updates": updates}
-        for _ in range(updates):
+        for update in range(updates):
+            if dashboard:
+                dashboard.check()
+                dashboard.phase = f"Update {update + 1}/{updates}"
             for reset in resets:
                 if reset.done():
                     reset.result()
@@ -101,7 +117,13 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
                         "training/success_without_intervention": unassisted_successes / len(episodes)})
         state = dict(round=state["round"] + 1, steps=steps, episodes=completed,
                      combine_rng=np.asarray(combine_rng).tolist())
+        if dashboard:
+            if updates:
+                dashboard.policy_step = steps
+            dashboard.phase = "Saving round"
         yield agent, episodes, state, metrics
+        if dashboard:
+            dashboard.phase = "Waiting for resets"
 
 
 def save_round(args, manager, agent, batches, episodes, state, records_dir, save_checkpoint):
@@ -125,7 +147,7 @@ def save_round(args, manager, agent, batches, episodes, state, records_dir, save
             logging.info("Manual checkpoint saved at step %d in %s", state["steps"], save_request.parent)
 
 
-def restore_round(manager, agent, batches, records_dir, restore_checkpoint):
+def restore_round(manager, agent, batches, records_dir, restore_checkpoint, dashboard=None):
     """Restore the replay and counters associated with the latest model's transition count."""
     import jax
 
@@ -135,11 +157,17 @@ def restore_round(manager, agent, batches, records_dir, restore_checkpoint):
     for round_id in range(1, state["round"] + 1):
         with (records_dir / f"{round_id:08d}.pkl").open("rb") as stream:
             episodes = pickle.load(stream)
-        for episode in episodes:
+        for slot, episode in enumerate(episodes):
+            if dashboard:
+                dashboard.robots[slot].record_episode(episode)
             batches.on_episode_start()
             for transition in episode["transitions"]:
                 batches.insert_transition(transition)
             batches.on_episode_done(episode["success"])
+    if dashboard:
+        dashboard.round = state["round"]
+        # Warmup and collection-only checkpoints still have a transition count.
+        dashboard.policy_step = saved_step if int(agent.critic.step) > 0 else 0
     for name, buffer in (("replay_rng", batches.replay_buffer), ("offline_rng", batches.offline_replay_buffer)):
         if state.get(name) is not None:
             buffer.rng = jax.device_put(np.asarray(state[name], dtype=np.uint32))
@@ -163,6 +191,15 @@ def main(_):
 
     init_logging()
     args = FLAGS
+    dashboard = None
+    if args.rollout_dashboard:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise ValueError("Rollout dashboard requires an interactive terminal (ssh -tt, srun --pty)")
+        dashboard = TrainingDashboard(args.num_robot, args.config_task.auto_reset_steps, args.rollout_mode)
+    elif args.rollout_mode == "manual":
+        raise ValueError("Manual rollout requires --rollout_dashboard")
+    elif args.rollout_mode != "auto":
+        raise ValueError(f"Unsupported rollout mode: {args.rollout_mode}")
     if jax.process_count() != 1 or args.config.model_cls != "EXPOLearner":
         raise ValueError("This entrypoint supports single-process EXPO-FT only")
     if (min(args.num_robot, args.replan_steps, args.max_steps, args.replay_capacity,
@@ -246,7 +283,7 @@ def main(_):
                            task_description, args.config_task.edit_action_xyzg)
         state = dict(round=0, steps=0, episodes=0, combine_rng=np.asarray(jax.random.PRNGKey(args.seed + 100)).tolist())
         if resuming:
-            agent, state = restore_round(manager, agent, batches, records_dir, restore_checkpoint)
+            agent, state = restore_round(manager, agent, batches, records_dir, restore_checkpoint, dashboard)
         init_wandb(checkpoint_dir, resuming, args.project_name, args.run_name)
         wandb.config.update(settings, allow_val_change=resuming)
         for slot in range(args.num_robot):
@@ -257,12 +294,14 @@ def main(_):
                     expected_task_settings=task_settings(args.config_task)),
                 recover=False, lazy=True, timeout=args.rpc_timeout))
 
-        for agent, episodes, state, metrics in training_rounds(
-                args, agent, batches, envs, state, replicated_sharding, reset_workers):
-            save_round(args, manager, agent, batches, episodes, state, records_dir, save_checkpoint)
-            wandb.log(metrics, step=state["steps"])
-            logging.info("Round %d: %d total steps, %d episodes, %d updates", state["round"],
-                         state["steps"], state["episodes"], metrics["updates"])
+        session = dashboard.run(Path(args.rollout_log or run_dir / "rollout.log")) if dashboard else nullcontext()
+        with session:
+            for agent, episodes, state, metrics in training_rounds(
+                    args, agent, batches, envs, state, replicated_sharding, reset_workers, dashboard):
+                save_round(args, manager, agent, batches, episodes, state, records_dir, save_checkpoint)
+                wandb.log(metrics, step=state["steps"])
+                logging.info("Round %d: %d total steps, %d episodes, %d updates", state["round"],
+                             state["steps"], state["episodes"], metrics["updates"])
     finally:
         for env in envs:
             try:

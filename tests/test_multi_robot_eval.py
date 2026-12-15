@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import eval_multi_robot as evaluator
-from expo_ft.env import robot_eval, rollout
+from expo_ft.env import dashboard, robot_eval, rollout
 from expo_ft.env.contract import MODEL_KEYS, task_settings
 
 
@@ -149,7 +149,7 @@ def test_main_maps_selected_robot_ports_videos_and_episode_counts(monkeypatch, t
 def test_live_hz_uses_recent_step_completions_and_drops_during_stalls(monkeypatch):
     now = 0.0
     clock = SimpleNamespace(monotonic=lambda: now)
-    monkeypatch.setattr(robot_eval, "time", clock)
+    monkeypatch.setattr(dashboard, "time", clock)
     monkeypatch.setattr(rollout, "time", clock)
     env = Env(0, [([("policy", 0)] * 13, True)])
     env.reset_only()

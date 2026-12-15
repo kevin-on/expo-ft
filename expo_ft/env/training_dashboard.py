@@ -1,0 +1,235 @@
+"""Interactive controls for round-based online training."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+import curses
+import logging
+import os
+import select
+import sys
+import threading
+import time
+
+from expo_ft.env.dashboard import draw, live_hz
+
+
+class TrainingStopped(Exception):
+    """The dashboard stopped training without requesting a checkpoint."""
+
+
+class RobotProgress:
+    def __init__(self, lock):
+        self.lock = lock
+        self.episodes = self.successes = self.transitions = 0
+        self.last = "-"
+        self.status = "RESETTING"
+        self.step_times = deque(maxlen=11)
+        self.steps = self.human = 0
+        self.started = None
+        self.seconds = 0.0
+
+    def record_step(self, now, is_hil):
+        with self.lock:
+            self.step_times.append(now)
+            self.steps += 1
+            self.human += int(is_hil)
+            self.status = "HUMAN" if is_hil else "RUNNING"
+
+    def record_episode(self, episode):
+        self.episodes += 1
+        self.successes += int(episode["success"])
+        self.last = "SUCCESS" if episode["success"] else "FAIL"
+        self.transitions += len(episode["transitions"])
+
+
+class TrainingDashboard:
+    def __init__(self, num_robot, max_steps, mode):
+        if mode == "auto":
+            self.auto = True
+        elif mode == "manual":
+            self.auto = False
+        else:
+            raise ValueError(f"Unsupported rollout mode: {mode}")
+        self.condition = threading.Condition()
+        self.stopped = threading.Event()
+        self.robots = [RobotProgress(self.condition) for _ in range(num_robot)]
+        self.max_steps = max_steps
+        self.round = self.policy_step = 0
+        self.phase = "Initial reset"
+        self._fd = None
+        self._escape = b""
+        self._pasting = False
+
+    def stop(self):
+        with self.condition:
+            self.stopped.set()
+            self.condition.notify_all()
+
+    def check(self):
+        if self.stopped.is_set():
+            raise TrainingStopped
+
+    def reset_for_round(self, slot, reset):
+        robot = self.robots[slot]
+        with self.condition:
+            self.check()
+            robot.status = "RESETTING"
+        reset()
+        with self.condition:
+            robot.status = "WAITING"
+
+    def ready(self, round_id):
+        with self.condition:
+            self._read_pending()
+            self.check()
+            self.round = round_id
+            self.phase = "Rollout"
+            for robot in self.robots:
+                robot.steps = robot.human = 0
+                robot.seconds = 0.0
+                robot.step_times.clear()
+                robot.status = "STARTING" if self.auto else "READY"
+
+    def handle_key(self, key):
+        if key == "q":
+            self.stop()
+            return
+        with self.condition:
+            if key == "m":
+                self.auto = not self.auto
+            for i, robot in enumerate(self.robots):
+                if robot.status != "READY":
+                    continue
+                if self.auto or key in (" ", str(i)):
+                    robot.status = "STARTING"
+                elif i < 2 and key == "rt"[i]:
+                    robot.status = "RESETTING"
+            self.condition.notify_all()
+
+    def wait_for_start(self, slot, reset):
+        """Called by the robot's worker, which owns its socket until episode end."""
+        robot = self.robots[slot]
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: robot.status != "READY" or self.stopped.is_set())
+                self.check()
+                if robot.status == "STARTING":
+                    robot.started = time.monotonic()
+                    robot.status = "RUNNING"
+                    return robot
+                if robot.status != "RESETTING":
+                    raise RuntimeError(f"Unexpected status before rollout: {robot.status}")
+            reset()  # Never hold the UI lock during a physical reset.
+            with self.condition:
+                self._read_pending()
+                self.check()
+                robot.status = "STARTING" if self.auto else "READY"
+
+    def finish(self, slot, episode):
+        with self.condition:
+            robot = self.robots[slot]
+            robot.record_episode(episode)
+            robot.seconds = time.monotonic() - robot.started
+            robot.started = None
+            robot.status = "DONE"
+
+    def lines(self):
+        mode = "AUTO" if self.auto else "MANUAL"
+        lines = [f"Online FT   {mode}   Round {self.round}   Policy {self.policy_step}   {self.phase}",
+                 "0/1 start   Space start READY   r/t reset (manual)   m auto/manual   q quit"]
+        total = 0
+        for i, robot in enumerate(self.robots):
+            running = robot.started is not None
+            seconds = time.monotonic() - robot.started if running else robot.seconds
+            transitions = robot.transitions + (robot.steps if running else 0)
+            total += transitions
+            rate = robot.successes / robot.episodes if robot.episodes else 0
+            hz = live_hz(robot.step_times) if running else None
+            hz_text = f"{hz:.1f}" if hz is not None else "-"
+            lines.extend(["", f"robot{i}  {robot.status:<10}  success {robot.successes}/{robot.episodes} "
+                          f"({rate:.0%})  last {robot.last}  transitions {transitions:,}",
+                          f"        step {robot.steps}/{self.max_steps}  {hz_text} Hz  "
+                          f"human {robot.human}  {seconds:.1f}s"])
+        lines.extend(["", f"Total transitions: {total:,}"])
+        return lines
+
+    def _keys(self, data):
+        # CSI, SS3 and bracketed paste can span reads. Their digits aren't commands.
+        for byte in data:
+            if byte == 0x1b:
+                self._escape = b"\x1b"
+            elif self._escape:
+                self._escape += bytes([byte])
+                if self._escape in (b"\x1b[", b"\x1bO"):
+                    continue
+                if len(self._escape) > 2 and not 0x40 <= byte <= 0x7e:
+                    continue
+                if self._escape == b"\x1b[200~":
+                    self._pasting = True
+                elif self._escape == b"\x1b[201~":
+                    self._pasting = False
+                self._escape = b""
+            elif not self._pasting:
+                yield chr(byte).lower()
+
+    def _read_pending(self):
+        # Hold the condition through both the read and the READY transition.
+        # A peer that was already READY can still receive its own commands.
+        if self._fd is None:
+            return
+        while not self.stopped.is_set() and select.select([self._fd], [], [], 0)[0]:
+            try:
+                data = os.read(self._fd, 4096)
+            except OSError:
+                logging.exception("Training terminal read failed")
+                self.stop()
+                return
+            if not data:
+                logging.warning("Training terminal disconnected")
+                self.stop()
+                return
+            for key in self._keys(data):
+                self.handle_key(key)
+                if self.stopped.is_set():
+                    return
+
+    def _terminal(self, screen, started):
+        self._fd = sys.stdin.fileno()
+        started.set()
+        while not self.stopped.is_set():
+            with self.condition:
+                self._read_pending()
+                if self.stopped.is_set():
+                    return
+                lines = self.lines()
+            draw(screen, lines)
+            select.select([self._fd], [], [], 0.05)
+
+    @contextmanager
+    def run(self, log_path):
+        started = threading.Event()
+
+        def display():
+            try:
+                curses.wrapper(self._terminal, started)
+            finally:
+                self.stop()
+                started.set()
+
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        logger = logging.getLogger()
+        with closing(logging.FileHandler(log_path)) as handler, ThreadPoolExecutor(max_workers=1) as ui:
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            previous, logger.handlers = logger.handlers, [handler]
+            try:
+                terminal = ui.submit(display)
+                try:
+                    started.wait()
+                    yield
+                except TrainingStopped:
+                    logging.info("Training stopped by dashboard")
+                finally:
+                    self.stop()
+                    terminal.result()
+            finally:
+                logger.handlers = previous

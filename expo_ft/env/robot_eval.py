@@ -4,8 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
 import threading
-import time
 
+from expo_ft.env.dashboard import draw, live_hz
 from expo_ft.env.rollout import collect_episode
 
 
@@ -22,11 +22,12 @@ class Robot:
 
     @property
     def live_hz(self):
-        times = self.step_times.copy()  # The rollout worker can append during a redraw.
-        if self.status != "RUNNING" or len(times) < 2:
-            return None
-        elapsed = time.monotonic() - times[0]  # Include the wait for the next step.
-        return (len(times) - 1) / elapsed if elapsed > 0 else None
+        if self.status == "RUNNING":
+            return live_hz(self.step_times)
+
+    def record_step(self, now, is_hil):
+        self.step_times.append(now)
+        self.steps += 1
 
     def finish(self, num_episodes):
         """Apply one completed operation and report whether the results changed."""
@@ -152,11 +153,7 @@ def read_command(screen, robots, num_episodes, max_steps):
         hz_text = f"{hz:.1f}" if hz is not None else "-"
         lines.extend(["", f"robot{i}  {robot.status:<10}  episodes {n}/{num_episodes}  success {successes}/{n}  last {last}",
                       f"        step {robot.steps}/{max_steps}  {hz_text} Hz"])
-    screen.erase()
-    height, width = screen.getmaxyx()
-    for y, line in enumerate(lines[:height]):
-        screen.addnstr(y, 0, line, width - 1)
-    screen.refresh()
+    draw(screen, lines)
     screen.timeout(50)
     key = screen.getch()
     return chr(key).lower() if 0 <= key < 256 else None

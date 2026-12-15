@@ -1,6 +1,6 @@
 """Collect one complete episode per robot with a caller-owned policy."""
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
 import logging
 import threading
@@ -47,8 +47,7 @@ def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, 
             plan.clear()
         next_observation = env.get_observation()
         if progress is not None:
-            progress.step_times.append(time.monotonic())
-            progress.steps = len(transitions) + 1
+            progress.record_step(time.monotonic(), action_type == "human")
         next_observation = model_inputs(next_observation)
         done, success, reward, mask = env.get_info_for_step()
         transitions.append(dict(
@@ -68,7 +67,18 @@ def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, 
             raise RuntimeError(f"Robot {robot_id} did not terminate at max_steps={max_steps}")
 
 
-def collect_round(envs, sample_actions, replan_steps, control_hz, *, robot_ids=None):
+def wait_for_workers(futures, dashboard):
+    """Propagate the first failure or quit even when a worker is blocked in an RPC."""
+    pending = set(futures)
+    while pending:
+        done, pending = wait(pending, timeout=0.1 if dashboard else None, return_when=FIRST_COMPLETED)
+        for future in done:
+            future.result()
+        if dashboard:
+            dashboard.check()
+
+
+def collect_round(envs, sample_actions, replan_steps, control_hz, dashboard=None, *, robot_ids=None):
     """Return complete episodes in connection order; discard the round on failure.
 
     Each worker owns its environment and action plan. The caller must serialize
@@ -76,20 +86,27 @@ def collect_round(envs, sample_actions, replan_steps, control_hz, *, robot_ids=N
     and update only after this returns. robot_ids labels the control-rate logs;
     omitted labels default to connection order.
     """
-    stopped = threading.Event()
+    stopped = dashboard.stopped if dashboard else threading.Event()
+
+    def collect(i, env):
+        progress = dashboard.wait_for_start(i, env.reset_only) if dashboard else None
+        episode = collect_episode(env, sample_actions, replan_steps, control_hz,
+                                  robot_id=i if robot_ids is None else robot_ids[i],
+                                  stopped=stopped, progress=progress)
+        if dashboard and episode is not None:
+            dashboard.finish(i, episode)
+        return episode
 
     with ThreadPoolExecutor(max_workers=len(envs)) as workers:
         try:
-            episodes = [
-                workers.submit(collect_episode, env, sample_actions, replan_steps, control_hz,
-                               robot_id=i if robot_ids is None else robot_ids[i], stopped=stopped)
-                for i, env in enumerate(envs)
-            ]
-            for episode in as_completed(episodes):
-                episode.result()
+            episodes = [workers.submit(collect, i, env) for i, env in enumerate(envs)]
+            wait_for_workers(episodes, dashboard)
             return [episode.result() for episode in episodes]
         except BaseException:
-            stopped.set()
+            if dashboard:
+                dashboard.stop()
+            else:
+                stopped.set()
             # Close before joining: another worker may be blocked in accept/recv.
             for env in envs:
                 try:
