@@ -184,6 +184,7 @@ def test_physical_eye_keys_and_rgb_preserve_unmirrored_state(collect, selected_e
               for camera, eye, v in [("side", "left", 10), ("side", "right", 20),
                                     ("wrist", "left", 30), ("wrist", "right", 40)]}
     physical_state = np.arange(6, dtype=float)
+    env.observation_image = lambda raw, key: raw["image"][key][..., ::-1]
     env.transform_observation = lambda raw: {
         "exterior_image_1_left": raw["image"][env.side_camera_id][..., ::-1],
         "exterior_image_2_left": raw["image"][env.side_camera_id][..., ::-1],
@@ -228,7 +229,7 @@ def test_bounded_worker_freezes_and_orders_rows_and_omits_duplicate_video(collec
         recorder.submit(obs, action)
         assert started.wait(1)
         for value in (1, 2):
-            obs["image"][:] = value
+            obs["image"] = np.full_like(obs["image"], value)
             obs["state"][:] = value
             action["executed_action"][:] = value
             if value == 1:
@@ -245,7 +246,7 @@ def test_bounded_worker_freezes_and_orders_rows_and_omits_duplicate_video(collec
             finally:
                 release.set()
             future.result(timeout=2)
-        obs["image"][:] = 99
+        obs["image"] = np.full_like(obs["image"], 99)
         action["executed_action"][:] = 99
     finally:
         release.set()

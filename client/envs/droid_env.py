@@ -58,6 +58,9 @@ class DroidEnv(RobotEnv):
                     else:
                         views.setdefault(serial, []).append(eye)
             robot_kwargs["camera_views"] = views
+            robot_kwargs["image_processor"] = lambda image: process_image_for_obs(
+                image, bgr_to_rgb=True, image_size=image_size
+            )
         super().__init__(
             action_space=action_space,
             gripper_action_space=gripper_action_space,
@@ -192,10 +195,16 @@ class DroidEnv(RobotEnv):
         self.prev_obs = raw_obs
         return raw_obs
 
+    def observation_image(self, raw_obs, camera_id):
+        if "prepared_images" in raw_obs:
+            return raw_obs["prepared_images"][camera_id]
+        # Without a robot profile, keep the original on-demand conversion.
+        return process_image_for_obs(raw_obs["image"][camera_id], bgr_to_rgb=True, image_size=self.image_size)
+
     def transform_observation(self, raw_obs):
         # match the input of DroidDataset
-        side_img = process_image_for_obs(raw_obs["image"][self.side_camera_id], bgr_to_rgb=True, image_size=self.image_size)
-        wrist_img = process_image_for_obs(raw_obs["image"][self.wrist_camera_id], bgr_to_rgb=True, image_size=self.image_size)
+        side_img = self.observation_image(raw_obs, self.side_camera_id)
+        wrist_img = self.observation_image(raw_obs, self.wrist_camera_id)
         data_dict = {
             "exterior_image_1_left": side_img,
             "exterior_image_2_left": side_img,
@@ -227,7 +236,8 @@ class DroidEnv(RobotEnv):
             for view, camera_id in (("side", self.side_camera_id), ("wrist", self.wrist_camera_id),
                                     ("record", self.record_camera)):
                 if camera_id in raw_obs.get("image", {}):
-                    self._video_frames[view].append(np.array(raw_obs["image"][camera_id], copy=True))
+                    # DROID already copied this frame out of the reusable SDK buffer.
+                    self._video_frames[view].append(raw_obs["image"][camera_id])
         elif self.video_dir:
             frame = raw_frame_from_raw_obs(raw_obs, self.side_camera_id, self.wrist_camera_id)
             if frame is not None:

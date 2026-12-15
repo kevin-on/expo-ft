@@ -61,10 +61,11 @@ wrist left and robot1 side left / wrist right. Selected right images are stored
 under `*_right`, not relabeled as left. Camera selection is recorded in HDF5
 attributes. `exterior_image_2_left` remains a schema alias, not a third camera.
 
-A single bounded worker transforms images and writes paired HDF5 rows and MP4s
-in order. It applies backpressure instead of dropping samples; write failures
-abort collection. Background camera capture and post-reset freshness checks
-remain active. HDF5 images use the task's `image_size`; MP4s default to 320×180,
+With a robot profile, the same capture thread as in rollouts prepares RGB images
+for every requested eye. The same post-reset freshness checks apply. A single
+bounded worker writes paired HDF5 rows and MP4s in order. It waits for storage
+when the queue fills and aborts collection on write failure.
+HDF5 images use the task's `image_size`. MP4s default to 320×180,
 with `--video_save_width`, `--video_save_height`, and `--video-encoder-threads`
 available. MP4s are under `success/ID/recordings/MP4/`, one per saved physical
 view; the duplicate `exterior_image_2_left.mp4` is omitted. Playback is 30 FPS;

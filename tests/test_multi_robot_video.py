@@ -123,12 +123,16 @@ def test_delayed_encoder_owns_native_frames_across_reset_and_close(robot_env, mo
     monkeypatch.setattr(async_video, 'save_episode_video', save)
     try:
         env.get_observation()
+        assert env._video_frames["side"][0] is env.raw["image"]["side_right"]
+        assert env._video_frames["wrist"][0] is env.raw["image"]["wrist_left"]
         env._steps_since_reset = 1
         assert env.get_info_for_step()[0]
         assert started.wait(2)
         assert not any(env._video_frames.values())
-        env.raw['image']['side_right'][:] = 77
-        env.raw['image']['wrist_left'][:] = 99
+        env.raw["image"] = {
+            "side_right": np.full_like(env.raw["image"]["side_right"], 77),
+            "wrist_left": np.full_like(env.raw["image"]["wrist_left"], 99),
+        }
         env.reset(return_observation=False)
         env.get_observation()
         assert env._video_frames['wrist'][0][0, 0, 0] == 99

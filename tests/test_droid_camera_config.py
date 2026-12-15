@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -85,7 +86,8 @@ def cameras(monkeypatch, droid_source):
 
         def retrieve_image(self, frame, view, **_):
             self.retrieved.append(view)
-            frame.data = np.full((2, 3, 3), {"LEFT": 17, "RIGHT": 29, "SIDE_BY_SIDE": 41}[view], np.uint8)
+            value = {"LEFT": 17, "RIGHT": 29, "SIDE_BY_SIDE": 41}[view]
+            frame.data = np.full((2, 3, 3), [value, value + 1, value + 2], np.uint8)
 
         def retrieve_measure(self, *_args, **_kwargs):
             raise AssertionError("RGB-only profiles must not retrieve depth")
@@ -99,31 +101,46 @@ def cameras(monkeypatch, droid_source):
            FLIP_MODE=SimpleNamespace(OFF=0), DEPTH_MODE=SimpleNamespace(NONE="none"),
            ERROR_CODE=SimpleNamespace(SUCCESS=0), TIME_REFERENCE=SimpleNamespace(IMAGE=0),
            VIEW=SimpleNamespace(LEFT="LEFT", RIGHT="RIGHT", SIDE_BY_SIDE="SIDE_BY_SIDE"))
-    loaded = []
     for path in FILES:
         name = path[:-3].replace("/", ".")
         spec = importlib.util.spec_from_file_location(name, droid_source / path)
         actual = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, actual)
         spec.loader.exec_module(actual)
-        loaded.append(actual)
-    return loaded[0].ZedCamera, loaded[2].RobotEnv, Camera
+    spec = importlib.util.spec_from_file_location("test_droid_env", ROOT / "client/envs/droid_env.py")
+    env = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(env)
+    return env, Camera
 
 
 @pytest.mark.parametrize("robot", [0, 1])
 @pytest.mark.parametrize("both_eyes", [False, True])
-def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(cameras, robot, both_eyes):
-    _, RobotEnv, SDK = cameras
+def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(cameras, robot, both_eyes, monkeypatch):
+    module, SDK = cameras
     profile = json.loads((ROOT / f"configs/robots/robot-{robot}.json").read_text())
     views = dict((profile[key].rsplit("_", 1)[0], [profile[key].rsplit("_", 1)[1]])
                  for key in ("side_camera_id", "wrist_camera_id"))
     if both_eyes:
         views = {serial: ["left", "right"] for serial in views}
-    env = RobotEnv(camera_kwargs=profile["camera_kwargs"], camera_views=views,
-                   camera_serials=profile["camera_serials"], wrist_camera_serial=profile["wrist_camera_serial"],
-                   launch_controller=False)
-    observations, _ = env.read_cameras()
-    env.camera_reader.disable_cameras()
+    process = module.process_image_for_obs
+
+    def prepare(image, **kwargs):
+        assert threading.current_thread() is not threading.main_thread()
+        return process(image, **kwargs)
+
+    monkeypatch.setattr(module, "process_image_for_obs", prepare)
+    env = module.DroidEnv(**profile, image_size=(4, 6), read_all_camera_eyes=both_eyes, launch_controller=False)
+    env.get_state = lambda: (dict(cartesian_position=np.zeros(6), gripper_position=0.), {})
+    try:
+        observations = env.get_raw_observation()
+        prepared = observations["prepared_images"]
+        assert set(prepared) == set(observations["image"])
+        for _ in range(2):
+            obs = env.transform_observation(observations)
+            assert obs["exterior_image_1_left"] is prepared[profile["side_camera_id"]]
+            assert obs["wrist_image_left"] is prepared[profile["wrist_camera_id"]]
+    finally:
+        env.close()
     assert set(observations["image"]) == {serial + "_" + eye for serial, eyes in views.items() for eye in eyes}
     assert len(SDK.opened) == 2
     for camera in SDK.opened:
@@ -135,5 +152,8 @@ def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(came
         assert set(camera.retrieved) == {eye.upper() for eye in views[serial]}
         for eye in views[serial]:
             expected_pixel = {"left": 17, "right": 29}[eye]
-            np.testing.assert_array_equal(observations["image"][serial + "_" + eye], expected_pixel)
+            key = serial + "_" + eye
+            bgr = [expected_pixel, expected_pixel + 1, expected_pixel + 2]
+            np.testing.assert_array_equal(observations["image"][key], np.full((2, 3, 3), bgr, np.uint8))
+            np.testing.assert_array_equal(prepared[key], np.full((4, 6, 3), bgr[::-1], np.uint8))
     assert all(camera.closed for camera in SDK.opened)

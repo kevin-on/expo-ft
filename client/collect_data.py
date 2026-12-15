@@ -19,7 +19,6 @@ from droid.misc.time import time_ms
 
 from client.real_utils.config import apply_robot_config
 from client.real_utils.vertical_control import vertical_orientation, vertical_velocity_action
-from client.envs.utils import process_image_for_obs
 from droid.trajectory_utils.trajectory_writer import write_dict_to_hdf5
 
 FLAGS = flags.FLAGS
@@ -143,8 +142,7 @@ def collection_observation(env, raw_obs, save_right_images):
         for eye in eyes:
             saved_obs[f"{prefix}_{eye}"] = (
                 selected_image if eye == selected_eye else
-                process_image_for_obs(raw_obs["image"][f"{serial}_{eye}"],
-                                      bgr_to_rgb=True, image_size=env.image_size)
+                env.observation_image(raw_obs, f"{serial}_{eye}")
             )
     # Retain the model/schema alias; it is never a third physical camera.
     saved_obs["exterior_image_2_left"] = saved_obs.get(
@@ -154,7 +152,7 @@ def collection_observation(env, raw_obs, save_right_images):
 
 
 class CollectionRecorder:
-    """One ordered worker owns image transforms, HDF5 and MP4 for an episode."""
+    """One ordered worker writes paired HDF5 rows and MP4s for an episode."""
 
     def __init__(self, env, episode_dir, save_right_images,
                  video_size, max_pending=8, video_encoder_threads=2):
@@ -186,9 +184,10 @@ class CollectionRecorder:
             print("[recording] queue full; waiting for storage worker")
             self.pending[0].result()
             self.pending.popleft()
-        # Freeze this step before camera/controller buffers can be reused.
-        obs, action = deepcopy((obs, action))
-        self.pending.append(self.executor.submit(self._write, obs, action))
+        # DROID publishes new image arrays for each snapshot. Freeze mutable state and actions only.
+        obs = {key: value if key in ("image", "prepared_images") else deepcopy(value)
+               for key, value in obs.items()}
+        self.pending.append(self.executor.submit(self._write, obs, deepcopy(action)))
 
     def _write(self, obs, action):
         if self.error is not None:
@@ -377,7 +376,7 @@ def collect_trajectory(
                     env, episode_dir, save_right_images, video_size,
                     video_encoder_threads=video_encoder_threads,
                 )
-                print("start recording (async image transform + HDF5 + MP4)")
+                print("start recording (async HDF5 + MP4)")
 
             if recorder is not None and start_recording:
                 recorder.submit(obs, action_info)

@@ -60,8 +60,10 @@ The supplied profiles set `record_camera: null` to prevent task-level HQ camera
 settings from acquiring another robot's observation camera. Optional dedicated
 HQ recording is configured separately in the robot profile, as described there.
 
-Camera reads always use background capture, retaining one latest complete
-camera snapshot without a frame queue. DROID fixes the maximum frame age at
+The capture thread runs at up to the slowest active camera's configured FPS.
+With a robot profile, it converts each requested eye to RGB and resizes it to
+the task's image size. DROID publishes the native and prepared images together
+in one latest snapshot. DROID fixes the maximum frame age at
 250ms and the wait timeout at 10 seconds; there are no robot-profile buffer
 settings or enable/disable options. After physical reset, every camera's SDK
 frame timestamp must also be later than reset completion. Reads wait for a
@@ -69,8 +71,9 @@ fresh snapshot until the timeout; capture errors propagate.
 Freshness uses the SDK's `*_frame_received` timestamps in host epoch time,
 not buffer publication time or the heuristic `*_estimated_capture`. This checks
 SDK frame reception after reset, not the sensor's exposure time.
-Robot-state reads, preprocessing and episode-video collection stay in the
-observation path. Camera reconfiguration and closure wait for in-flight reads.
+Each observation reads the current robot state and reuses the prepared images.
+Episode videos retain the selected native frames without another copy.
+Camera reconfiguration and closure wait for in-flight reads.
 
 Check each profile's NUC address/port, serials, SpaceMouse path, bounds and reset
 pose against the actual setup. The supplied profiles share one NUC and use
