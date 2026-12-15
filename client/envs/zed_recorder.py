@@ -172,13 +172,16 @@ class ZedRecorder:
             "controller (in `lsusb -t`, each root hub line is one controller)."
         )
 
-    def start(self):
+    def start(self, output_path=None):
         if self._record.is_set():
             return
-        os.makedirs(self.video_dir, exist_ok=True)
+        if output_path is None:
+            os.makedirs(self.video_dir, exist_ok=True)
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            self._mp4_path = os.path.join(self.video_dir, f"record_{ts}_ep{self._ep_idx:06d}.mp4")
+        else:
+            self._mp4_path = str(output_path)
         self._ensure_thread()
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        self._mp4_path = os.path.join(self.video_dir, f"record_{ts}_ep{self._ep_idx:06d}.mp4")
         self._frames = 0
         self._first_frame.clear()
         self._writer_closed.clear()
@@ -277,6 +280,11 @@ class ZedRecorder:
                 f"ZedRecorder: no video saved at {self._mp4_path} ({self._frames} frames)"
             )
         logger.info("ZedRecorder: wrote %s (%d frames)", self._mp4_path, self._frames)
+
+    def stop_for_discard(self):
+        self.stop()
+        if self._mp4_path is not None and not self._writer_closed.wait(timeout=10.0):
+            raise RuntimeError("Eval recorder did not close before discard")
 
     def close(self):
         try:

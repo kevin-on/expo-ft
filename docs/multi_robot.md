@@ -239,9 +239,10 @@ profile-based session disconnects. In-flight physical RPCs cannot be recalled.
 
 ## Evaluation
 
-Run the same WS profile clients as above. The eval host selects ports with
-`client_port + robot_id`: `--robot_ids 0`, `--robot_ids 1`, or `--robot_ids 0 1`.
-Robot1 alone still connects to 8103 and is recorded as robot1.
+Use an interactive GPU terminal (`ssh -tt`). Select `--robot_ids 0`, `1` or `0 1`.
+Each robot connects to `client_port + robot_id`, so robot1 alone still uses 8103.
+The GPU warms up one shared model before opening the rollout ports. Inference
+is serialized. Each robot has its own RNG derived from the seed and robot ID.
 
 ```bash
 # SFT baseline: one base-policy sample, without EXPO critic/edit selection.
@@ -262,18 +263,38 @@ The training run's `settings.json` and referenced SFT recipe/normalization must
 remain accessible. The eval task must match the saved training task. Evaluation
 does not require demonstrations or replay, and performs no learning updates.
 
-`num_episodes` is per robot: 10 with two robots produces 20 episodes. Each round
-waits for all resets, then reuses the training rollout and HIL handling. There
-is no extra reset after the final round. Parameter dtypes follow the existing
-Pi05 loading path; inference and RNG access are serialized across robots.
+On WS, run the profile clients above in separate terminals. For pick, this
+shortcut opens both in separate tmux panes. Use `0` or `1` for a single client.
+Set `EXPO_EVAL_BASE_PORT` if the GPU uses a different `--client_port`.
 
-Use a new output directory for each evaluation. `settings.json` records the
-checkpoint, seed and robot/port mapping. After every complete round,
-`results.json` stores per-episode success, return, length, intervention and Hz,
-plus per-robot and overall summaries. A failed round leaves the previous
-results intact. The eval seed starts a fresh sampling RNG; robot request order
-can still vary. Videos use `videos/robotN` on the WS filesystem; disable them
-with `--no-save_video`.
+```bash
+EXPO_EVAL_HOST=GPU_HOST bash scripts/pick/run_eval_client.sh both
+```
+
+Connecting triggers a physical reset. Each robot waits in READY for a manual
+start, reads a fresh observation on start and resets after every episode.
+`--num_episodes` counts retained episodes per robot. Reaching the target leaves
+the robot in DONE until you discard its last episode or exit.
+
+- GPU dashboard, no Enter required. `0` / `1` start one READY robot. Space starts
+  all currently READY robots. `r` / `t` repeat reset on READY robot0 / robot1.
+- `D` / `F` discard robot0 / robot1. During rollout this stops further actions
+  and resets that robot. An RPC already sent can still finish. In READY or DONE
+  it deletes the last completed episode. Both remove the corresponding videos
+  and free the episode number for reuse.
+- Esc closes the session. The dashboard shows each robot's status, step count,
+  live Hz, success count and last verdict. Live Hz uses the last 10 completed
+  step intervals and drops while waiting for the next step.
+- WS keeps automatic detection and manual verdicts. Use `1` + Enter for success
+  or `2` + Enter for failure in that robot's terminal. SpaceMouse input is disabled.
+
+Use a fresh output directory. `settings.json` records the checkpoint, seed, ports
+and WS video root. `results.json` is replaced after each completed episode or
+deletion with per-episode success, return, length and Hz plus current summaries.
+Saved `rollout_hz` measures the mean action dispatch rate over the entire episode.
+WS writes `robotN/episode_0001/{side,wrist}.mp4` under `<output_dir>/videos`.
+Use `--client_video_dir /absolute/WS/path` for a separate filesystem or
+`--no-save_video` to disable recordings.
 
 ## Focused checks
 

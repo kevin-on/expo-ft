@@ -3,7 +3,7 @@
 Dials the learner/eval host (which listens) and serves environment operations over
 that connection — a direct app-owned socket (no SSH tunnel). We dial because the
 robot workstation can't accept inbound connections while the learner/eval host can.
-Supports operations: create_env, reset, reset_only, start_episode, step, get_observation, get_info_for_step, render.
+Supports operations: create_env, reset, reset_only, start_episode, discard_episode, step, get_observation, get_info_for_step, render.
 """
 
 import asyncio
@@ -114,6 +114,8 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                     _task_config = task_config
                     env_name = task_config.env_name
                     env_usage = request["env_usage"]
+                    if env_usage not in ("train", "eval"):
+                        raise ValueError(f"Unsupported env_usage: {env_usage}")
                     _env_create_counter += 1
                     env_id = f"{env_name}_{env_usage}_{_env_create_counter}"
                     
@@ -121,7 +123,11 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                     env_kwargs = dict(task_config)
                     env_kwargs["video_dir"] = request.get("video_dir") or ""
                     env_kwargs["env_usage"] = env_usage
+                    profile_eval = robot_profile and env_usage == "eval"
+                    if profile_eval and not env_kwargs["video_dir"]:
+                        env_kwargs["record_camera"] = None
                     env = task_config.env(**env_kwargs)
+                    env.profile_eval = profile_eval
                     _env_storage[env_id] = env
                     logger.info(f"Environment {env_id} created successfully")
                     
@@ -147,7 +153,7 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                         }
                     await websocket.send(packer.pack(response))
                     
-                elif operation in ("reset_only", "start_episode"):
+                elif operation in ("reset_only", "start_episode", "discard_episode"):
                     env_id = request["env_id"]
                     env = _env_storage.get(env_id)
                     if env is None:
@@ -155,11 +161,18 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                     elif operation == "reset_only":
                         env.reset(return_observation=False)
                         response = {"status": "success"}
-                    else:
+                    elif operation == "start_episode":
+                        if env.profile_eval:
+                            env.begin_eval_episode()
                         obs = env.get_observation()
                         if frame is not None:
                             obs = frame.observation(obs)
                         response = {"status": "success", "observation": obs}
+                    elif operation == "discard_episode":
+                        if not env.profile_eval:
+                            raise ValueError("Only profile evaluation supports discard")
+                        env.discard_eval_episode(request["episode"])
+                        response = {"status": "success"}
                     await websocket.send(packer.pack(response))
 
                 elif operation == "step":
@@ -182,7 +195,7 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                         action_type = "policy"
                         is_human = False
                         t_human0 = time.perf_counter()
-                        if _task_config is not None and _task_config.env_type == "droid":
+                        if not env.profile_eval and _task_config is not None and _task_config.env_type == "droid":
                             sm_action, is_human = _get_human_override_action(
                                 _task_config, include_gripper=robot_profile)
                             if is_human and sm_action is not None:

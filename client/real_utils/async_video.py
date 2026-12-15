@@ -12,21 +12,24 @@ class EpisodeVideoWriter:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="episode-video")
         self._pending = None
 
-    def submit(self, videos, video_dir, episode):
+    def submit(self, videos, video_dir, episode, *, episode_dir=False):
+        # Backpressure bounds completed episodes if encoding falls behind.
+        self.wait()
+        self._pending = self._executor.submit(self._save, videos, video_dir, episode, episode_dir)
+
+    def wait(self):
         if self._pending is not None:
-            # Backpressure bounds completed episodes if encoding falls behind.
             self._pending.result()
-        self._pending = self._executor.submit(self._save, videos, video_dir, episode)
 
     @staticmethod
-    def _save(videos, video_dir, episode):
+    def _save(videos, video_dir, episode, episode_dir):
         for view, frames in videos.items():
             if not frames:
                 continue
             try:
                 for i, frame in enumerate(frames):
                     frames[i] = cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB if frame.shape[-1] == 4 else cv2.COLOR_BGR2RGB)
-                save_episode_video(frames, video_dir, episode, prefix=view)
+                save_episode_video(frames, video_dir, episode, prefix=view, episode_dir=episode_dir)
             except Exception:
                 logging.getLogger(__name__).exception("Video save failed: episode=%s view=%s", episode, view)
 

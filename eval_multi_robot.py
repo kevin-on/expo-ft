@@ -1,18 +1,19 @@
 """Evaluate SFT or a saved multi-robot EXPO run through the existing rollout clients."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import curses
 import dataclasses
 import json
 import logging
 from pathlib import Path
 import runpy
+import sys
 import threading
 
 from ml_collections import ConfigDict
 import numpy as np
 
 from expo_ft.env.contract import IMAGE_KEYS, task_settings
-from expo_ft.env.rollout import collect_round
+from expo_ft.env.robot_eval import evaluate
 
 
 def parse_args(argv=None):
@@ -31,8 +32,11 @@ def parse_args(argv=None):
     parser.add_argument("--replan_steps", type=int, help="SFT default 8; EXPO uses the saved training value.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fsdp_devices", type=int, default=1)
+    parser.add_argument("--client_video_dir", type=Path, help="Absolute video root on WS (default: OUTPUT_DIR/videos).")
     parser.add_argument("--save_video", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.client_video_dir is not None and not args.client_video_dir.is_absolute():
+        parser.error("client_video_dir must be an absolute path on the workstation")
     if len(set(args.robot_ids)) != len(args.robot_ids):
         parser.error("robot_ids must be unique")
     if min(args.num_episodes, args.fsdp_devices, args.rpc_timeout) <= 0:
@@ -51,8 +55,10 @@ def parse_args(argv=None):
 def evaluation_config(args, task):
     from configs.model import multi_robot_pi_config
 
-    if task.env_type != "droid" or task.control_hz <= 0:
-        raise ValueError("Evaluation requires a DROID task with positive control_hz")
+    if task.env_type != "droid" or min(task.control_hz, task.auto_reset_steps) <= 0:
+        raise ValueError("Evaluation requires a DROID task with positive control_hz and auto_reset_steps")
+    if (task.action_space, task.gripper_action_space) != ("cartesian_velocity", "velocity"):
+        raise ValueError("Evaluation requires Cartesian velocity and gripper velocity")
     if args.policy == "sft":
         config = multi_robot_pi_config.get_config()
         config.initial_sft_checkpoint = str(args.sft_checkpoint.expanduser().resolve())
@@ -90,6 +96,10 @@ def load_policy(args, config, task, replan_steps):
     if replan_steps > sft_config.model.action_horizon:
         raise ValueError("replan_steps exceeds the SFT action horizon")
     action_dim = sft_config.data.output_action_dim
+    image_size = task.get("image_size") or (resize, resize)
+    dummy = {key: np.full((*image_size, 3), 127, np.uint8) for key in IMAGE_KEYS}
+    dummy.update(cartesian_position=np.zeros(6), gripper_position=np.zeros(1),
+                 prompt=task.language_instruction)
 
     if args.policy == "sft":
         actor, state, _ = Pi05Agent.initialize(
@@ -100,14 +110,12 @@ def load_policy(args, config, task, replan_steps):
         )
         actor.action_dim = action_dim
         state = jax.device_put(dataclasses.replace(state, opt_state=()), actor.infer_sharding)
-        rng = jax.device_put(jax.random.PRNGKey(args.seed), actor.infer_sharding)
 
-        def sample(observation):
-            nonlocal rng
+        def sample(rng, observation):
             key, rng = jax.random.split(rng)
             inputs = actor.process_raw_inputs(observation, action_dim, resize)
             actions, _ = actor.sample_actions(inputs, state, key, train=False, num_samples=1)
-            return actor.process_transformed_outputs(actions)[0]
+            return actor.process_transformed_outputs(actions)[0], rng
 
         checkpoint = dict(path=str(args.sft_checkpoint.expanduser().resolve()))
     elif args.policy == "expo":
@@ -129,10 +137,7 @@ def load_policy(args, config, task, replan_steps):
             actor, state, target, kwargs, metadata = build_pi05(
                 config, args.seed, mesh, data_sharding, replicated, True, task.language_instruction)
             # Match training's padded state and critic image shapes using the saved transforms.
-            dummy = {key: np.full((resize, resize, 3), 127, np.uint8) for key in IMAGE_KEYS}
-            dummy.update(cartesian_position=np.zeros(6), gripper_position=np.zeros(1),
-                         prompt=task.language_instruction)
-            inputs = actor.process_raw_inputs(dummy, action_dim, resize)
+            inputs = actor.process_raw_inputs(dummy.copy(), action_dim, resize)
             cameras = tuple(task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
             observation = stack_critic_cameras(inputs["image"], cameras)[0]
             robot_state = inputs["state"][0]
@@ -143,103 +148,76 @@ def load_policy(args, config, task, replan_steps):
                                replicated, True, replan_steps, task.language_instruction,
                                task.edit_action_xyzg)
             agent = restore_checkpoint(manager, agent, step=step)
-            agent = agent.replace(rng=jax.random.PRNGKey(args.seed)).cache_infer_params()
+            agent = agent.cache_infer_params()
         finally:
             manager.close()
 
-        def sample(observation):
-            nonlocal agent
-            actions, agent, _ = agent.sample_actions(observation)
-            return actions
+        def sample(rng, observation):
+            actions, sampled_agent, _ = agent.replace(rng=rng).sample_actions(observation)
+            return actions, sampled_agent.rng
 
         checkpoint = dict(path=str(directory), step=step)
     else:
         raise ValueError(f"Unsupported policy: {args.policy}")
 
+    def checked_sample(rng, observation):
+        actions, rng = sample(rng, observation)
+        actions = np.array(jax.device_get(actions), copy=True)
+        if (actions.ndim != 2 or actions.shape[1] != 7 or actions.shape[0] < replan_steps
+                or not np.isfinite(actions).all()):
+            raise ValueError(f"Policy must return finite (T, 7) actions with T >= {replan_steps}; got {actions.shape}")
+        return actions, rng
+
+    # Compile the actual inference path and wait for its output before robots can start.
+    key = jax.device_put(jax.random.PRNGKey(args.seed), actor.infer_sharding)
+    checked_sample(key, dummy)
+    rngs = {robot_id: jax.random.fold_in(key, robot_id) for robot_id in args.robot_ids}
     lock = threading.Lock()
 
-    def locked_sample(observation):
+    def locked_sample(robot_id, observation):
         with lock:
-            return np.array(jax.device_get(sample(observation)), copy=True)
+            actions, rngs[robot_id] = checked_sample(rngs[robot_id], observation)
+            return actions
 
     return locked_sample, checkpoint
-
-
-def summarize(episodes):
-    return dict(
-        episodes=len(episodes),
-        success_rate=float(np.mean([ep["success"] for ep in episodes])),
-        mean_return=float(np.mean([ep["return"] for ep in episodes])),
-        mean_steps=float(np.mean([ep["steps"] for ep in episodes])),
-        had_intervention=float(np.mean([ep["had_intervention"] for ep in episodes])),
-        success_without_intervention=float(np.mean([ep["success_without_intervention"] for ep in episodes])),
-        intervention_rate=sum(ep["human_steps"] for ep in episodes) / sum(ep["steps"] for ep in episodes),
-    )
-
-
-def evaluate(envs, sample, robot_ids, num_episodes, replan_steps, control_hz, output_dir):
-    """Persist complete rounds only, keeping previous results if a later round fails."""
-    records = []
-    with ThreadPoolExecutor(max_workers=len(envs)) as reset_workers:
-        try:
-            for round_id in range(1, num_episodes + 1):
-                for reset in as_completed([reset_workers.submit(env.reset_only) for env in envs]):
-                    reset.result()
-                episodes = collect_round(envs, sample, replan_steps, control_hz, robot_ids=robot_ids)
-                for robot_id, episode in zip(robot_ids, episodes, strict=True):
-                    rows = episode["transitions"]
-                    human = sum(row["is_hil"] for row in rows)
-                    records.append(dict(robot_id=robot_id, episode=round_id,
-                        success=episode["success"], steps=len(rows),
-                        **{"return": float(sum(row["rewards"] for row in rows))},
-                        human_steps=human, had_intervention=bool(human),
-                        success_without_intervention=episode["success"] and not human,
-                        rollout_hz=episode["rollout_hz"]))
-                result = dict(episodes=records, overall=summarize(records), robots={
-                    f"robot{robot_id}": summarize([ep for ep in records if ep["robot_id"] == robot_id])
-                    for robot_id in robot_ids})
-                temporary = output_dir / "results.tmp"
-                temporary.write_text(json.dumps(result, indent=2) + "\n")
-                temporary.replace(output_dir / "results.json")
-                logging.info("Evaluation round %d/%d: %s", round_id, num_episodes, result["robots"])
-        finally:
-            for env in envs:
-                try:
-                    env.close()
-                except Exception:
-                    logging.exception("Could not close evaluation environment")
-    return result
 
 
 def main(argv=None):
     args = parse_args(argv)
     from expo_ft.env.env_client import EnvClientWrapper
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise SystemExit("Evaluation needs an interactive terminal (use ssh -tt).")
+    curses.set_escdelay(25)
     task = runpy.run_path(args.config_task)["get_config"]()
     config, replan_steps = evaluation_config(args, task)
     args.output_dir = args.output_dir.expanduser().resolve()
     args.output_dir.mkdir(parents=True, exist_ok=False)
+    logging.basicConfig(filename=args.output_dir / "eval.log", level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    video_root = args.client_video_dir or args.output_dir / "videos"
+    print("Loading checkpoint and warming up inference...", flush=True)
     sample, checkpoint = load_policy(args, config, task, replan_steps)
     settings = dict(policy=args.policy, checkpoint=checkpoint, seed=args.seed,
                     replan_steps=replan_steps, num_episodes=args.num_episodes,
+                    client_video_dir=str(video_root) if args.save_video else None,
                     task=task_settings(task), model=json.loads(config.to_json_best_effort()),
                     robot_ports={str(i): args.client_port + i for i in args.robot_ids})
     (args.output_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
-    envs = []
+    envs = {}
     try:
         for robot_id in args.robot_ids:
-            envs.append(EnvClientWrapper(host=args.client_host, port=args.client_port + robot_id,
+            envs[robot_id] = EnvClientWrapper(host=args.client_host, port=args.client_port + robot_id,
                 env_creation_request=dict(env_usage="eval", example_action=task.example_action,
                     expected_robot_id=robot_id,
                     expected_task_settings=task_settings(task),
-                    video_dir=str(args.output_dir / "videos" / f"robot{robot_id}") if args.save_video else ""),
-                recover=False, lazy=True, timeout=args.rpc_timeout))
-    except BaseException:
-        for env in envs:
+                    video_dir=str(video_root / f"robot{robot_id}") if args.save_video else ""),
+                recover=False, lazy=True, timeout=args.rpc_timeout)
+        curses.wrapper(evaluate, envs, sample, args.num_episodes, replan_steps,
+                       task.control_hz, task.auto_reset_steps, args.output_dir)
+    finally:
+        for env in envs.values():
             env.close()
-        raise
-    evaluate(envs, sample, args.robot_ids, args.num_episodes, replan_steps, task.control_hz, args.output_dir)
 
 
 if __name__ == "__main__":

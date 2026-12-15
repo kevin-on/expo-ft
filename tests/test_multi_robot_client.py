@@ -561,3 +561,21 @@ def test_deferred_reset_failure_is_not_retried(workstation, monkeypatch):
         assert len(FakeEnv.instances) == 1
         assert FakeEnv.instances[0].resets == 1
         assert env.client._server is None
+
+
+def test_profile_eval_disables_spacemouse_and_routes_discard(workstation, monkeypatch):
+    events = []
+    monkeypatch.setattr(FakeEnv, "begin_eval_episode", lambda self: events.append("start"), raising=False)
+    monkeypatch.setattr(FakeEnv, "discard_eval_episode", lambda self, n: events.append(n), raising=False)
+    monkeypatch.setattr(run_client, "_get_human_override_action",
+                        lambda *a, **kw: (np.ones(7), True))
+    with serve_workstation(dict(workstation, env_usage="eval")) as env:
+        env.reset_only()
+        env.start_episode()
+        executed, kind = env.step(np.zeros(7))
+        assert kind == "policy"
+        np.testing.assert_array_equal(executed, np.zeros(7))
+        env.get_observation()
+        assert env.get_info_for_step() == (False, False, 0, 1)
+        env.discard_episode(1)
+        assert events == ["start", 1]

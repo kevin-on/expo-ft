@@ -207,6 +207,9 @@ class EnvClient:
         self._last_info = None
         return self._call_operation("start_episode", {"env_id": env_id})["observation"]
 
+    def discard_episode(self, env_id: str, number: int):
+        self._call_operation("discard_episode", {"env_id": env_id, "episode": number})
+
     def step(self, env_id: str, action: np.ndarray) -> Tuple[np.ndarray, str]:
         """Step the environment. Returns (real_executed_action, action_type)."""
         response = self._call_operation("step", {"env_id": env_id, "action": action})
@@ -332,6 +335,9 @@ class EnvClientWrapper:
 
     def start_episode(self):
         return self._call("start_episode", lambda: self.client.start_episode(self.env_id))
+
+    def discard_episode(self, number):
+        self._call("discard_episode", lambda: self.client.discard_episode(self.env_id, number))
 
     def step(self, action):
         """Step the environment. Returns (real_executed_action, action_type)."""

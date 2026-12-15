@@ -3,6 +3,7 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
+import shutil
 import threading
 import time
 from types import SimpleNamespace
@@ -44,6 +45,7 @@ def robot_env(tmp_path):
             pass
 
     namespace = dict(RobotEnv=RobotEnv, np=np, cv2=cv2, logging=logging, time=time,
+                     Path=Path, shutil=shutil,
                      EpisodeVideoWriter=async_video.EpisodeVideoWriter,
                      process_image_for_obs=process_image_for_obs,
                      success_detector_manual=lambda: None,
@@ -247,3 +249,160 @@ def test_pick_environment_forwards_collection_manual_command(robot_env, monkeypa
 
     monkeypatch.setitem(type(robot_env).get_info_for_step.__globals__, "success_detector_manual", competing_reader)
     assert env.get_info_for_step(manual_override="success") == (True, True, 1.0, 0.0)
+
+
+def test_eval_discard_waits_for_completed_encoder_then_reuses_slot(robot_env, monkeypatch):
+    env = robot_env
+    started, release = threading.Event(), threading.Event()
+    written = []
+
+    def save(path, frames, **kwargs):
+        if Path(path).name == "side.mp4":
+            started.set()
+            assert release.wait(2)
+        Path(path).write_bytes(b"encoded")
+        written.append(Path(path).name)
+
+    monkeypatch.setattr(vis_utils.imageio, "mimwrite", save)
+    env.record_camera = "record_left"
+    env.raw["image"]["record_left"] = env.raw["image"]["wrist_left"].copy()
+    env.begin_eval_episode()
+    directory = Path(env.video_dir) / "episode_0001"
+    env.get_observation()
+    env.get_info_for_step(manual_override="success")
+    assert env._ep_count == 1
+    assert started.wait(2)
+    env.reset(return_observation=False)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            discarded = pool.submit(env.discard_eval_episode, 1)
+            with pytest.raises(TimeoutError):
+                discarded.result(timeout=0.05)
+            assert directory.exists()
+            release.set()
+            discarded.result(timeout=2)
+    finally:
+        release.set()
+    assert not directory.exists()
+    assert env._ep_count == 0
+    assert written == ["side.mp4", "wrist.mp4", "record.mp4"]
+    env.begin_eval_episode()
+    env.get_observation()
+    env.get_info_for_step(manual_override="success")
+    env._video_writer.wait()
+    assert sorted(path.name for path in directory.iterdir()) == ["record.mp4", "side.mp4", "wrist.mp4"]
+
+
+def test_eval_running_and_consecutive_completed_discards(robot_env, monkeypatch):
+    env = robot_env
+    monkeypatch.setattr(vis_utils.imageio, "mimwrite", lambda path, *args, **kwargs: Path(path).touch())
+    for _ in range(3):
+        env.begin_eval_episode()
+        env.get_observation()
+        env.get_info_for_step(manual_override="success")
+        env.reset(return_observation=False)
+    env.discard_eval_episode(3)
+    env.discard_eval_episode(2)
+    root = Path(env.video_dir)
+    assert sorted(path.name for path in root.iterdir()) == ["episode_0001"]
+    assert env._ep_count == 1
+    env.begin_eval_episode()
+    env.get_observation()
+    assert any(env._video_frames.values())
+    env.discard_eval_episode(2)
+    assert not any(env._video_frames.values())
+    assert not (root / "episode_0002").exists()
+    assert env._ep_count == 1
+    env.reset(return_observation=False)
+    env.discard_eval_episode(1)
+    assert env._ep_count == 0 and not list(root.iterdir())
+
+
+def test_eval_never_claims_or_discards_preexisting_episode_directory(robot_env):
+    env = robot_env
+    directory = Path(env.video_dir) / "episode_0001"
+    directory.mkdir()
+    unrelated = directory / "keep.txt"
+    unrelated.write_text("keep")
+    env.discard_eval_episode(1)  # start_episode may be skipped by an earlier stop.
+    with pytest.raises(FileExistsError):
+        env.begin_eval_episode()
+    env.discard_eval_episode(1)
+    assert unrelated.read_text() == "keep"
+    assert env._ep_count == 0
+
+
+def test_eval_video_apis_are_noops_without_video(robot_env):
+    env = type(robot_env)()
+    try:
+        env.begin_eval_episode()
+        env.discard_eval_episode(1)
+        assert env._eval_episode_dir is None and env._ep_count == 0
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_eval_dedicated_recorder_starts_on_step_and_stops_before_discard(robot_env, monkeypatch, closed):
+    path = Path(__file__).parents[1] / "client/envs/droid_env.py"
+    definition = next(node for node in ast.parse(path.read_text()).body
+                      if isinstance(node, ast.ClassDef) and node.name == "PickBlocksEnv")
+    namespace = {"DroidEnv": type(robot_env)}
+    exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), "exec"), namespace)
+    env = namespace["PickBlocksEnv"].__new__(namespace["PickBlocksEnv"])
+    env.__dict__.update(robot_env.__dict__)
+    recorder = SimpleNamespace(_mp4_path=None,
+                               _writer_closed=SimpleNamespace(wait=lambda timeout: closed),
+                               close=lambda: None)
+    events = []
+
+    def start(path):
+        recorder._mp4_path = str(path)
+        Path(path).write_bytes(b"recording")
+        events.append("start")
+
+    def stop():
+        assert Path(recorder._mp4_path).exists()
+        events.append("stop")
+
+    from client.envs.zed_recorder import ZedRecorder
+    recorder.start, recorder.stop = start, stop
+    recorder.stop_for_discard = lambda: ZedRecorder.stop_for_discard(recorder)
+    env._recorder = recorder
+    env._recording_pending = True  # Set by PickBlocksEnv._before_reset.
+    monkeypatch.setattr(type(robot_env), "step", lambda self, action: action)
+    env.begin_eval_episode()
+    assert events == []
+    env.step(None)
+    assert events == ["start"]
+    assert Path(recorder._mp4_path) == Path(env.video_dir) / "episode_0001" / "record.mp4"
+    if closed:
+        env.discard_eval_episode(1)
+        assert not Path(recorder._mp4_path).exists()
+    else:
+        with pytest.raises(RuntimeError, match="did not close"):
+            env.discard_eval_episode(1)
+        assert Path(recorder._mp4_path).exists()
+    assert events == ["start", "stop"]
+
+
+def test_zed_recorder_accepts_eval_filename_and_preserves_default(tmp_path):
+    from client.envs.zed_recorder import ZedRecorder
+
+    recorder = ZedRecorder.__new__(ZedRecorder)
+    recorder.video_dir = str(tmp_path)
+    recorder.start_timeout = 1
+    recorder._ep_idx = 0
+    recorder._record = threading.Event()
+    recorder._writer_closed = threading.Event()
+    recorder._first_frame = SimpleNamespace(clear=lambda: None, wait=lambda timeout: True)
+    recorder._ensure_thread = lambda: None
+    output = tmp_path / "episode_0001" / "record.mp4"
+    output.parent.mkdir()
+    recorder.start(output)
+    assert recorder._mp4_path == str(output)
+    recorder._record.clear()
+    recorder.start()
+    assert Path(recorder._mp4_path).parent == tmp_path
+    assert Path(recorder._mp4_path).name.startswith("record_")
+    assert Path(recorder._mp4_path).name.endswith("_ep000001.mp4")

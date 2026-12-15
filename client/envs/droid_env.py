@@ -1,5 +1,7 @@
 import time
 import logging
+from pathlib import Path
+import shutil
 
 import cv2
 import numpy as np
@@ -90,8 +92,32 @@ class DroidEnv(RobotEnv):
         self._raw_frame_buffer = []
         self._record_frame_buffer = []
         self._ep_count = 0
+        self._eval_episode_dir = None
         self._video_frames = {"side": [], "wrist": [], "record": []}
         self._video_writer = EpisodeVideoWriter() if "camera_serials" in kwargs and video_dir else None
+
+    def begin_eval_episode(self):
+        if not self.video_dir:
+            return
+        directory = Path(self.video_dir) / f"episode_{self._ep_count + 1:04d}"
+        directory.mkdir(parents=True)
+        self._eval_episode_dir = directory
+
+    def discard_eval_episode(self, number):
+        if not self.video_dir:
+            return
+        if number not in (self._ep_count, self._ep_count + 1) or number < 1:
+            raise ValueError(f"Can only discard the running or last eval episode: {number}")
+        directory = Path(self.video_dir) / f"episode_{number:04d}"
+        if number <= self._ep_count or directory == self._eval_episode_dir:
+            if getattr(self, "_recorder", None) is not None:
+                self._recorder.stop_for_discard()
+            if self._video_writer is not None:
+                self._video_writer.wait()
+            shutil.rmtree(directory)
+        self._video_frames = {"side": [], "wrist": [], "record": []}
+        self._eval_episode_dir = None
+        self._ep_count = number - 1
 
     def reset(self, *, return_observation=True):
         self._before_reset()
@@ -134,7 +160,11 @@ class DroidEnv(RobotEnv):
             if self._video_writer is not None and any(self._video_frames.values()):
                 videos = self._video_frames
                 self._video_frames = {"side": [], "wrist": [], "record": []}
-                self._video_writer.submit(videos, self.video_dir, self._ep_count)
+                if self._eval_episode_dir is not None:
+                    self._video_writer.submit(videos, self._eval_episode_dir, self._ep_count + 1,
+                                              episode_dir=True)
+                else:
+                    self._video_writer.submit(videos, self.video_dir, self._ep_count)
             if self.video_dir and self._raw_frame_buffer:
                 save_episode_video_to_disk(
                     self._raw_frame_buffer, self.video_dir, self._ep_count
@@ -365,7 +395,10 @@ class PickBlocksEnv(DroidEnv):
 
     def step(self, action):
         if self._recording_pending:
-            self._recorder.start()
+            if self._eval_episode_dir is not None:
+                self._recorder.start(self._eval_episode_dir / "record.mp4")
+            else:
+                self._recorder.start()
             self._recording_pending = False
         return super().step(action)
 
