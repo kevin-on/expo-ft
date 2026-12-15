@@ -1,6 +1,7 @@
 """Shared utilities for Pi robot training scripts."""
 
 import dataclasses
+import hashlib
 import logging
 import pathlib
 from typing import Any, Dict
@@ -146,6 +147,31 @@ def get_batch_info(batch: Dict[str, Any]) -> Dict[str, float]:
     }
 
 
+def _load_sft_checkpoint(checkpoint):
+    from openpi.training import checkpoint_config
+
+    if not checkpoint:
+        raise ValueError("Set initial_sft_checkpoint to a full SFT step directory")
+    root = pathlib.Path(checkpoint).expanduser().resolve()
+    config = checkpoint_config.load(root)
+    data = config.data
+    if not data.use_cartesian_state or data.output_action_dim != 7:
+        raise ValueError("Multi-robot EXPO requires Cartesian state and 7D velocity actions")
+    norm_path = root / "assets" / (data.assets.asset_id or data.repo_id) / "norm_stats.json"
+    if not (root / "params").is_dir() or not norm_path.is_file():
+        raise ValueError("SFT checkpoint must contain params/ and its declared normalization asset")
+    return root, config, norm_path
+
+
+def sft_settings(checkpoint):
+    """Record the verified SFT recipe before applying online overrides."""
+    from openpi.training import checkpoint_config
+
+    _, config, norm_path = _load_sft_checkpoint(checkpoint)
+    return dict(resolved=checkpoint_config.describe(config),
+                norm_sha256=hashlib.sha256(norm_path.read_bytes()).hexdigest())
+
+
 def build_pi05_config(config):
     """Extract pi05 settings from agent config and build the openpi train config.
 
@@ -156,22 +182,12 @@ def build_pi05_config(config):
     if "initial_sft_checkpoint" in agent_kwargs:
         from openpi.training import checkpoint_config, optimizer
 
-        checkpoint = agent_kwargs.pop("initial_sft_checkpoint")
-        if not checkpoint:
-            raise ValueError("Set initial_sft_checkpoint to a full SFT step directory")
-        root = pathlib.Path(checkpoint).expanduser().resolve()
-        pi05_train_config = checkpoint_config.with_assets(checkpoint_config.load(root), root)
-        data = pi05_train_config.data
-        if not data.use_cartesian_state or data.output_action_dim != 7:
-            raise ValueError("Multi-robot EXPO requires Cartesian state and 7D velocity actions")
-        asset_id = data.assets.asset_id or data.repo_id
-        if not (root / "params").is_dir() or not (root / "assets" / asset_id / "norm_stats.json").is_file():
-            raise ValueError("SFT checkpoint must contain params/ and its declared normalization asset")
+        root, sft_config, _ = _load_sft_checkpoint(agent_kwargs.pop("initial_sft_checkpoint"))
 
         # SFT owns the model and transforms; EXPO owns the online optimizer.
         learning_rate = agent_kwargs.pop("pi05_learning_rate")
         pi05_train_config = dataclasses.replace(
-            pi05_train_config,
+            checkpoint_config.with_assets(sft_config, root),
             weight_loader=FlexibleCheckpointWeightLoader(str(root / "params")),
             lr_schedule=optimizer.CosineDecaySchedule(
                 warmup_steps=0, peak_lr=learning_rate, decay_steps=100_000, decay_lr=learning_rate,
@@ -184,7 +200,7 @@ def build_pi05_config(config):
             ema_decay=None,
         )
         model_cls = agent_kwargs.pop("model_cls")
-        return agent_kwargs, pi05_train_config, data.model_image_resize, model_cls
+        return agent_kwargs, pi05_train_config, sft_config.data.model_image_resize, model_cls
 
     pi05_config_name = agent_kwargs.pop("pi05_config_name")
     pi05_resize_size = agent_kwargs.pop("pi05_resize_size")

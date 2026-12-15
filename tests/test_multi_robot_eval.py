@@ -281,20 +281,22 @@ def test_max_steps_stops_before_extra_command(monkeypatch, tmp_path):
     assert env.closed and len(env.commands) == 2
 
 
-def save_training_settings(path, task):
+def save_training_settings(path, task, monkeypatch):
+    sft = dict(resolved={"model": "test"}, norm_sha256="test")
+    monkeypatch.setitem(sys.modules, "expo_ft.utils.train_utils", SimpleNamespace(sft_settings=lambda _: sft))
     model = dict(model_cls="EXPOLearner", initial_sft_checkpoint="/saved/sft/10000",
                  N=13, n_edit_samples=7, edit_scale=0.125)
-    settings = dict(model=model, replan_steps=3,
+    settings = dict(model=model, sft=sft, replan_steps=3,
         task=dict(task_settings(task), edit_action_xyzg=task.edit_action_xyzg,
                   critic_camera_keys=list(task.get("critic_camera_keys", ("base_0_rgb", "left_wrist_0_rgb")))))
     (path / "settings.json").write_text(json.dumps(settings))
     return settings
 
 
-def test_expo_uses_saved_model_replan_and_task_contract(tmp_path):
+def test_expo_uses_saved_model_replan_and_task_contract(tmp_path, monkeypatch):
     task = task_config()
     task.critic_camera_keys = ["left_wrist_0_rgb"]
-    saved = save_training_settings(tmp_path, task)
+    saved = save_training_settings(tmp_path, task, monkeypatch)
     args = SimpleNamespace(policy="expo", training_run=tmp_path, replan_steps=None)
     config, replan_steps = evaluator.evaluation_config(args, task)
     assert config.to_dict() == saved["model"]
@@ -310,7 +312,7 @@ def test_expo_uses_saved_model_replan_and_task_contract(tmp_path):
 
 def test_expo_main_passes_saved_settings_to_loader_and_disables_video(monkeypatch, tmp_path):
     task = task_config()
-    saved = save_training_settings(tmp_path, task)
+    saved = save_training_settings(tmp_path, task, monkeypatch)
     env = Env(1, [([("policy", 1)], True)])
     requests, loaded = [], []
 

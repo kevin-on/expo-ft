@@ -249,10 +249,14 @@ and logs confirmation only after saving completes, then continues training.
 Manual saves do not shift the periodic transition thresholds.
 
 Repeat the training command with `--resume` and the same learning/model/task
-settings. The driver reads the latest checkpoint's step metadata, restores the
+settings. For runs initialized with `initial_sft_checkpoint`, `settings.json`
+records the resolved SFT config and the SHA-256 of the declared `norm_stats.json`.
+Resume and EXPO evaluation reject missing or mismatched records, including
+older runs that lack this information.
+
+The driver reads the latest checkpoint's step metadata, restores the
 model, replays complete episodes through its recorded round, and restores replay
-and batch-mixing RNGs. Records
-after the checkpoint are ignored and replaced by new rounds. Keep the same
+and batch-mixing RNGs. New rounds replace records after the checkpoint. Keep the same
 connection-to-robot assignment. `max_steps`, output location, connection address,
 RPC timeout and checkpoint cadence may change.
 

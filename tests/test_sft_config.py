@@ -1,7 +1,9 @@
 """Exercise saved SFT recipes and real checkpoint IO without constructing a model."""
 import dataclasses
+import hashlib
 import json
 import shutil
+from types import SimpleNamespace
 
 import jax.numpy as jnp
 import numpy as np
@@ -13,7 +15,10 @@ from openpi.shared import normalize
 from openpi.training import checkpoint_config, optimizer
 
 from configs.model import multi_robot_pi_config
+from configs.task import pick
+from eval_multi_robot import evaluation_config
 from expo_ft.utils.train_utils import build_pi05_config
+from train_multi_robot import training_settings
 
 
 @pytest.fixture
@@ -81,6 +86,48 @@ def test_online_optimizer_overrides_sft_recipe(sft_checkpoint):
     np.testing.assert_allclose(restored.lr_schedule.create()(jnp.array([0, 1, 100_000, 200_000])), 7e-5)
     assert restored.optimizer != source.optimizer
     assert restored.ema_decay is None and source.ema_decay == 0.99
+
+
+def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_path):
+    config, source, root, _ = sft_checkpoint
+    task = pick.get_config()
+    run = tmp_path / "online"
+    train = SimpleNamespace(config=config, config_task=task, resume=False, num_robot=2, replan_steps=3,
+                            num_updates=2, warmup_episodes=1, replay_capacity=200, batch_size=4, utd_ratio=1,
+                            offline_ratio=0, num_data=0, seed=42, dataset_path="demos")
+    evaluate = SimpleNamespace(policy="expo", training_run=run, replan_steps=None)
+    cameras = ("base_0_rgb", "left_wrist_0_rgb")
+    settings = training_settings(train, run, cameras)
+    norm = root / "assets/robot/norm_stats.json"
+    original = norm.read_bytes()
+    assert settings["sft"] == dict(resolved=checkpoint_config.describe(source),
+                                   norm_sha256=hashlib.sha256(original).hexdigest())
+    train.resume = True
+    assert training_settings(train, run, cameras) == settings
+    assert evaluation_config(evaluate, task)[1] == 3
+
+    def expect_rejection():
+        with pytest.raises(ValueError, match="SFT config or normalization"):
+            training_settings(train, run, cameras)
+        with pytest.raises(ValueError, match="SFT config or normalization"):
+            evaluation_config(evaluate, task)
+
+    path = run / "settings.json"
+    path.write_text(json.dumps({k: v for k, v in settings.items() if k != "sft"}))
+    expect_rejection()
+    path.write_text(json.dumps(settings))
+
+    stats = normalize.load(norm.parent)
+    stats["state"].mean[:] = 3
+    normalize.save(norm.parent, stats)
+    expect_rejection()
+    norm.write_bytes(original)
+    # Replace the recipe with another valid recipe at the same path.
+    recipe = root / "assets/config.json"
+    args = checkpoint_config.read_record(root)["config_args"]
+    args[args.index("--data.model-image-resize") + 1] = "128"
+    recipe.write_text(json.dumps(checkpoint_config.make_record(openpi_config.cli(args), args)))
+    expect_rejection()
 
 
 def test_default_online_optimizer_matches_previous_expo_preset(sft_checkpoint):

@@ -73,6 +73,11 @@ def evaluation_config(args, task):
         replan_steps = saved["replan_steps"]
         if args.replan_steps is not None and args.replan_steps != replan_steps:
             raise ValueError("EXPO evaluation must use the saved replan_steps")
+        if "initial_sft_checkpoint" in config:
+            from expo_ft.utils.train_utils import sft_settings
+
+            if saved.get("sft") != sft_settings(config.initial_sft_checkpoint):
+                raise ValueError("Missing or mismatched SFT config or normalization in settings.json")
     else:
         raise ValueError(f"Unsupported policy: {args.policy}")
     if config.model_cls != "EXPOLearner" or replan_steps <= 0:

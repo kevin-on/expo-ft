@@ -175,6 +175,30 @@ def restore_round(manager, agent, batches, records_dir, restore_checkpoint, dash
     return agent.cache_infer_params(), state
 
 
+def training_settings(args, run_dir, camera_keys):
+    settings = dict(model=json.loads(args.config.to_json_best_effort()),
+                    task=dict(task_settings(args.config_task), edit_action_xyzg=args.config_task.edit_action_xyzg,
+                              critic_camera_keys=list(camera_keys)))
+    settings.update({key: getattr(args, key) for key in (
+        "num_robot", "replan_steps", "num_updates", "warmup_episodes", "replay_capacity",
+        "batch_size", "utd_ratio", "offline_ratio", "num_data", "seed", "dataset_path")})
+    if "initial_sft_checkpoint" in args.config:
+        from expo_ft.utils.train_utils import sft_settings
+
+        settings["sft"] = sft_settings(args.config.initial_sft_checkpoint)
+    path = run_dir / "settings.json"
+    if args.resume:
+        saved = json.loads(path.read_text())
+        if saved.get("sft") != settings.get("sft"):
+            raise ValueError("Missing or mismatched SFT config or normalization in settings.json")
+        if saved != settings:
+            raise ValueError("Resume requires the same model, task, replay and learning settings")
+    else:
+        run_dir.mkdir(parents=True, exist_ok=False)
+        path.write_text(json.dumps(settings, indent=2) + "\n")
+    return settings
+
+
 def main(_):
     import jax
     import wandb
@@ -216,18 +240,8 @@ def main(_):
     if args.config_task.env_type != "droid":
         raise ValueError("This entrypoint supports the DROID task format")
     run_dir = Path(args.output_dir).resolve() / args.run_name
-    settings = dict(model=json.loads(args.config.to_json_best_effort()),
-                    task=dict(task_settings(args.config_task), edit_action_xyzg=args.config_task.edit_action_xyzg,
-                              critic_camera_keys=list(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))))
-    settings.update({key: getattr(args, key) for key in (
-        "num_robot", "replan_steps", "num_updates", "warmup_episodes", "replay_capacity",
-        "batch_size", "utd_ratio", "offline_ratio", "num_data", "seed", "dataset_path")})
-    if args.resume:
-        if json.loads((run_dir / "settings.json").read_text()) != settings:
-            raise ValueError("Resume requires the same model, task, replay and learning settings")
-    else:
-        run_dir.mkdir(parents=True, exist_ok=False)
-        (run_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    camera_keys = tuple(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
+    settings = training_settings(args, run_dir, camera_keys)
     records_dir = run_dir / "episodes"
     records_dir.mkdir(exist_ok=True)
     checkpoint_dir = run_dir / "checkpoints"
@@ -252,7 +266,6 @@ def main(_):
             raise ValueError("Require replan_steps <= model action horizon < replay_capacity")
         if args.replay_capacity <= args.config_task.auto_reset_steps:
             raise ValueError("Replay must hold more than one complete robot episode")
-        camera_keys = tuple(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
         rb_args = dict(config=args.config, example_action=example_action, capacity=args.replay_capacity,
                        task_description=task_description, replan_steps=args.replan_steps,
                        seed=args.seed, delay=0, critic_camera_keys=camera_keys)
