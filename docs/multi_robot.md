@@ -17,8 +17,9 @@ refreshed; parameter dtypes and compute precision are unchanged.
 
 ## Responsibility and data flow
 
-- WS owns hardware selection, camera eyes, bounds, reset joints, SpaceMouse and
-  physical/model coordinate transforms. Only WS reads `configs/robots/*.json`.
+- WS and NUC read the same `configs/robots/robot-N.json`. The NUC uses the RPC
+  port, arm IP and port, and gripper device and port. WS uses the RPC address,
+  cameras, bounds, reset joints, SpaceMouse and coordinate transforms.
 - Each rollout worker owns one environment, action plan and episode. It returns
   complete transitions with the **executed** action and its subsequent outcome.
   Human takeover discards that robot's plan. When control returns to the
@@ -94,27 +95,28 @@ incomplete round. Demonstration collection keeps its ordinary reset.
 
 ### Robot servers
 
-Check each profile's NUC address/port, serials, SpaceMouse path, bounds and reset
-pose against the actual setup. The supplied profiles share one NUC and use
-separate RPC, arm-controller and gripper-controller ports. On that NUC, use the
-same DROID checkout with its changes installed in the existing Polymetis Python
-environment. Set the local `droid/misc/parameters.py` `sudo_password` as required
-by the controller launchers. From the DROID root, start one server per terminal:
+Keep identical robot JSON files on the NUC and WS. Check the arm IP, ports,
+gripper device, camera serials, SpaceMouse path, bounds and reset joints for
+each robot. Use the companion DROID checkout on both hosts. The NUC needs
+[kevin-on/fairo `7258138`](https://github.com/kevin-on/fairo/tree/7258138e2460dae53d5a5ae204b4aa63f9d16f54/polymetis)
+for blocking resets with `return_log=False`. Set `sudo_password` locally in
+`droid/misc/parameters.py` for controller launch.
+
+From the DROID root in the Polymetis environment, run one command per terminal.
+Adjust the EXPO checkout path as needed.
 
 ```bash
-python scripts/server/run_server.py --zerorpc-port 4242 \
-  --robot-ip 172.16.0.2 --robot-port 50053 --gripper-port 50054 \
-  --gripper-comport /dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DA6UJOT5-if00-port0
+python scripts/server/run_server.py --robot-config ../expo-ft/configs/robots/robot-0.json \
+  --control-config config/control/experiment.json
 
-python scripts/server/run_server.py --zerorpc-port 4243 \
-  --robot-ip 172.16.0.3 --robot-port 50051 --gripper-port 50052 \
-  --gripper-comport /dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DA6UJXZ9-if00-port0
+python scripts/server/run_server.py --robot-config ../expo-ft/configs/robots/robot-1.json \
+  --control-config config/control/experiment.json
 ```
 
-These commands use the current Panda layout; verify IPs and gripper device paths
-on the NUC. Each server launches and stops only its own controllers. The launcher
-uses that server's Python environment, which must contain Polymetis and the
-DROID robot/IK dependencies.
+Both use the Panda hardware YAML and the same EXPO settings (15 Hz IK, 4 s
+maximum move time, gripper speed 0.05 and force 0.1). The task controls rollout Hz.
+Each server manages only its own controllers.
+
 From two terminals on the WS, using the client environment:
 
 ```bash

@@ -46,7 +46,7 @@ def pick_env():
     return make
 
 
-@pytest.mark.parametrize("robot,y,return_observation", [(0, -.14, False), (1, .14, True)])
+@pytest.mark.parametrize("robot,y,return_observation", [(0, -.126975, False), (1, .126975, True)])
 def test_pick_drops_once_at_physical_center_after_success(pick_env, robot, y, return_observation):
     env = pick_env(robot)
     rpc = env._robot
@@ -57,7 +57,7 @@ def test_pick_drops_once_at_physical_center_after_success(pick_env, robot, y, re
     ]
     rpc.update_joints.assert_called_once_with(env.reset_joints, velocity=False, blocking=True)
     target = rpc.update_pose.call_args
-    np.testing.assert_allclose(target.args[0], [.4525, y, .27, 3., .1, -.2])
+    np.testing.assert_allclose(target.args[0], [.46626, y, .27, 3., .1, -.2])
     assert target.kwargs == dict(velocity=False, blocking=True)
     rpc.update_gripper.assert_called_once_with(0, velocity=False, blocking=True)
     rpc.reset_mock()

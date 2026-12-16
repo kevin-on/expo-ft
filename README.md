@@ -156,7 +156,7 @@ Configure hardware before running the client. Multi-robot-v2 uses robot profiles
 **NUC**
 
 - `droid/misc/parameters.py`: `sudo_password` for controller launch and `robot_serial_number` for collection metadata.
-- Companion DROID `scripts/server/run_server.py`: set `--robot-ip` and `--robot-type` (`panda` or `fr3`). These override the old YAML/global settings for server IP and IK type. For multiple robots, also assign separate RPC/controller ports and gripper devices as shown in [multi-robot setup](docs/multi_robot.md#workstation-setup).
+- Use the companion DROID server with its pinned Polymetis fork. Supply `--control-config config/control/experiment.json` for EXPO. `--robot-type` selects the IK model and hardware YAML (`panda` by default, or `fr3`). For shared robot profiles see [robot servers](docs/multi_robot.md#robot-servers).
 
 ### Training Setup
 
@@ -264,7 +264,7 @@ After pretraining, finetune the policy with `EXPOLearner`. The server and client
 ```bash
 # On the NUC, from the DROID install root (for example client/droid
 # in this checkout, or the NUC's standalone DROID checkout).
-python scripts/server/run_server.py
+python scripts/server/run_server.py --control-config config/control/experiment.json
 ```
 
 **Start the client** (on the robot machine):
@@ -383,7 +383,7 @@ After RTC-SFT, finetune online with `RealTimeEXPOFTLearner`. The server and clie
 ```bash
 # On the NUC, from the DROID install root (for example client/droid
 # in this checkout, or the NUC's standalone DROID checkout).
-python scripts/server/run_server.py
+python scripts/server/run_server.py --control-config config/control/experiment.json
 ```
 
 **Start the client** (on the robot machine):
