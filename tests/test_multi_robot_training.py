@@ -432,6 +432,11 @@ def test_dashboard_skips_split_escape_sequences_and_stops_on_eof():
             keys.write(b"1")
             ui._read_pending()
             assert [r.status for r in ui.robots] == ["READY", "STARTING"]
+            for byte in "ㄹ".encode():
+                keys.write(bytes([byte]))
+                ui._read_pending()
+            assert [r.status for r in ui.robots] == ["READY", "DISCARDING"]
+            assert ui.wait_for_start(1, None).stopped.is_set()
         ui._read_pending()
         assert ui.stopped.is_set()
 
@@ -560,6 +565,70 @@ def test_joint_check_cancels_only_one_start_and_keeps_round_intact(mode, issue):
     assert len(rounds) == 1 and len(batches.episodes) == 2 and batches.calls == 2
 
 
+def test_discard_during_terminal_observation_retries_only_that_robot():
+    events = []
+    ui = TrainingDashboard(2, 10, "auto")
+    batches = Batches(events)
+    pending, release = threading.Event(), threading.Event()
+
+    class Arm(Env):
+        def step(self, action):
+            super().step(action)
+            return action, "human" if self.resets == 1 else "policy"
+
+        def get_observation(self):
+            if self.resets == 1 and self.index == self.length:
+                pending.set()
+                assert release.wait(5)
+            return super().get_observation()
+
+        def discard_episode(self, number):
+            events.append(("discard", number))
+
+        def reset_only(self):
+            result = super().reset_only()
+            if self.resets == 2:
+                return {"state": "blocked", "message": "reset mismatch"}
+            return result
+
+    def wait_for(status):
+        deadline = time.monotonic() + 5
+        while [r.status for r in ui.robots] != [status, "DONE"]:
+            assert time.monotonic() < deadline, ui.lines()
+            time.sleep(.005)
+
+    envs = [Arm(0, 2, events), Env(1, 2, events)]
+    state = initial_state() | dict(round=7, steps=30, episodes=14)
+    with ThreadPoolExecutor(1) as pool:
+        run = pool.submit(run_rounds, arguments(max_steps=34), Agent(events), batches, envs, state, ui)
+        try:
+            assert pending.wait(5)
+            wait_for("HUMAN")
+            ui.handle_key("F")  # DONE cannot be undone in training.
+            assert ui.auto
+            ui.handle_key("D")
+            assert not ui.auto and ui.robots[0].status == "DISCARDING"
+            release.set()
+            wait_for("BLOCKED")
+            assert events.index(("discard", 8)) < events.index(("reset", 2, 0))
+            ui.handle_key("ㄱ")
+            wait_for("READY")
+            assert ui.robots[0].steps == ui.robots[0].human == ui.robots[0].episodes == 0
+            assert not batches.episodes and not batches.calls
+            ui.handle_key("0")
+            [(agent, episodes, state, metrics)] = run.result(timeout=5)
+        finally:
+            release.set()
+            ui.stop()
+    assert [env.resets for env in envs] == [3, 1]
+    assert (state["round"], state["steps"], state["episodes"]) == (8, 34, 16)
+    assert [r.transitions for r in ui.robots] == [2, 2]
+    assert metrics["training/had_intervention"] == 0
+    assert {e[1] for e in events if e[0] == "sample"} == {0}
+    assert len(episodes) == len(batches.episodes) == 2
+    assert agent.version == batches.calls == 2
+
+
 def test_headless_block_waits_for_peer_and_never_inserts_partial_round():
     class Blocked(Env):
         def start_episode(self):
@@ -571,6 +640,33 @@ def test_headless_block_waits_for_peer_and_never_inserts_partial_round():
     with pytest.raises(EpisodeStartCancelled, match="joint check failed"):
         run_rounds(arguments(), Agent(events), batches, envs)
     assert ("done", 1, 1) in events
+    assert not batches.episodes and not batches.calls
+
+
+def test_quit_finishes_requested_discard_without_another_reset():
+    ui = TrainingDashboard(2, 10, "auto")
+    events = []
+    batches = Batches(events)
+    entered = threading.Barrier(2)
+
+    class Arm(Env):
+        def start_episode(self):
+            entered.wait(timeout=5)
+            if self.slot == 0:
+                ui.handle_key("d")
+                ui.handle_key("q")
+            assert envs[1].closed.wait(3)
+            return super().start_episode()
+
+        def discard_episode(self, number):
+            assert not self.closed.is_set()
+            events.append(("discard", number, self.slot))
+
+    envs = [Arm(i, 2, events) for i in range(2)]
+    with pytest.raises(TrainingStopped):
+        run_rounds(arguments(), Agent(events), batches, envs, dashboard=ui)
+    assert [event for event in events if event[0] == "discard"] == [("discard", 1, 0)]
+    assert all(env.closed.is_set() and env.resets == 1 for env in envs)
     assert not batches.episodes and not batches.calls
 
 

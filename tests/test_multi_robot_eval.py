@@ -65,6 +65,14 @@ def sample(robot_id, observation):
     return np.array([[10.0], [11.0], [12.0]])
 
 
+def test_eval_terminal_maps_korean_shortcuts_and_ignores_special_keys(monkeypatch):
+    monkeypatch.setattr(robot_eval, "draw", lambda *_: None)
+    keys = iter(["ㅇ", "ㄹ", "ㄲ", "ㅆ", "ㅂ", "D", 260])
+    screen = SimpleNamespace(get_wch=lambda: next(keys), timeout=lambda _: None)
+    assert [robot_eval.read_command(screen, {}, 1, 1) for _ in range(7)] == [
+        "d", "f", "r", "t", "q", "d", None]
+
+
 def use_keyboard(monkeypatch, command):
     deadline = time.monotonic() + 4
 

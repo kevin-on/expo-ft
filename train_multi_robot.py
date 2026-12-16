@@ -329,6 +329,7 @@ def main(_):
             envs.append(EnvClientWrapper(host=args.client_host, port=args.client_port + slot,
                 env_creation_request=dict(env_usage="train", example_action=example_action,
                     expected_robot_id=slot if args.num_robot > 1 else None,
+                    episode_offset=state["round"],
                     video_dir=str(run_dir / "videos" / f"robot{slot}"),
                     expected_task_settings=task_settings(args.config_task)),
                 recover=False, lazy=True, timeout=args.rpc_timeout))

@@ -1,4 +1,5 @@
 """Interactive controls for round-based online training."""
+import codecs
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 
-from expo_ft.env.dashboard import draw, home_status, live_hz
+from expo_ft.env.dashboard import draw, home_status, live_hz, shortcut
 
 
 class TrainingStopped(Exception):
@@ -24,13 +25,20 @@ class RobotProgress:
         self.last = "-"
         self.status = "RESETTING"
         self.notice = ""
+        self.stopped = threading.Event()
         self.step_times = deque(maxlen=11)
+        self.clear_attempt()
+
+    def clear_attempt(self):
+        self.step_times.clear()
         self.steps = self.human = self.handoffs = 0
         self.started = None
         self.seconds = 0.0
 
     def record_step(self, now, is_hil, *, handoff):
         with self.lock:
+            if self.stopped.is_set():
+                return
             self.step_times.append(now)
             self.steps += 1
             self.human += int(is_hil)
@@ -59,13 +67,17 @@ class TrainingDashboard:
         self.round = self.policy_step = 0
         self.phase = "Initial reset"
         self._fd = None
-        self._escape = b""
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._escape = ""
         self._pasting = False
 
     def stop(self):
         with self.condition:
             self.stopped.set()
+            for robot in self.robots:
+                robot.stopped.set()
             self.condition.notify_all()
+            return {i for i, robot in enumerate(self.robots) if robot.status == "DISCARDING"}
 
     def check(self):
         if self.stopped.is_set():
@@ -89,12 +101,10 @@ class TrainingDashboard:
             self.round = round_id
             self.phase = "Rollout"
             for robot, result in zip(self.robots, reset_results, strict=True):
-                robot.steps = robot.human = robot.handoffs = 0
-                robot.seconds = 0.0
-                robot.step_times.clear()
                 self._apply_home_result(robot, result)
 
     def handle_key(self, key):
+        key = shortcut(key)
         if key == "q":
             self.stop()
             return
@@ -102,7 +112,12 @@ class TrainingDashboard:
             if key == "m":
                 self.auto = not self.auto
             for i, robot in enumerate(self.robots):
-                if robot.status in ("READY", "BLOCKED") and i < 2 and key == "rt"[i]:
+                if robot.status in ("STARTING", "RUNNING", "HUMAN") and i < 2 and key == "df"[i]:
+                    self.auto = False
+                    robot.status = "DISCARDING"
+                    robot.stopped.set()
+                    robot.clear_attempt()
+                elif robot.status in ("READY", "BLOCKED") and i < 2 and key == "rt"[i]:
                     robot.status = "RESETTING"
                     robot.notice = ""
                 elif robot.status == "READY" and (self.auto or key in (" ", str(i))):
@@ -110,7 +125,8 @@ class TrainingDashboard:
             self.condition.notify_all()
 
     def _apply_home_result(self, robot, result):
-        robot.started = None
+        robot.clear_attempt()
+        robot.stopped.clear()
         robot.status, robot.notice = home_status(result)
         if self.auto and robot.status == "READY":
             robot.status = "STARTING"
@@ -128,6 +144,8 @@ class TrainingDashboard:
             with self.condition:
                 self.condition.wait_for(lambda: robot.status not in ("READY", "BLOCKED") or self.stopped.is_set())
                 self.check()
+                if robot.status == "DISCARDING":
+                    return robot  # Cancelled before the worker sent start_episode.
                 if robot.status == "STARTING":
                     robot.started = time.monotonic()
                     robot.notice = ""
@@ -138,17 +156,23 @@ class TrainingDashboard:
             self.home_checked(slot, reset())  # Reset outside the UI lock.
 
     def finish(self, slot, episode):
+        """Serialize acceptance with a discard arriving during the last RPC."""
         with self.condition:
             robot = self.robots[slot]
+            if robot.status == "DISCARDING":
+                return False
+            self.check()
             robot.record_episode(episode)
             robot.seconds = time.monotonic() - robot.started
             robot.started = None
             robot.status = "DONE"
+            return True
 
     def lines(self):
         mode = "AUTO" if self.auto else "MANUAL"
         lines = [f"Online FT   {mode}   Round {self.round}   Policy {self.policy_step}   {self.phase}",
-                 "0/1 start   Space start READY   r/t reset READY or BLOCKED   m auto/manual   q quit"]
+                 "0/1 start   Space start READY   r/t reset READY or BLOCKED",
+                 "d/f discard current + manual   m auto/manual   q quit"]
         total = 0
         for i, robot in enumerate(self.robots):
             running = robot.started is not None
@@ -169,22 +193,22 @@ class TrainingDashboard:
 
     def _keys(self, data):
         # CSI, SS3 and bracketed paste can span reads. Their digits aren't commands.
-        for byte in data:
-            if byte == 0x1b:
-                self._escape = b"\x1b"
+        for char in self._decoder.decode(data):
+            if char == "\x1b":
+                self._escape = "\x1b"
             elif self._escape:
-                self._escape += bytes([byte])
-                if self._escape in (b"\x1b[", b"\x1bO"):
+                self._escape += char
+                if self._escape in ("\x1b[", "\x1bO"):
                     continue
-                if len(self._escape) > 2 and not 0x40 <= byte <= 0x7e:
+                if len(self._escape) > 2 and not "@" <= char <= "~":
                     continue
-                if self._escape == b"\x1b[200~":
+                if self._escape == "\x1b[200~":
                     self._pasting = True
-                elif self._escape == b"\x1b[201~":
+                elif self._escape == "\x1b[201~":
                     self._pasting = False
-                self._escape = b""
+                self._escape = ""
             elif not self._pasting:
-                yield chr(byte).lower()
+                yield char
 
     def _read_pending(self):
         # Hold the condition through both the read and the READY transition.

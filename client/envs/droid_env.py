@@ -2,6 +2,7 @@ import time
 import logging
 from pathlib import Path
 import shutil
+import tempfile
 
 import cv2
 import numpy as np
@@ -35,6 +36,8 @@ class DroidEnv(RobotEnv):
         language_instruction = None,
         control_hz = None,
         video_dir = None,
+        episode_offset = 0,
+        env_usage = "train",
         camera_intrinsics = None,
         camera_extrinsics = None,
         record_camera = None,
@@ -99,32 +102,44 @@ class DroidEnv(RobotEnv):
         self.video_dir = video_dir
         self._raw_frame_buffer = []
         self._record_frame_buffer = []
-        self._ep_count = 0
-        self._eval_episode_dir = None
+        self.env_usage = env_usage
+        self._ep_count = episode_offset
+        self._episode_dir = None
         self._video_frames = {"side": [], "wrist": [], "record": []}
         self._video_writer = EpisodeVideoWriter() if "camera_serials" in kwargs and video_dir else None
 
-    def begin_eval_episode(self):
+    def begin_episode(self):
         if not self.video_dir:
             return
         directory = Path(self.video_dir) / f"episode_{self._ep_count + 1:04d}"
-        directory.mkdir(parents=True)
-        self._eval_episode_dir = directory
+        try:
+            directory.mkdir(parents=True)
+        except FileExistsError:
+            # A resumed run may have videos newer than the restored checkpoint.
+            if self.env_usage != "train":
+                raise
+            directory = Path(tempfile.mkdtemp(prefix=directory.name + "_", dir=directory.parent))
+        self._episode_dir = directory
 
-    def discard_eval_episode(self, number):
+    def discard_episode(self, number):
         if not self.video_dir:
             return
-        if number not in (self._ep_count, self._ep_count + 1) or number < 1:
-            raise ValueError(f"Can only discard the running or last eval episode: {number}")
-        directory = Path(self.video_dir) / f"episode_{number:04d}"
-        if number <= self._ep_count or directory == self._eval_episode_dir:
-            if getattr(self, "_recorder", None) is not None:
-                self._recorder.stop_for_discard()
-            if self._video_writer is not None:
-                self._video_writer.wait()
-            shutil.rmtree(directory)
+        directory = self._episode_dir
+        if directory is None:
+            if number == self._ep_count + 1:
+                return  # Cancelled before start_episode.
+            if self.env_usage != "eval" or number != self._ep_count or number < 1:
+                raise ValueError(f"Cannot undo episode {number}")
+            directory = Path(self.video_dir) / f"episode_{number:04d}"
+        elif number != self._ep_count + int(not self.done):
+            raise ValueError(f"Not the current episode: {number}")
+        if getattr(self, "_recorder", None) is not None:
+            self._recorder.stop_for_discard()
+        if self._video_writer is not None:
+            self._video_writer.wait()
+        shutil.rmtree(directory)
         self._video_frames = {"side": [], "wrist": [], "record": []}
-        self._eval_episode_dir = None
+        self._episode_dir = None
         self._ep_count = number - 1
 
     def reset(self, *, return_observation=True):
@@ -133,6 +148,7 @@ class DroidEnv(RobotEnv):
 
     def _reset_robot(self, return_observation):
         self._steps_since_reset = 0
+        self._episode_dir = None
         self._raw_frame_buffer = []
         self._record_frame_buffer = []
         self._video_frames = {"side": [], "wrist": [], "record": []}
@@ -186,7 +202,7 @@ class DroidEnv(RobotEnv):
         self._home_result = result
         return result
 
-    def start_episode(self, *, record_eval=False):
+    def start_episode(self):
         """Check again after waiting for the learner or operator, before creating a video."""
         previous = self._home_result["state"]
         if previous == "ready":
@@ -197,8 +213,7 @@ class DroidEnv(RobotEnv):
             raise ValueError(f"Unknown joint home state: {previous}")
         if self._home_result["state"] != "ready":
             return self._home_result, None
-        if record_eval:
-            self.begin_eval_episode()
+        self.begin_episode()
         return self._home_result, self.get_observation()
 
     def get_info_for_step(self, raw_obs=None, *, manual_override=None):
@@ -225,20 +240,21 @@ class DroidEnv(RobotEnv):
             if self._video_writer is not None and any(self._video_frames.values()):
                 videos = self._video_frames
                 self._video_frames = {"side": [], "wrist": [], "record": []}
-                if self._eval_episode_dir is not None:
-                    self._video_writer.submit(videos, self._eval_episode_dir, self._ep_count + 1,
+                if self._episode_dir is not None:
+                    self._video_writer.submit(videos, self._episode_dir, self._ep_count + 1,
                                               episode_dir=True)
                 else:
                     self._video_writer.submit(videos, self.video_dir, self._ep_count)
             if self.video_dir and self._raw_frame_buffer:
                 save_episode_video_to_disk(
-                    self._raw_frame_buffer, self.video_dir, self._ep_count
+                    self._raw_frame_buffer, self._episode_dir or self.video_dir, self._ep_count,
+                    episode_dir=self._episode_dir is not None,
                 )
                 self._raw_frame_buffer = []
             if self.video_dir and self._record_frame_buffer:
                 save_episode_video_to_disk(
-                    self._record_frame_buffer, self.video_dir, self._ep_count,
-                    prefix="record",
+                    self._record_frame_buffer, self._episode_dir or self.video_dir, self._ep_count,
+                    prefix="record", episode_dir=self._episode_dir is not None,
                 )
                 self._record_frame_buffer = []
             if self.video_dir:
@@ -418,7 +434,7 @@ class PickBlocksEnv(DroidEnv):
         self._recording_pending = False
         self._release_unused_cameras = bool(release_unused_cameras)
         self._unused_cameras_released = False
-        super().__init__(**kwargs)
+        super().__init__(env_usage=env_usage, **kwargs)
         self._move_up_steps = int(move_up_steps)
         self._move_up_velocity = float(move_up_velocity)
         self.success_reset_randomize_magnitude = float(success_reset_randomize_magnitude)
@@ -445,8 +461,8 @@ class PickBlocksEnv(DroidEnv):
             self._recorder = ZedRecorder(self.video_dir, serial=self.record_camera,
                                          resolution=record_resolution, fps=record_fps)
 
-    def discard_eval_episode(self, number):
-        super().discard_eval_episode(number)
+    def discard_episode(self, number):
+        super().discard_episode(number)
         # A terminal observation can finish while the dashboard is cancelling the episode.
         self.done, self.success = False, False
 
@@ -496,8 +512,8 @@ class PickBlocksEnv(DroidEnv):
 
     def step(self, action):
         if self._recording_pending:
-            if self._eval_episode_dir is not None:
-                self._recorder.start(self._eval_episode_dir / "record.mp4")
+            if self._episode_dir is not None:
+                self._recorder.start(self._episode_dir / "record.mp4")
             else:
                 self._recorder.start()
             self._recording_pending = False

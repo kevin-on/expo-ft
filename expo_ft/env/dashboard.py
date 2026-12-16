@@ -2,6 +2,14 @@
 import time
 
 
+_KOREAN_KEYS = str.maketrans("ㅇㄹㄱㅅㅡㅂㄲㅆㅃ", "dfrtmqrtq")
+
+
+def shortcut(key):
+    """Map Korean two-set input to the same physical dashboard keys."""
+    return key.lower().translate(_KOREAN_KEYS)
+
+
 def home_status(result):
     """Recovery is a notice. Only a blocked robot needs an explicit reset."""
     state = result["state"]

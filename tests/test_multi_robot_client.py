@@ -52,9 +52,7 @@ class FakeEnv:
         self.reset(return_observation=False)
         return {"state": "ready"}
 
-    def start_episode(self, *, record_eval):
-        if record_eval:
-            self.begin_eval_episode()
+    def start_episode(self):
         return {"state": "ready"}, self.get_observation()
 
     def get_observation(self):
@@ -591,19 +589,21 @@ def test_cancelled_starts_keep_the_same_connection(workstation, monkeypatch):
         assert (robot.resets, robot.observations) == (2, 1)
 
 
-def test_profile_eval_disables_spacemouse_and_routes_discard(workstation, monkeypatch):
-    events = []
-    monkeypatch.setattr(FakeEnv, "begin_eval_episode", lambda self: events.append("start"), raising=False)
-    monkeypatch.setattr(FakeEnv, "discard_eval_episode", lambda self, n: events.append(n), raising=False)
+@pytest.mark.parametrize("usage, offset, source", [("eval", 0, "policy"), ("train", 7, "human")])
+def test_profile_discard_and_spacemouse(workstation, monkeypatch, usage, offset, source):
+    discarded = []
+    monkeypatch.setattr(FakeEnv, "discard_episode", lambda self, n: discarded.append(n), raising=False)
     monkeypatch.setattr(run_client, "_get_human_override_action",
                         lambda *a, **kw: (np.ones(7), True))
-    with serve_workstation(dict(workstation, env_usage="eval")) as env:
+    with serve_workstation(dict(workstation, env_usage=usage, episode_offset=offset)) as env:
         env.reset_only()
+        assert FakeEnv.instances[0].kwargs.get("episode_offset", 0) == offset
         env.start_episode()
         executed, kind = env.step(np.zeros(7))
-        assert kind == "policy"
-        np.testing.assert_array_equal(executed, np.zeros(7))
+        assert kind == source
+        if usage == "eval":
+            np.testing.assert_array_equal(executed, np.zeros(7))
         env.get_observation()
         assert env.get_info_for_step() == (False, False, 0, 1)
-        env.discard_episode(1)
-        assert events == ["start", 1]
+        env.discard_episode(offset + 1)
+        assert discarded == [offset + 1]

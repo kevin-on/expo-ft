@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
 import shutil
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -45,14 +46,14 @@ def robot_env(tmp_path):
             pass
 
     namespace = dict(RobotEnv=RobotEnv, np=np, cv2=cv2, logging=logging, time=time,
-                     Path=Path, shutil=shutil,
+                     Path=Path, shutil=shutil, tempfile=tempfile,
                      EpisodeVideoWriter=async_video.EpisodeVideoWriter,
                      process_image_for_obs=process_image_for_obs,
                      success_detector_manual=lambda: None,
                      raw_frame_from_raw_obs=vis_utils.raw_frame_from_raw_obs,
                      save_episode_video_to_disk=vis_utils.save_episode_video)
     exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), 'exec'), namespace)
-    env = namespace['DroidEnv'](camera_serials=['side', 'wrist'], side_camera_id='side_right',
+    env = namespace['DroidEnv'](env_usage="eval", camera_serials=['side', 'wrist'], side_camera_id='side_right',
                                 wrist_camera_id='wrist_left', video_dir=str(tmp_path), image_size=(4, 6),
                                 bounds=np.array([[-1., 1.]] * 3), auto_reset_steps=1)
     env.detect = lambda _: (False, False)
@@ -270,7 +271,7 @@ def test_eval_discard_waits_for_completed_encoder_then_reuses_slot(robot_env, mo
     monkeypatch.setattr(vis_utils.imageio, "mimwrite", save)
     env.record_camera = "record_left"
     env.raw["image"]["record_left"] = env.raw["image"]["wrist_left"].copy()
-    env.begin_eval_episode()
+    env.begin_episode()
     directory = Path(env.video_dir) / "episode_0001"
     env.get_observation()
     env.get_info_for_step(manual_override="success")
@@ -279,7 +280,7 @@ def test_eval_discard_waits_for_completed_encoder_then_reuses_slot(robot_env, mo
     env.reset(return_observation=False)
     try:
         with ThreadPoolExecutor(1) as pool:
-            discarded = pool.submit(env.discard_eval_episode, 1)
+            discarded = pool.submit(env.discard_episode, 1)
             with pytest.raises(TimeoutError):
                 discarded.result(timeout=0.05)
             assert directory.exists()
@@ -290,7 +291,7 @@ def test_eval_discard_waits_for_completed_encoder_then_reuses_slot(robot_env, mo
     assert not directory.exists()
     assert env._ep_count == 0
     assert written == ["side.mp4", "wrist.mp4", "record.mp4"]
-    env.begin_eval_episode()
+    env.begin_episode()
     env.get_observation()
     env.get_info_for_step(manual_override="success")
     env._video_writer.wait()
@@ -301,25 +302,56 @@ def test_eval_running_and_consecutive_completed_discards(robot_env, monkeypatch)
     env = robot_env
     monkeypatch.setattr(vis_utils.imageio, "mimwrite", lambda path, *args, **kwargs: Path(path).touch())
     for _ in range(3):
-        env.begin_eval_episode()
+        env.begin_episode()
         env.get_observation()
         env.get_info_for_step(manual_override="success")
         env.reset(return_observation=False)
-    env.discard_eval_episode(3)
-    env.discard_eval_episode(2)
+    env.discard_episode(3)
+    env.discard_episode(2)
     root = Path(env.video_dir)
     assert sorted(path.name for path in root.iterdir()) == ["episode_0001"]
     assert env._ep_count == 1
-    env.begin_eval_episode()
+    env.begin_episode()
     env.get_observation()
     assert any(env._video_frames.values())
-    env.discard_eval_episode(2)
+    env.discard_episode(2)
     assert not any(env._video_frames.values())
     assert not (root / "episode_0002").exists()
     assert env._ep_count == 1
     env.reset(return_observation=False)
-    env.discard_eval_episode(1)
+    env.discard_episode(1)
     assert env._ep_count == 0 and not list(root.iterdir())
+
+
+def test_training_resume_discards_only_the_current_attempt(robot_env, monkeypatch):
+    env = robot_env
+    env.env_usage = "train"
+    env._ep_count = 7
+    env.verify_joint_home = lambda: {"state": "ready"}
+    monkeypatch.setattr(vis_utils.imageio, "mimwrite", lambda path, *args, **kwargs: Path(path).touch())
+    old = Path(env.video_dir) / "episode_0008"
+    old.mkdir()
+    (old / "side.mp4").write_bytes(b"old")
+    env.discard_episode(8)  # Cancelled before start.
+    env.start_episode()
+    attempt = env._episode_dir
+    assert attempt != old and attempt.name.startswith("episode_0008_")
+    env.get_info_for_step(manual_override="success")  # Terminal RPC raced discard.
+    env.discard_episode(8)
+    assert env._ep_count == 7 and not attempt.exists()
+    env.reset(return_observation=False)
+    env.start_episode()
+    accepted = env._episode_dir
+    env.get_info_for_step(manual_override="success")
+    env.reset(return_observation=False)
+    env.discard_episode(9)
+    with pytest.raises(ValueError, match="Cannot undo"):
+        env.discard_episode(8)
+    env._video_writer.wait()
+    assert sorted(p.name for p in accepted.iterdir()) == ["side.mp4", "wrist.mp4"]
+    assert (old / "side.mp4").read_bytes() == b"old"
+    env.start_episode()
+    assert env._episode_dir.name == "episode_0009"
 
 
 def test_eval_never_claims_or_discards_preexisting_episode_directory(robot_env):
@@ -328,10 +360,10 @@ def test_eval_never_claims_or_discards_preexisting_episode_directory(robot_env):
     directory.mkdir()
     unrelated = directory / "keep.txt"
     unrelated.write_text("keep")
-    env.discard_eval_episode(1)  # start_episode may be skipped by an earlier stop.
+    env.discard_episode(1)  # start_episode may be skipped by an earlier stop.
     with pytest.raises(FileExistsError):
-        env.begin_eval_episode()
-    env.discard_eval_episode(1)
+        env.begin_episode()
+    env.discard_episode(1)
     assert unrelated.read_text() == "keep"
     assert env._ep_count == 0
 
@@ -339,9 +371,9 @@ def test_eval_never_claims_or_discards_preexisting_episode_directory(robot_env):
 def test_eval_video_apis_are_noops_without_video(robot_env):
     env = type(robot_env)()
     try:
-        env.begin_eval_episode()
-        env.discard_eval_episode(1)
-        assert env._eval_episode_dir is None and env._ep_count == 0
+        env.begin_episode()
+        env.discard_episode(1)
+        assert env._episode_dir is None and env._ep_count == 0
     finally:
         env.close()
 
@@ -375,17 +407,17 @@ def test_eval_dedicated_recorder_starts_on_step_and_stops_before_discard(robot_e
     env._recorder = recorder
     env._recording_pending = True  # Set by PickBlocksEnv._before_reset.
     monkeypatch.setattr(type(robot_env), "step", lambda self, action: action)
-    env.begin_eval_episode()
+    env.begin_episode()
     assert events == []
     env.step(None)
     assert events == ["start"]
     assert Path(recorder._mp4_path) == Path(env.video_dir) / "episode_0001" / "record.mp4"
     if closed:
-        env.discard_eval_episode(1)
+        env.discard_episode(1)
         assert not Path(recorder._mp4_path).exists()
     else:
         with pytest.raises(RuntimeError, match="did not close"):
-            env.discard_eval_episode(1)
+            env.discard_episode(1)
         assert Path(recorder._mp4_path).exists()
     assert events == ["start", "stop"]
 

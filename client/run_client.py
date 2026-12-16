@@ -122,6 +122,8 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                     logger.info(f"Creating environment {env_id}...")
                     env_kwargs = dict(task_config)
                     env_kwargs["video_dir"] = request.get("video_dir") or ""
+                    if env_usage == "train":
+                        env_kwargs["episode_offset"] = request.get("episode_offset", 0)
                     env_kwargs["env_usage"] = env_usage
                     profile_eval = robot_profile and env_usage == "eval"
                     if profile_eval and not env_kwargs["video_dir"]:
@@ -161,14 +163,12 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                     elif operation == "reset_only":
                         response = {"status": "success", "home": env.reset_for_episode()}
                     elif operation == "start_episode":
-                        home, obs = env.start_episode(record_eval=env.profile_eval)
+                        home, obs = env.start_episode()
                         response = {"status": "success", "home": home}
                         if obs is not None:
                             response["observation"] = frame.observation(obs) if frame is not None else obs
                     elif operation == "discard_episode":
-                        if not env.profile_eval:
-                            raise ValueError("Only profile evaluation supports discard")
-                        env.discard_eval_episode(request["episode"])
+                        env.discard_episode(request["episode"])
                         response = {"status": "success"}
                     await websocket.send(packer.pack(response))
 

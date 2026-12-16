@@ -237,9 +237,12 @@ the current round (0, 0.5 or 1 with two robots). `training/intervention_rate`
 is total human-controlled steps divided by total control steps in that round.
 Control Hz, episode length and intervention rates include release polls.
 Set `WANDB_MODE=disabled` for local-only runs. Videos use the
-WS-side path supplied by the GPU under `<output_dir>/<run_name>/videos/robotN`.
+WS-side path `<output_dir>/<run_name>/videos/robotN/episode_0001/`.
 That path must be writable on the WS, even if the machines have separate disks.
-Profile clients save separate side/wrist MP4s at their native capture resolutions,
+Each robot's episode number matches the training round. Resume continues from
+the checkpoint. If a directory already exists, WS appends a unique suffix to
+the new directory and leaves the existing video intact.
+Profile clients save `side.mp4` and `wrist.mp4` at their native capture resolutions,
 before policy resize or reflection. Encoding runs in a background worker with
 bounded pending work and two FFmpeg threads; shutdown finishes outstanding saves.
 If encoding falls behind, the next completed episode waits for the prior save
@@ -256,13 +259,20 @@ Logs go to `<output_dir>/<run_name>/rollout.log` unless you set `--rollout_log`.
 - `0` / `1` start one READY slot. Space starts all READY slots. With one WS
   connection use `0`, even if the connected profile is robot1.
 - `r` / `t` reset a READY or BLOCKED slot. A reset adds no episode.
-  Escape sequences and bracketed paste are ignored.
+- `D` / `F` discard the active attempt on slot 0 / 1 and switch training to
+  manual. That slot deletes its video, resets and waits for a new start in the
+  same round with the same policy. Its peer continues or stays DONE. Discarded
+  attempts contribute no replay rows, metrics or checkpoint steps.
 - `m` toggles manual/auto. Auto starts waiting robots. Running episodes continue.
 - `q` or loss of terminal input stops training without requesting a checkpoint.
   An incomplete round is dropped.
   An RPC already executing on the workstation can still finish.
 
-Each robot runs once per round. A finished robot waits in DONE for its peers.
+Both dashboards accept Korean two-set keys (`ㅇ/ㄹ` discard, `ㄱ/ㅅ` reset,
+`ㅂ` quit, `ㅡ` toggle training mode). Training ignores escape sequences and
+bracketed paste.
+
+Each robot contributes one accepted episode per round. A finished robot waits in DONE for its peers.
 The next round starts only after all resets, updates and saving finish.
 Live Hz uses up to ten recent step intervals, including human control and the
 wait for the next step. The step counter includes release polls. The live
@@ -356,11 +366,11 @@ the robot in DONE until you discard its last episode or exit.
 
 - GPU dashboard, no Enter required. `0` / `1` start one READY robot. Space starts
   all currently READY robots. `r` / `t` reset READY or BLOCKED robot0 / robot1.
-- `D` / `F` discard robot0 / robot1. During rollout this stops further actions
+- `D` / `F` (`ㅇ` / `ㄹ`) discard robot0 / robot1. During rollout this stops further actions
   and resets that robot. An RPC already sent can still finish. In READY or DONE
   it deletes the last completed episode. Both remove the corresponding videos
   and free the episode number for reuse.
-- Esc closes the session. The dashboard shows each robot's status, step count,
+- Esc or `q` closes the session. The dashboard shows each robot's status, step count,
   live Hz, success count and last verdict. Live Hz uses the last 10 completed
   step intervals and drops while waiting for the next step.
 - WS keeps automatic detection and manual verdicts. Use `1` + Enter for success

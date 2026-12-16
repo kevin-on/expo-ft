@@ -71,7 +71,7 @@ def test_startup_failure_and_discard_skip_pick_drop(pick_env):
     env.get_info_for_step(OBS, manual_override="reset")
     env.reset()
     env.get_info_for_step(OBS, manual_override="success")
-    env.discard_eval_episode(1)
+    env.discard_episode(1)
     env.reset(return_observation=False)
     assert env._robot.method_calls == [call.base_reset()] * 3
 
@@ -139,11 +139,11 @@ def test_drift_after_start_recovery_never_retries_twice(pick_env, tmp_path):
     rpc.get_joint_positions.side_effect = [target, target + .2, target, target + .2]
     env.reset_for_episode()
     env.get_observation = Mock()
-    recovered, obs = env.start_episode(record_eval=True)
+    recovered, obs = env.start_episode()
     assert recovered["state"] == "recovered" and obs is None
-    blocked, obs = env.start_episode(record_eval=True)
+    blocked, obs = env.start_episode()
     assert blocked["state"] == "blocked" and obs is None
-    assert env.start_episode(record_eval=True) == (blocked, None)
+    assert env.start_episode() == (blocked, None)
     assert rpc.get_joint_positions.call_count == 4
     rpc.update_joints.assert_called_once_with(target, velocity=False, blocking=True)
     assert env.camera_reader.require_fresh.call_count == 2

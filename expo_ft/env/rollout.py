@@ -1,6 +1,7 @@
 """Collect one complete episode per robot with a caller-owned policy."""
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from copy import deepcopy
 import logging
 import threading
@@ -44,6 +45,8 @@ def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, 
             logging.info("Robot %d: %.1f Hz (target %.1f)", robot_id, hz, control_hz)
             reported_at, reported_steps = last_dispatch, control_steps
         action, action_type = env.step(command)
+        if stopped.is_set():
+            return
         control_steps += 1
         if action_type == "human":
             is_hil = True
@@ -109,7 +112,7 @@ def collect_round(envs, sample_actions, replan_steps, control_hz, dashboard=None
             try:
                 episode = collect_episode(env, sample_actions, replan_steps, control_hz,
                                           robot_id=i if robot_ids is None else robot_ids[i],
-                                          stopped=stopped, progress=progress)
+                                          stopped=progress.stopped if dashboard else stopped, progress=progress)
             except EpisodeStartCancelled as exc:
                 if dashboard:
                     dashboard.home_checked(i, exc.result)
@@ -117,11 +120,14 @@ def collect_round(envs, sample_actions, replan_steps, control_hz, dashboard=None
                     # Headless runs let healthy peers finish before failing the round.
                     return exc
                 continue
-            if dashboard and episode is not None:
-                dashboard.finish(i, episode)
+            if dashboard and not dashboard.finish(i, episode):
+                env.discard_episode(dashboard.round)
+                home = dashboard.reset_for_round(i, env.reset_only)
+                dashboard.home_checked(i, home)
+                continue
             return episode
 
-    with ThreadPoolExecutor(max_workers=len(envs)) as workers:
+    with ExitStack() as cleanup, ThreadPoolExecutor(max_workers=len(envs)) as workers:
         try:
             episodes = [workers.submit(collect, i, env) for i, env in enumerate(envs)]
             wait_for_workers(episodes, dashboard)
@@ -131,12 +137,14 @@ def collect_round(envs, sample_actions, replan_steps, control_hz, dashboard=None
                     raise result
             return results
         except BaseException:
-            if dashboard:
-                dashboard.stop()
-            else:
-                stopped.set()
-            # Close before joining: another worker may be blocked in accept/recv.
-            for env in envs:
+            discarding = dashboard.stop() if dashboard else ()
+            stopped.set()
+            # Keep sockets with accepted deletes until their workers exit.
+            # Close the others now to interrupt blocked accept/recv.
+            for i, env in enumerate(envs):
+                if i in discarding:
+                    cleanup.callback(env.close)
+                    continue
                 try:
                     env.close()
                 except Exception:

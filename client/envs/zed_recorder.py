@@ -284,7 +284,7 @@ class ZedRecorder:
     def stop_for_discard(self):
         self.stop()
         if self._mp4_path is not None and not self._writer_closed.wait(timeout=10.0):
-            raise RuntimeError("Eval recorder did not close before discard")
+            raise RuntimeError("Recorder did not close before discard")
 
     def close(self):
         try:

@@ -1,12 +1,13 @@
 """Independent evaluation. Only the dashboard thread commits or removes results."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import curses
 from functools import partial
 import json
 import threading
 
 from expo_ft.env.contract import EpisodeStartCancelled
-from expo_ft.env.dashboard import draw, home_status, live_hz
+from expo_ft.env.dashboard import draw, home_status, live_hz, shortcut
 from expo_ft.env.rollout import collect_episode
 
 
@@ -170,5 +171,8 @@ def read_command(screen, robots, num_episodes, max_steps):
             lines.append(f"        {robot.notice}")
     draw(screen, lines)
     screen.timeout(50)
-    key = screen.getch()
-    return chr(key).lower() if 0 <= key < 256 else None
+    try:
+        key = screen.get_wch()
+    except curses.error:  # 50 ms refresh timeout
+        return None
+    return shortcut(key) if isinstance(key, str) else None
