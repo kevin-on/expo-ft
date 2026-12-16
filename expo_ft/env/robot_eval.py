@@ -5,7 +5,8 @@ from functools import partial
 import json
 import threading
 
-from expo_ft.env.dashboard import draw, live_hz
+from expo_ft.env.contract import EpisodeStartCancelled
+from expo_ft.env.dashboard import draw, home_status, live_hz
 from expo_ft.env.rollout import collect_episode
 
 
@@ -18,6 +19,7 @@ class Robot:
         self.steps = 0
         self.step_times = deque(maxlen=11)  # Ten intervals between completed steps.
         self.status = "RESETTING"
+        self.notice = ""
         self.future = None
 
     @property
@@ -32,8 +34,13 @@ class Robot:
     def finish(self, num_episodes):
         """Apply one completed operation and report whether the results changed."""
         future, self.future = self.future, None
-        episode = future.result()
+        try:
+            result = future.result()
+        except EpisodeStartCancelled as exc:
+            self.status, self.notice = home_status(exc.result)
+            return False
         if self.status == "RUNNING":
+            episode = result
             if episode is None:  # Stopped on exit.
                 return False
             rows = episode["transitions"]
@@ -54,9 +61,13 @@ class Robot:
         deleted = self.status == "DELETING LAST"
         if deleted:
             self.episodes.pop()
-        elif self.status != "RESETTING":
+            self.status = "READY"
+        elif self.status == "RESETTING":
+            self.status, self.notice = home_status(result)
+            if self.status == "READY" and len(self.episodes) == num_episodes:
+                self.status = "DONE"
+        else:
             raise RuntimeError(f"Unexpected robot status: {self.status}")
-        self.status = "DONE" if len(self.episodes) == num_episodes else "READY"
         self.steps = 0
         return deleted
 
@@ -103,11 +114,13 @@ def evaluate(screen, envs, sample, num_episodes, replan_steps, control_hz, max_s
                     if key in (" ", str(i)) and robot.status == "READY":
                         robot.stopped.clear()
                         robot.step_times.clear()
+                        robot.notice = ""
                         robot.status = "RUNNING"
                         robot.future = pool.submit(collect_episode, robot.env, partial(sample, i),
                             replan_steps, control_hz, robot_id=i, stopped=robot.stopped,
                             progress=robot, max_steps=max_steps)
-                    elif key == "rt"[i] and robot.status == "READY":
+                    elif key == "rt"[i] and robot.status in ("READY", "BLOCKED"):
+                        robot.notice = ""
                         robot.status = "RESETTING"
                         robot.future = pool.submit(robot.env.reset_only)
                     elif key == "df"[i]:
@@ -142,7 +155,7 @@ def evaluate(screen, envs, sample, num_episodes, replan_steps, control_hz, max_s
 
 def read_command(screen, robots, num_episodes, max_steps):
     lines = ["Policy evaluation    0/1 start    Space start all READY    Esc quit",
-             "r/t reset READY    d/f discard current or last episode (robot0/robot1)"]
+             "r/t reset READY or BLOCKED    d/f discard current or last episode (robot0/robot1)"]
     for i, robot in robots.items():
         n = len(robot.episodes)
         successes = sum(ep["success"] for ep in robot.episodes)
@@ -153,6 +166,8 @@ def read_command(screen, robots, num_episodes, max_steps):
         hz_text = f"{hz:.1f}" if hz is not None else "-"
         lines.extend(["", f"robot{i}  {robot.status:<10}  episodes {n}/{num_episodes}  success {successes}/{n}  last {last}",
                       f"        step {robot.steps}/{max_steps}  {hz_text} Hz"])
+        if robot.notice:
+            lines.append(f"        {robot.notice}")
     draw(screen, lines)
     screen.timeout(50)
     key = screen.getch()

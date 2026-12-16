@@ -78,6 +78,22 @@ Each observation reads the current robot state and reuses the prepared images.
 Episode videos retain the selected native frames without another copy.
 Camera reconfiguration and closure wait for in-flight reads.
 
+### Joint checks for training and evaluation
+
+Run matching WS and GPU code. With fixed resets (`reset_random=False`), WS checks
+all seven joints against the profile's `reset_joints` after reset, before the
+first observation and before the pick success drop. An error above
+`reset_joint_tolerance_rad` (default 0.1) triggers one joint-only retry.
+Recovery at start cancels that start before recording or inference. Start
+again manually, or let auto mode recheck. Invalid telemetry, a failed retry
+or immediate drift after recovery leaves that robot BLOCKED.
+
+Use `r` / `t` to reset a BLOCKED slot, including in auto mode. Peers can
+finish independently. Headless training then stops without applying the
+incomplete round. Demonstration collection keeps its ordinary reset.
+
+### Robot servers
+
 Check each profile's NUC address/port, serials, SpaceMouse path, bounds and reset
 pose against the actual setup. The supplied profiles share one NUC and use
 separate RPC, arm-controller and gripper-controller ports. On that NUC, use the
@@ -239,8 +255,7 @@ Logs go to `<output_dir>/<run_name>/rollout.log` unless you set `--rollout_log`.
 
 - `0` / `1` start one READY slot. Space starts all READY slots. With one WS
   connection use `0`, even if the connected profile is robot1.
-- `r` / `t` repeat reset for a READY slot in manual mode. A reset adds no
-  episode. Start and reset keys only apply to slots already READY when pressed.
+- `r` / `t` reset a READY or BLOCKED slot. A reset adds no episode.
   Escape sequences and bracketed paste are ignored.
 - `m` toggles manual/auto. Auto starts waiting robots. Running episodes continue.
 - `q` or loss of terminal input stops training without requesting a checkpoint.
@@ -340,7 +355,7 @@ start, reads a fresh observation on start and resets after every episode.
 the robot in DONE until you discard its last episode or exit.
 
 - GPU dashboard, no Enter required. `0` / `1` start one READY robot. Space starts
-  all currently READY robots. `r` / `t` repeat reset on READY robot0 / robot1.
+  all currently READY robots. `r` / `t` reset READY or BLOCKED robot0 / robot1.
 - `D` / `F` discard robot0 / robot1. During rollout this stops further actions
   and resets that robot. An RPC already sent can still finish. In READY or DONE
   it deletes the last completed episode. Both remove the corresponding videos

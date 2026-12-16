@@ -8,7 +8,7 @@ import time
 
 import numpy as np
 
-from expo_ft.env.contract import model_inputs
+from expo_ft.env.contract import EpisodeStartCancelled, model_inputs
 
 
 def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, stopped,
@@ -104,19 +104,32 @@ def collect_round(envs, sample_actions, replan_steps, control_hz, dashboard=None
     stopped = dashboard.stopped if dashboard else threading.Event()
 
     def collect(i, env):
-        progress = dashboard.wait_for_start(i, env.reset_only) if dashboard else None
-        episode = collect_episode(env, sample_actions, replan_steps, control_hz,
-                                  robot_id=i if robot_ids is None else robot_ids[i],
-                                  stopped=stopped, progress=progress)
-        if dashboard and episode is not None:
-            dashboard.finish(i, episode)
-        return episode
+        while not stopped.is_set():
+            progress = dashboard.wait_for_start(i, env.reset_only) if dashboard else None
+            try:
+                episode = collect_episode(env, sample_actions, replan_steps, control_hz,
+                                          robot_id=i if robot_ids is None else robot_ids[i],
+                                          stopped=stopped, progress=progress)
+            except EpisodeStartCancelled as exc:
+                if dashboard:
+                    dashboard.home_checked(i, exc.result)
+                elif exc.result["state"] == "blocked":
+                    # Headless runs let healthy peers finish before failing the round.
+                    return exc
+                continue
+            if dashboard and episode is not None:
+                dashboard.finish(i, episode)
+            return episode
 
     with ThreadPoolExecutor(max_workers=len(envs)) as workers:
         try:
             episodes = [workers.submit(collect, i, env) for i, env in enumerate(envs)]
             wait_for_workers(episodes, dashboard)
-            return [episode.result() for episode in episodes]
+            results = [episode.result() for episode in episodes]
+            for result in results:
+                if isinstance(result, EpisodeStartCancelled):
+                    raise result
+            return results
         except BaseException:
             if dashboard:
                 dashboard.stop()

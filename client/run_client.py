@@ -159,15 +159,12 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                     if env is None:
                         response = {"status": "error", "message": f"Environment {env_id} not found"}
                     elif operation == "reset_only":
-                        env.reset(return_observation=False)
-                        response = {"status": "success"}
+                        response = {"status": "success", "home": env.reset_for_episode()}
                     elif operation == "start_episode":
-                        if env.profile_eval:
-                            env.begin_eval_episode()
-                        obs = env.get_observation()
-                        if frame is not None:
-                            obs = frame.observation(obs)
-                        response = {"status": "success", "observation": obs}
+                        home, obs = env.start_episode(record_eval=env.profile_eval)
+                        response = {"status": "success", "home": home}
+                        if obs is not None:
+                            response["observation"] = frame.observation(obs) if frame is not None else obs
                     elif operation == "discard_episode":
                         if not env.profile_eval:
                             raise ValueError("Only profile evaluation supports discard")

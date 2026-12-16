@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from expo_ft.env.dashboard import draw, live_hz
+from expo_ft.env.dashboard import draw, home_status, live_hz
 
 
 class TrainingStopped(Exception):
@@ -23,6 +23,7 @@ class RobotProgress:
         self.episodes = self.successes = self.transitions = 0
         self.last = "-"
         self.status = "RESETTING"
+        self.notice = ""
         self.step_times = deque(maxlen=11)
         self.steps = self.human = self.handoffs = 0
         self.started = None
@@ -75,21 +76,23 @@ class TrainingDashboard:
         with self.condition:
             self.check()
             robot.status = "RESETTING"
-        reset()
+            robot.notice = ""
+        result = reset()
         with self.condition:
             robot.status = "WAITING"
+        return result
 
-    def ready(self, round_id):
+    def ready(self, round_id, reset_results):
         with self.condition:
             self._read_pending()
             self.check()
             self.round = round_id
             self.phase = "Rollout"
-            for robot in self.robots:
+            for robot, result in zip(self.robots, reset_results, strict=True):
                 robot.steps = robot.human = robot.handoffs = 0
                 robot.seconds = 0.0
                 robot.step_times.clear()
-                robot.status = "STARTING" if self.auto else "READY"
+                self._apply_home_result(robot, result)
 
     def handle_key(self, key):
         if key == "q":
@@ -99,32 +102,40 @@ class TrainingDashboard:
             if key == "m":
                 self.auto = not self.auto
             for i, robot in enumerate(self.robots):
-                if robot.status != "READY":
-                    continue
-                if self.auto or key in (" ", str(i)):
-                    robot.status = "STARTING"
-                elif i < 2 and key == "rt"[i]:
+                if robot.status in ("READY", "BLOCKED") and i < 2 and key == "rt"[i]:
                     robot.status = "RESETTING"
+                    robot.notice = ""
+                elif robot.status == "READY" and (self.auto or key in (" ", str(i))):
+                    robot.status = "STARTING"
             self.condition.notify_all()
+
+    def _apply_home_result(self, robot, result):
+        robot.started = None
+        robot.status, robot.notice = home_status(result)
+        if self.auto and robot.status == "READY":
+            robot.status = "STARTING"
+
+    def home_checked(self, slot, result):
+        with self.condition:
+            self._read_pending()
+            self.check()
+            self._apply_home_result(self.robots[slot], result)
 
     def wait_for_start(self, slot, reset):
         """Called by the robot's worker, which owns its socket until episode end."""
         robot = self.robots[slot]
         while True:
             with self.condition:
-                self.condition.wait_for(lambda: robot.status != "READY" or self.stopped.is_set())
+                self.condition.wait_for(lambda: robot.status not in ("READY", "BLOCKED") or self.stopped.is_set())
                 self.check()
                 if robot.status == "STARTING":
                     robot.started = time.monotonic()
+                    robot.notice = ""
                     robot.status = "RUNNING"
                     return robot
                 if robot.status != "RESETTING":
                     raise RuntimeError(f"Unexpected status before rollout: {robot.status}")
-            reset()  # Never hold the UI lock during a physical reset.
-            with self.condition:
-                self._read_pending()
-                self.check()
-                robot.status = "STARTING" if self.auto else "READY"
+            self.home_checked(slot, reset())  # Reset outside the UI lock.
 
     def finish(self, slot, episode):
         with self.condition:
@@ -137,7 +148,7 @@ class TrainingDashboard:
     def lines(self):
         mode = "AUTO" if self.auto else "MANUAL"
         lines = [f"Online FT   {mode}   Round {self.round}   Policy {self.policy_step}   {self.phase}",
-                 "0/1 start   Space start READY   r/t reset (manual)   m auto/manual   q quit"]
+                 "0/1 start   Space start READY   r/t reset READY or BLOCKED   m auto/manual   q quit"]
         total = 0
         for i, robot in enumerate(self.robots):
             running = robot.started is not None
@@ -151,6 +162,8 @@ class TrainingDashboard:
                           f"({rate:.0%})  last {robot.last}  transitions {transitions:,}",
                           f"        step {robot.steps}/{self.max_steps}  {hz_text} Hz  "
                           f"human {robot.human}  {seconds:.1f}s"])
+            if robot.notice:
+                lines.append(f"        {robot.notice}")
         lines.extend(["", f"Total transitions: {total:,}"])
         return lines
 

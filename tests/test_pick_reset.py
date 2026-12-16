@@ -101,3 +101,78 @@ def test_dynamic_pick_keeps_offset_on_every_reset(pick_env):
         assert np.all((.02 <= abs(offset[:2])) & (abs(offset[:2]) <= .055))
         np.testing.assert_array_equal(offset[2:], [-.08, 0., 0., 0.])
     env._robot.update_pose.assert_not_called()
+
+
+def test_deferred_reset_verifies_before_drop_and_after_final_home(pick_env):
+    env = pick_env()
+    target = env.reset_joints
+    env._robot.get_joint_positions.side_effect = [target + .2, target, target]
+    env.get_info_for_step(OBS, manual_override="success")
+    assert env.reset_for_episode()["state"] == "ready"
+    assert [c[0] for c in env._robot.method_calls] == [
+        "update_joints", "get_joint_positions", "update_joints", "get_joint_positions",
+        "get_ee_pose", "update_pose", "update_gripper", "move_up", "base_reset", "get_joint_positions",
+    ]
+
+
+def test_failed_home_blocks_drop_and_consumes_success(pick_env):
+    env = pick_env()
+    rpc = env._robot
+    target = env.reset_joints
+    rpc.get_joint_positions.side_effect = [target + .2, target + .2, target, target]
+    env.get_info_for_step(OBS, manual_override="success")
+    blocked = env.reset_for_episode()
+    assert blocked["state"] == "blocked"
+    assert env.start_episode() == (blocked, None)
+    assert [c[0] for c in rpc.method_calls] == ["update_joints", "get_joint_positions"] * 2
+    assert env.reset_for_episode()["state"] == "ready"
+    assert env.start_episode()[1] is OBS
+    rpc.get_ee_pose.assert_not_called()
+    rpc.base_reset.assert_called_once()
+
+
+def test_drift_after_start_recovery_never_retries_twice(pick_env, tmp_path):
+    env = pick_env()
+    env.video_dir = tmp_path
+    target = env.reset_joints
+    rpc = env._robot
+    rpc.get_joint_positions.side_effect = [target, target + .2, target, target + .2]
+    env.reset_for_episode()
+    env.get_observation = Mock()
+    recovered, obs = env.start_episode(record_eval=True)
+    assert recovered["state"] == "recovered" and obs is None
+    blocked, obs = env.start_episode(record_eval=True)
+    assert blocked["state"] == "blocked" and obs is None
+    assert env.start_episode(record_eval=True) == (blocked, None)
+    assert rpc.get_joint_positions.call_count == 4
+    rpc.update_joints.assert_called_once_with(target, velocity=False, blocking=True)
+    assert env.camera_reader.require_fresh.call_count == 2
+    env.get_observation.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("reading", [[0.] * 6, [np.nan] * 7, OSError("no telemetry")])
+def test_invalid_joint_read_never_authorizes_retry(pick_env, reading):
+    env = pick_env()
+    env._robot.get_joint_positions.side_effect = [reading]
+    assert env.reset_for_episode()["state"] == "blocked"
+    env._robot.update_joints.assert_not_called()
+
+
+@pytest.mark.parametrize("random, target", [(True, np.zeros(7)), (False, np.full(7, np.nan))])
+def test_invalid_target_blocks_both_start_and_reset_before_motion(pick_env, random, target):
+    env = pick_env()
+    env.reset_random, env.reset_joints = random, target
+    env._robot.get_joint_positions.return_value = np.zeros(7)
+    assert env.start_episode()[0]["state"] == "blocked"
+    assert env.reset_for_episode()["state"] == "blocked"
+    assert not env._robot.method_calls
+
+
+def test_configured_joint_tolerance_is_inclusive(pick_env):
+    env = pick_env()
+    env.reset_joint_tolerance_rad = .025
+    env.reset_joints = np.zeros(7)
+    env._robot.get_joint_positions.return_value = [0.] * 6 + [-.025]
+    assert env.reset_for_episode()["state"] == "ready"
+    env._robot.update_joints.assert_not_called()

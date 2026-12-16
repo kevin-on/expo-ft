@@ -13,7 +13,7 @@ import jax
 import numpy as np
 import pytest
 
-from expo_ft.env.contract import MODEL_KEYS
+from expo_ft.env.contract import EpisodeStartCancelled, MODEL_KEYS
 from expo_ft.env.training_dashboard import TrainingDashboard, TrainingStopped
 import train_multi_robot as trainer
 from train_multi_robot import restore_round, save_round, training_rounds
@@ -33,6 +33,7 @@ class Env:
         if self.reset_barrier is not None:
             self.reset_barrier.wait(timeout=5)
         self.events.append(("reset_done", self.resets, self.slot))
+        return {"state": "ready"}
 
     def start_episode(self):
         self.events.append(("start", self.resets, self.slot))
@@ -362,7 +363,7 @@ def test_reset_overlaps_updates_but_initial_observation_waits_for_both():
             if self.resets == 1:
                 reset_started.set()
                 assert update_dispatched.wait(5), "update did not overlap reset"
-            super().reset_only()
+            return super().reset_only()
 
         def start_episode(self):
             if self.resets == 2:
@@ -395,14 +396,17 @@ def test_dashboard_drains_input_before_round_and_individual_ready():
     with os.fdopen(reader, "rb"), os.fdopen(writer, "wb", buffering=0) as keys:
         ui._fd = reader
         keys.write(b"0 1rt")
-        ui.ready(1)
+        ui.ready(1, [{"state": "ready"}] * 2)
         assert [r.status for r in ui.robots] == ["READY", "READY"]
 
         ui.handle_key("r")
         with ThreadPoolExecutor(max_workers=1) as worker:
             try:
                 # Both start keys arrive while robot0 is resetting. Only robot1 is READY.
-                start = worker.submit(ui.wait_for_start, 0, lambda: keys.write(b"01"))
+                def reset():
+                    keys.write(b"01")
+                    return {"state": "ready"}
+                start = worker.submit(ui.wait_for_start, 0, reset)
                 with ui.condition:
                     assert ui.condition.wait_for(lambda: ui.robots[1].status == "STARTING", timeout=2)
                     assert ui.robots[0].status == "READY"
@@ -414,7 +418,7 @@ def test_dashboard_drains_input_before_round_and_individual_ready():
 
 def test_dashboard_skips_split_escape_sequences_and_stops_on_eof():
     ui = TrainingDashboard(2, 10, "manual")
-    ui.ready(1)
+    ui.ready(1, [{"state": "ready"}] * 2)
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb"), ui.condition:
         ui._fd = reader
@@ -443,7 +447,7 @@ def test_training_dashboard_starts_independently_and_waits_for_the_round():
             if self.slot == 1 and self.resets == 1:
                 resetting.set()
                 assert release.wait(5)
-            super().reset_only()
+            return super().reset_only()
 
         def step(self, action):
             super().step(action)
@@ -499,6 +503,77 @@ def test_training_dashboard_starts_independently_and_waits_for_the_round():
     assert [metrics["updates"] for *_, metrics in rounds] == [2, 2]
 
 
+@pytest.mark.parametrize("mode,issue", [
+    ("manual", "recovered"), ("auto", "recovered"), ("manual", "blocked"), ("auto", "blocked"),
+    ("auto", "blocked_reset"),
+])
+def test_joint_check_cancels_only_one_start_and_keeps_round_intact(mode, issue):
+    events = []
+    batches = Batches(events)
+    ui = TrainingDashboard(2, 10, mode)
+
+    class Arm(Env):
+        checks = 0
+
+        def reset_only(self):
+            result = super().reset_only()
+            if issue == "blocked_reset" and self.resets == 1:
+                return {"state": "blocked", "message": "reset mismatch"}
+            return result
+
+        def start_episode(self):
+            self.checks += 1
+            if self.checks == 1 and issue != "blocked_reset":
+                raise EpisodeStartCancelled({"state": issue, "message": "start mismatch"})
+            return super().start_episode()
+
+    def wait_for(*statuses):
+        deadline = time.monotonic() + 5
+        while tuple(robot.status for robot in ui.robots) != statuses:
+            assert time.monotonic() < deadline, ui.lines()
+            time.sleep(.005)
+
+    arm = Arm(0, 2, events)
+    with ThreadPoolExecutor(1) as pool:
+        run = pool.submit(run_rounds, arguments(max_steps=4), Agent(events), batches,
+                          [arm, Env(1, 2, events)], dashboard=ui)
+        try:
+            if mode == "manual":
+                wait_for("READY", "READY")
+                ui.handle_key(" ")
+            if issue in ("blocked", "blocked_reset"):
+                wait_for("BLOCKED", "DONE")
+                ui.handle_key(" ")
+                assert ui.robots[0].status == "BLOCKED" and not arm.index
+                assert not batches.episodes and not batches.calls
+                ui.handle_key("r")
+            if mode == "manual":
+                wait_for("READY", "DONE")
+                assert not arm.index and not batches.episodes
+                ui.handle_key("0")
+            rounds = run.result(timeout=5)
+        finally:
+            ui.stop()
+    assert arm.resets == (1 if issue == "recovered" else 2)
+    assert arm.checks == (1 if issue == "blocked_reset" else 2)
+    assert [robot.episodes for robot in ui.robots] == [1, 1]
+    assert len(rounds) == 1 and len(batches.episodes) == 2 and batches.calls == 2
+
+
+def test_headless_block_waits_for_peer_and_never_inserts_partial_round():
+    class Blocked(Env):
+        def start_episode(self):
+            raise EpisodeStartCancelled({"state": "blocked", "message": "joint check failed"})
+
+    events = []
+    batches = Batches(events)
+    envs = [Blocked(0, 2, events), Env(1, 2, events)]
+    with pytest.raises(EpisodeStartCancelled, match="joint check failed"):
+        run_rounds(arguments(), Agent(events), batches, envs)
+    assert ("done", 1, 1) in events
+    assert not batches.episodes and not batches.calls
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_dashboard_quit_or_reset_error_wakes_idle_and_blocked_workers(failure):
     events = []
@@ -515,7 +590,7 @@ def test_dashboard_quit_or_reset_error_wakes_idle_and_blocked_workers(failure):
         def reset_only(self):
             if self.resets:
                 raise RuntimeError("manual reset failed")
-            super().reset_only()
+            return super().reset_only()
 
     envs = [Arm(i, 2, events) for i in range(2)]
     with ThreadPoolExecutor(max_workers=1) as driver:
@@ -687,7 +762,7 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
             if self.resets == 0 and self.slot == 1 and fault == "reset":
                 assert blocked.wait(5)
                 raise failure
-            super().reset_only()
+            return super().reset_only()
 
         def close(self):
             super().close()

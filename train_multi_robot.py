@@ -69,7 +69,7 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
     while state["steps"] < args.max_steps:
         wait_for_workers(resets, dashboard)
         if dashboard:
-            dashboard.ready(state["round"] + 1)
+            dashboard.ready(state["round"] + 1, [reset.result() for reset in resets])
         episodes = collect_round(envs, sample, args.replan_steps, args.config_task.control_hz, dashboard)
         round_steps = sum(len(episode["transitions"]) for episode in episodes)
         for buffer, episode in zip(batches.replay_buffers, episodes, strict=True):

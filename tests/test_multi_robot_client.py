@@ -17,7 +17,7 @@ from openpi_client import msgpack_numpy
 
 from client import run_client
 from client.real_utils.model_frame import ModelFrame
-from expo_ft.env.contract import IMAGE_KEYS, MODEL_KEYS, TASK_KEYS, task_settings
+from expo_ft.env.contract import EpisodeStartCancelled, IMAGE_KEYS, MODEL_KEYS, TASK_KEYS, task_settings
 from expo_ft.env.env_client import EnvClient, EnvClientWrapper
 
 
@@ -47,6 +47,15 @@ class FakeEnv:
     def reset(self, *, return_observation=True):
         self.resets += 1
         return self.get_observation() if return_observation else None
+
+    def reset_for_episode(self):
+        self.reset(return_observation=False)
+        return {"state": "ready"}
+
+    def start_episode(self, *, record_eval):
+        if record_eval:
+            self.begin_eval_episode()
+        return {"state": "ready"}, self.get_observation()
 
     def get_observation(self):
         self.observations += 1
@@ -298,7 +307,7 @@ def test_droid_forwards_supported_hardware_kwargs_without_loading_sdk():
         def close_cameras(self):
             self.camera_close_calls += 1
 
-    namespace = {'RobotEnv': RobotEnv}
+    namespace = {'RobotEnv': RobotEnv, 'np': np}
     exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), 'exec'), namespace)
     hardware = dict(robot_server_ip='172.16.0.1', robot_server_port=4243,
                     camera_serials=['a', 'b'], wrist_camera_serial='b',
@@ -561,6 +570,25 @@ def test_deferred_reset_failure_is_not_retried(workstation, monkeypatch):
         assert len(FakeEnv.instances) == 1
         assert FakeEnv.instances[0].resets == 1
         assert env.client._server is None
+
+
+def test_cancelled_starts_keep_the_same_connection(workstation, monkeypatch):
+    with serve_workstation(workstation) as env:
+        assert env.reset_only()["state"] == "ready"
+        robot = FakeEnv.instances[0]
+        connection = env.client._conn
+        for state in ("recovered", "blocked"):
+            result = {"state": state, "message": "joint check"}
+            with monkeypatch.context() as patch:
+                patch.setattr(robot, "start_episode", lambda **kwargs: (result, None))
+                with pytest.raises(EpisodeStartCancelled) as cancelled:
+                    env.start_episode()
+                assert cancelled.value.result == result
+        assert robot.observations == 0
+        env.reset_only()
+        env.start_episode()
+        assert env.client._conn is connection
+        assert (robot.resets, robot.observations) == (2, 1)
 
 
 def test_profile_eval_disables_spacemouse_and_routes_discard(workstation, monkeypatch):

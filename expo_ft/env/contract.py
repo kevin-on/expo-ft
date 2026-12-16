@@ -5,6 +5,14 @@ MODEL_KEYS = (*IMAGE_KEYS, 'cartesian_position', 'gripper_position')
 TASK_KEYS = ('auto_reset_steps', 'control_hz', 'action_space', 'gripper_action_space', 'language_instruction')
 
 
+class EpisodeStartCancelled(Exception):
+    """A single robot must wait for another start or an explicit reset."""
+
+    def __init__(self, result):
+        self.result = result
+        super().__init__(result["message"])
+
+
 def model_inputs(observation):
     result = {key: observation[key] for key in MODEL_KEYS}
     if 'prompt' in observation:

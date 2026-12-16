@@ -39,8 +39,13 @@ class DroidEnv(RobotEnv):
         camera_extrinsics = None,
         record_camera = None,
         read_all_camera_eyes = False,
+        reset_joint_tolerance_rad = 0.1,
         **kwargs,
     ):
+        self.reset_joint_tolerance_rad = float(reset_joint_tolerance_rad)
+        if not np.isfinite(self.reset_joint_tolerance_rad) or self.reset_joint_tolerance_rad <= 0:
+            raise ValueError("reset_joint_tolerance_rad must be finite and positive")
+        self._home_result = {"state": "ready"}
         robot_kwargs = {key: kwargs[key] for key in (
             "robot_server_ip", "robot_server_port", "launch_controller",
             "camera_serials", "wrist_camera_serial",
@@ -124,20 +129,77 @@ class DroidEnv(RobotEnv):
 
     def reset(self, *, return_observation=True):
         self._before_reset()
+        return self._reset_robot(return_observation)
+
+    def _reset_robot(self, return_observation):
         self._steps_since_reset = 0
         self._raw_frame_buffer = []
         self._record_frame_buffer = []
         self._video_frames = {"side": [], "wrist": [], "record": []}
         super().reset(randomize=self.reset_random)
         self.camera_reader.require_fresh(time.time_ns() / 1e6)
-        if not return_observation:
-            self.prev_obs = None
-            self.done, self.success, self.reward, self.info = False, False, 0, {}
-        return self.get_observation() if return_observation else None
+        if return_observation:
+            return self.get_observation()
+        self.prev_obs = None
+        self.done, self.success, self.reward, self.info = False, False, 0, {}
 
-    def _before_reset(self):
+    def _before_reset(self, *, verify_home=False):
         """Override in subclasses to e.g. reset detector sequence and move_up before reset."""
         pass
+
+    def _home_config_error(self):
+        if self.reset_random or np.shape(self.reset_joints) != (7,) or not np.isfinite(self.reset_joints).all():
+            return {"state": "blocked", "message": "Expected seven fixed, finite reset joints"}
+
+    def verify_joint_home(self, *, retry=True):
+        """Retry only a measured mismatch, without replaying the task reset or gripper motion."""
+        invalid = self._home_config_error()
+        if invalid:
+            return invalid
+        target = self.reset_joints
+        tolerance = self.reset_joint_tolerance_rad
+        for attempt in range(2 if retry else 1):
+            try:
+                if attempt:
+                    self._robot.update_joints(target, velocity=False, blocking=True)
+                    self.camera_reader.require_fresh(time.time_ns() / 1e6)
+                actual = np.asarray(self._robot.get_joint_positions(), dtype=np.float64)
+            except Exception as exc:
+                return {"state": "blocked", "message": f"Joint home check failed: {exc}"}
+            if actual.shape != (7,) or not np.isfinite(actual).all():
+                return {"state": "blocked", "message": "Invalid joint telemetry"}
+            error = np.max(np.abs(actual - target))
+            logging.info("Joint home target=%s actual=%s max_error=%.5f tolerance=%.5f retry=%s",
+                         target, actual, error, tolerance, bool(attempt))
+            if error <= tolerance:
+                if attempt:
+                    return {"state": "recovered", "message": "Joint home recovered"}
+                return {"state": "ready"}
+        return {"state": "blocked", "message": f"Joint error {error:.4f} rad exceeds {tolerance:.4f} rad"}
+
+    def reset_for_episode(self):
+        """Only an explicit reset can clear a blocked start."""
+        result = self._home_config_error() or self._before_reset(verify_home=True)
+        if result is None:
+            self._reset_robot(return_observation=False)
+            result = self.verify_joint_home()
+        self._home_result = result
+        return result
+
+    def start_episode(self, *, record_eval=False):
+        """Check again after waiting for the learner or operator, before creating a video."""
+        previous = self._home_result["state"]
+        if previous == "ready":
+            self._home_result = self.verify_joint_home()
+        elif previous == "recovered":
+            self._home_result = self.verify_joint_home(retry=False)
+        elif previous != "blocked":
+            raise ValueError(f"Unknown joint home state: {previous}")
+        if self._home_result["state"] != "ready":
+            return self._home_result, None
+        if record_eval:
+            self.begin_eval_episode()
+        return self._home_result, self.get_observation()
 
     def get_info_for_step(self, raw_obs=None, *, manual_override=None):
         if raw_obs is None:
@@ -388,7 +450,7 @@ class PickBlocksEnv(DroidEnv):
         # A terminal observation can finish while the dashboard is cancelling the episode.
         self.done, self.success = False, False
 
-    def _before_reset(self):
+    def _before_reset(self, *, verify_home=False):
         if self.pick_detector is not None:
             self.pick_detector.reset_sequence()
         if self._recorder is not None:
@@ -402,6 +464,10 @@ class PickBlocksEnv(DroidEnv):
             if not drop:
                 return
             self._robot.update_joints(self.reset_joints, velocity=False, blocking=True)
+            if verify_home:
+                result = self.verify_joint_home()
+                if result["state"] == "blocked":
+                    return result
             target = np.array(self._robot.get_ee_pose(), dtype=np.float64, copy=True)
             if target.shape != (6,) or not np.isfinite(target).all():
                 raise ValueError("Center drop requires a finite six-value reset pose")
@@ -524,7 +590,7 @@ class Light2Env(DroidEnv):
             detect_size=self.detect_size,
         )
 
-    def _before_reset(self):
+    def _before_reset(self, *, verify_home=False):
         if self.light_detector is not None:
             self.light_detector.reset_sequence()
         self._robot.update_gripper(1, velocity=False, blocking=True)

@@ -18,6 +18,7 @@ import numpy as np
 import websockets.sync.server
 import websockets.exceptions
 from openpi_client import msgpack_numpy
+from expo_ft.env.contract import EpisodeStartCancelled
 
 # Errors during an operation that just mean the connection dropped: close it and
 # wait for the rollout client to redial, then retry.
@@ -200,12 +201,18 @@ class EnvClient:
     def reset_only(self, env_id: str):
         """Reset the robot without reading an initial observation."""
         self._last_info = None
-        self._call_operation("reset_only", {"env_id": env_id})
+        return self._call_operation("reset_only", {"env_id": env_id})["home"]
 
     def start_episode(self, env_id: str) -> dict:
         """Read a fresh initial observation without checking termination."""
         self._last_info = None
-        return self._call_operation("start_episode", {"env_id": env_id})["observation"]
+        response = self._call_operation("start_episode", {"env_id": env_id})
+        home = response["home"]
+        if home["state"] == "ready":
+            return response["observation"]
+        if home["state"] in ("recovered", "blocked"):
+            raise EpisodeStartCancelled(home)
+        raise ValueError(f"Unknown joint home state: {home['state']}")
 
     def discard_episode(self, env_id: str, number: int):
         self._call_operation("discard_episode", {"env_id": env_id, "episode": number})
@@ -331,7 +338,7 @@ class EnvClientWrapper:
 
     def reset_only(self):
         """Used with recover=False while learner updates overlap the robot reset."""
-        self._call("reset_only", lambda: self.client.reset_only(self.env_id))
+        return self._call("reset_only", lambda: self.client.reset_only(self.env_id))
 
     def start_episode(self):
         return self._call("start_episode", lambda: self.client.start_episode(self.env_id))

@@ -13,7 +13,7 @@ import pytest
 
 import eval_multi_robot as evaluator
 from expo_ft.env import dashboard, robot_eval, rollout
-from expo_ft.env.contract import MODEL_KEYS, task_settings
+from expo_ft.env.contract import EpisodeStartCancelled, MODEL_KEYS, task_settings
 
 
 class Env:
@@ -29,6 +29,7 @@ class Env:
     def reset_only(self):
         self.resets += 1
         self.index = 0
+        return {"state": "ready"}
 
     def start_episode(self):
         self.script, self.success = self.scripts[self.starts]
@@ -185,7 +186,7 @@ def test_one_robot_can_finish_while_peer_resets(monkeypatch, tmp_path):
 
     def delayed_reset():
         assert release.wait(2)
-        original_reset()
+        return original_reset()
 
     env1.reset_only = delayed_reset
 
@@ -211,6 +212,48 @@ def test_one_robot_can_finish_while_peer_resets(monkeypatch, tmp_path):
     assert result["overall"] == dict(episodes=2, success_rate=0.5, mean_return=0.5, mean_steps=1.5)
     assert [cmd.item() for cmd in env0.commands] == [10, 11]
     assert env0.closed and env1.closed
+
+
+def test_eval_block_and_recovery_require_new_start_without_counting_attempts(monkeypatch, tmp_path):
+    class Arm(Env):
+        checks = 0
+
+        def reset_only(self):
+            result = super().reset_only()
+            if self.resets == 1:
+                return {"state": "blocked", "message": "reset failed"}
+            return result
+
+        def start_episode(self):
+            self.checks += 1
+            if self.checks == 1:
+                raise EpisodeStartCancelled({"state": "recovered", "message": "recovered"})
+            if self.checks == 2:
+                raise EpisodeStartCancelled({"state": "blocked", "message": "drift"})
+            return super().start_episode()
+
+    script = [([("policy", 1)], True)]
+    envs = {0: Env(0, script), 1: Arm(1, script)}
+
+    def command(robots):
+        robot = robots[1]
+        if robots[0].status == "READY":
+            return " "
+        if robots[0].status != "DONE":
+            return
+        if robot.status == "BLOCKED":
+            assert not robot.episodes and not envs[1].commands
+            return "t"
+        if robot.status == "READY":
+            assert not robot.episodes and not envs[1].starts
+            return "1"
+        if robot.status == "DONE":
+            return "q"
+
+    use_keyboard(monkeypatch, command)
+    evaluator.evaluate(None, envs, sample, 1, 2, 100000, 2, tmp_path)
+    assert (envs[1].resets, envs[1].checks, envs[1].starts) == (4, 3, 1)
+    assert json.loads((tmp_path / "results.json").read_text())["overall"]["episodes"] == 2
 
 
 @pytest.mark.parametrize("terminal", [False, True])

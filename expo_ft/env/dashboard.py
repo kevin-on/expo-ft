@@ -2,6 +2,18 @@
 import time
 
 
+def home_status(result):
+    """Recovery is a notice. Only a blocked robot needs an explicit reset."""
+    state = result["state"]
+    if state == "ready":
+        return "READY", ""
+    if state == "recovered":
+        return "READY", result["message"]
+    if state == "blocked":
+        return "BLOCKED", result["message"]
+    raise ValueError(f"Unknown joint home state: {state}")
+
+
 def live_hz(step_times):
     times = step_times.copy()  # The worker can append during a redraw.
     if len(times) < 2:
