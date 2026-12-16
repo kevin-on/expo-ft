@@ -88,6 +88,7 @@ def cameras(monkeypatch, droid_source):
             self.retrieved.append(view)
             value = {"LEFT": 17, "RIGHT": 29, "SIDE_BY_SIDE": 41}[view]
             frame.data = np.full((2, 3, 3), [value, value + 1, value + 2], np.uint8)
+            return 0
 
         def retrieve_measure(self, *_args, **_kwargs):
             raise AssertionError("RGB-only profiles must not retrieve depth")
