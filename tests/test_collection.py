@@ -216,13 +216,14 @@ def test_bounded_worker_freezes_and_orders_rows_and_omits_duplicate_video(collec
                 "exterior_image_2_left": obs["image"], "cartesian_position": obs["state"]}
 
     def video(path, **kwargs):
+        assert kwargs["fps"] == 10
         assert kwargs["output_params"][-2:] == ["-threads", "2"]
         videos[Path(path).name] = Mock()
         return videos[Path(path).name]
 
     monkeypatch.setattr(collect, "collection_observation", transform)
     monkeypatch.setattr(collect.imageio, "get_writer", video)
-    recorder = collect.CollectionRecorder(None, tmp_path, True, (4, 2), max_pending=2)
+    recorder = collect.CollectionRecorder(SimpleNamespace(control_hz=10), tmp_path, True, (4, 2), max_pending=2)
     obs = {"image": np.zeros((2, 4, 3), np.uint8), "state": np.zeros(6)}
     action = {"executed_action": np.zeros(7)}
     try:
@@ -271,7 +272,7 @@ def test_storage_failure_reaches_control_thread_and_closes_files(collect, monkey
     monkeypatch.setattr(collect.h5py, "File", Mock(return_value=file))
     monkeypatch.setattr(collect.imageio, "get_writer", Mock(return_value=video))
     monkeypatch.setattr(collect, "write_dict_to_hdf5", Mock(side_effect=OSError("disk full")))
-    recorder = collect.CollectionRecorder(None, tmp_path, True, (4, 2))
+    recorder = collect.CollectionRecorder(SimpleNamespace(control_hz=10), tmp_path, True, (4, 2))
     recorder.submit({}, {})
     with pytest.raises(OSError, match="disk full"):
         recorder.pending[0].result(timeout=1)

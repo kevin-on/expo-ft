@@ -246,8 +246,9 @@ Profile clients save `side.mp4` and `wrist.mp4` at their native capture resoluti
 before policy resize or reflection. Encoding runs in a background worker with
 bounded pending work and two FFmpeg threads; shutdown finishes outstanding saves.
 If encoding falls behind, the next completed episode waits for the prior save
-instead of accumulating an unbounded queue. The video playback
-rate remains 30 FPS and is not the measured control Hz.
+instead of accumulating an unbounded queue. Training and evaluation observation
+videos play at the task's configured `control_hz` (10 FPS for pick, 30 FPS for
+dynamic pick). A dedicated HQ camera uses its own `record_fps`.
 
 ### Interactive training
 

@@ -106,7 +106,7 @@ class DroidEnv(RobotEnv):
         self._ep_count = episode_offset
         self._episode_dir = None
         self._video_frames = {"side": [], "wrist": [], "record": []}
-        self._video_writer = EpisodeVideoWriter() if "camera_serials" in kwargs and video_dir else None
+        self._video_writer = EpisodeVideoWriter(fps=self.control_hz) if "camera_serials" in kwargs and video_dir else None
 
     def begin_episode(self):
         if not self.video_dir:
@@ -248,13 +248,13 @@ class DroidEnv(RobotEnv):
             if self.video_dir and self._raw_frame_buffer:
                 save_episode_video_to_disk(
                     self._raw_frame_buffer, self._episode_dir or self.video_dir, self._ep_count,
-                    episode_dir=self._episode_dir is not None,
+                    fps=self.control_hz, episode_dir=self._episode_dir is not None,
                 )
                 self._raw_frame_buffer = []
             if self.video_dir and self._record_frame_buffer:
                 save_episode_video_to_disk(
                     self._record_frame_buffer, self._episode_dir or self.video_dir, self._ep_count,
-                    prefix="record", episode_dir=self._episode_dir is not None,
+                    fps=self.control_hz, prefix="record", episode_dir=self._episode_dir is not None,
                 )
                 self._record_frame_buffer = []
             if self.video_dir:

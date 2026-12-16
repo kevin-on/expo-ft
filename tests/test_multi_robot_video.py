@@ -55,7 +55,7 @@ def robot_env(tmp_path):
     exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), 'exec'), namespace)
     env = namespace['DroidEnv'](env_usage="eval", camera_serials=['side', 'wrist'], side_camera_id='side_right',
                                 wrist_camera_id='wrist_left', video_dir=str(tmp_path), image_size=(4, 6),
-                                bounds=np.array([[-1., 1.]] * 3), auto_reset_steps=1)
+                                bounds=np.array([[-1., 1.]] * 3), auto_reset_steps=1, control_hz=10)
     env.detect = lambda _: (False, False)
     try:
         yield env
@@ -116,6 +116,7 @@ def test_delayed_encoder_owns_native_frames_across_reset_and_close(robot_env, mo
     saved = []
 
     def save(frames, directory, episode, **kwargs):
+        assert kwargs['fps'] == env.control_hz
         if kwargs['prefix'] == 'side':
             started.set()
             assert release.wait(2)
@@ -174,7 +175,7 @@ def test_encoder_bounds_pending_episodes_and_logs_one_view_failure(monkeypatch, 
             raise RuntimeError('encoder failed')
 
     monkeypatch.setattr(async_video, 'save_episode_video', save)
-    writer = async_video.EpisodeVideoWriter()
+    writer = async_video.EpisodeVideoWriter(fps=10)
     frame = np.zeros((10, 22, 3), dtype=np.uint8)
     try:
         writer.submit({'side': [frame.copy()]}, '/unused', 0)
@@ -192,6 +193,20 @@ def test_encoder_bounds_pending_episodes_and_logs_one_view_failure(monkeypatch, 
         writer.close()
     assert saved == [(0, 'side'), (1, 'side'), (1, 'wrist')]
     assert 'encoder failed' in caplog.text
+
+
+def test_sync_observation_videos_follow_control_hz(robot_env, tmp_path, monkeypatch):
+    rates = []
+    monkeypatch.setattr(vis_utils.imageio, "mimwrite", lambda *args, **kw: rates.append(kw["fps"]))
+    env = type(robot_env)(side_camera_id="side_right", wrist_camera_id="wrist_left",
+                          record_camera="wrist_left", bounds=robot_env.bounds, image_size=(4, 6),
+                          video_dir=str(tmp_path), control_hz=12)
+    try:
+        env.get_observation()
+        env.get_info_for_step(manual_override="success")
+        assert rates == [12, 12]
+    finally:
+        env.close()
 
 
 def test_save_always_preserves_resolution_and_limits_encoder_threads(tmp_path, monkeypatch):
@@ -262,6 +277,7 @@ def test_eval_discard_waits_for_completed_encoder_then_reuses_slot(robot_env, mo
     written = []
 
     def save(path, frames, **kwargs):
+        assert kwargs["fps"] == env.control_hz
         if Path(path).name == "side.mp4":
             started.set()
             assert release.wait(2)

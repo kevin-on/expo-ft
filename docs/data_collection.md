@@ -68,9 +68,10 @@ when the queue fills and aborts collection on write failure.
 HDF5 images use the task's `image_size`. MP4s default to 320×180,
 with `--video_save_width`, `--video_save_height`, and `--video-encoder-threads`
 available. MP4s are under `success/ID/recordings/MP4/`, one per saved physical
-view; the duplicate `exterior_image_2_left.mp4` is omitted. Playback is 30 FPS;
-terminal/HDF5 `recorded_fps` measures actual recorded action intervals and excludes
-reset and finalization. There is no empty `images/` directory.
+view. The duplicate `exterior_image_2_left.mp4` is omitted. Playback follows
+the task's configured `control_hz`. The terminal and HDF5 report `recorded_fps`
+from actual action intervals, excluding reset and finalization. There is no
+empty `images/` directory.
 
 ## Teleop and camera alignment
 
