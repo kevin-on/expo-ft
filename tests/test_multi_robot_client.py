@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import ml_collections
 import numpy as np
@@ -17,7 +18,7 @@ from openpi_client import msgpack_numpy
 
 from client import run_client
 from client.real_utils.model_frame import ModelFrame
-from expo_ft.env.contract import EpisodeStartCancelled, IMAGE_KEYS, MODEL_KEYS, TASK_KEYS, task_settings
+from expo_ft.env.contract import EpisodeStartCancelled, IMAGE_KEYS, MODEL_KEYS, TASK_KEYS, expected_camera_views, task_settings
 from expo_ft.env.env_client import EnvClient, EnvClientWrapper
 
 
@@ -77,16 +78,20 @@ class FakeEnv:
 def workstation(monkeypatch):
     task = ml_collections.ConfigDict(dict(
         env=FakeEnv, env_name='fake', env_type='droid', auto_reset_steps=4, robot_id=1,
+        side_camera_id="29838012_left", wrist_camera_id="12841040_right",
+        camera_serials=["29838012", "12841040"], wrist_camera_serial="12841040",
         control_hz=10, action_space='cartesian_velocity', gripper_action_space='velocity',
         language_instruction='pick', collect_max_lin_vel=1, collect_max_rot_vel=1, model_frame=MIRRORED,
     ))
     FakeEnv.instances = []
     monkeypatch.setattr(run_client, '_task_config', task)
     monkeypatch.setattr(run_client, 'load_task_config', lambda *args: task)
+    monkeypatch.setattr(run_client, 'check_cameras', lambda kwargs: None)
     monkeypatch.setattr(run_client, '_env_storage', {})
     monkeypatch.setattr(run_client, '_spacemouse_policy', SimpleNamespace(
         forward=lambda *args, **kwargs: (np.zeros(7), {})))
-    return dict(env_usage='train', expected_robot_id=1, expected_task_settings=task_settings(task))
+    return dict(env_usage='train', expected_robot_id=1, expected_task_settings=task_settings(task),
+                expected_camera_views=expected_camera_views([0, 1]))
 
 
 @contextmanager
@@ -178,6 +183,62 @@ def test_single_robot_training_accepts_robot1(workstation):
     with serve_workstation(workstation) as env:
         env.reset()
         assert len(FakeEnv.instances) == 1
+
+
+@pytest.mark.parametrize("expected_id", [None, 1])
+@pytest.mark.parametrize("change", [{"side_camera_id": "29838012_right"}, {"wrist_camera_id": "123_right"}, None])
+def test_wrong_or_missing_camera_contract_precedes_devices(workstation, monkeypatch, expected_id, change):
+    workstation["expected_robot_id"] = expected_id
+    if change:
+        workstation["expected_camera_views"]["1"].update(change)
+    else:
+        del workstation["expected_camera_views"]
+    monkeypatch.setattr(run_client, "check_cameras", lambda _: pytest.fail("device probe before contract"))
+    with serve_workstation(workstation) as env, pytest.raises(RuntimeError, match="camera mismatch"):
+        env.reset()
+    assert not FakeEnv.instances
+
+
+@pytest.mark.parametrize("usage,enabled", [("eval", True), ("train", False)])
+def test_no_intervention_needs_no_mouse(workstation, monkeypatch, usage, enabled):
+    run_client._task_config.enable_spacemouse = enabled
+    monkeypatch.setattr(run_client, "_spacemouse", lambda _: pytest.fail("unexpected mouse access"))
+    with serve_workstation(dict(workstation, env_usage=usage)) as env:
+        env.reset()
+        assert FakeEnv.instances[0].kwargs["launch_controller"] is False
+        assert env.step(np.zeros(7))[1] == "policy"
+
+
+def test_required_mouse_failure_precedes_robot_setup(workstation, monkeypatch):
+    def missing(task):
+        raise ValueError("SpaceMouse HID path not found")
+    monkeypatch.setattr(run_client, "_spacemouse", missing)
+    with serve_workstation(workstation) as env, pytest.raises(RuntimeError, match="HID path"):
+        env.reset()
+    assert not FakeEnv.instances
+
+
+@pytest.mark.parametrize("first_read", [True, False])
+def test_mouse_read_error_aborts_without_sending_an_action(workstation, monkeypatch, first_read):
+    from client.real_utils import spacemouse
+
+    state = SimpleNamespace(t=1, x=.25, y=0, z=0, roll=0, pitch=0, yaw=0, buttons=[0, 0])
+    device = Mock()
+    device.read.side_effect = ([] if first_read else [state]) + [OSError("HID read failed")]
+    run_client._task_config.spacemouse_device_path = "/dev/hidraw4"
+    monkeypatch.setattr(run_client, "_spacemouse_policy", None)
+    monkeypatch.setattr(spacemouse, "open_spacemouse", lambda *args: device)
+    with serve_workstation(workstation) as env:
+        if first_read:
+            with pytest.raises(RuntimeError, match="HID read failed"):
+                env.reset()
+            assert not FakeEnv.instances
+        else:
+            env.reset()
+            run_client._spacemouse_policy.spacemouse.thread.join(1)
+            with pytest.raises(RuntimeError, match="HID read failed"):
+                env.step(np.ones(7))
+            assert not FakeEnv.instances[0].actions
 
 
 def test_legacy_request_keeps_original_observation(workstation):
@@ -326,30 +387,16 @@ def test_droid_forwards_supported_hardware_kwargs_without_loading_sdk():
     assert legacy.camera_close_calls == 1
 
 
-def test_spacemouse_device_path_and_gripper_release(monkeypatch):
-    import importlib.util
-    import sys
-    opened = []
-    fake_hid = SimpleNamespace(path='/dev/hidraw6', vendor_id=1, product_id=2)
-    device = SimpleNamespace(read=lambda: None)
-    mouse = SimpleNamespace(
-        Enumeration=lambda: SimpleNamespace(find=lambda: [fake_hid]),
-        device_specs={'matching-model': SimpleNamespace(hid_id=(1, 2))},
-        open=lambda **kwargs: opened.append(kwargs) or device,
-    )
-    monkeypatch.setitem(sys.modules, 'pyspacemouse', mouse)
-    path = Path(__file__).parents[1] / 'client/real_utils/spacemouse.py'
-    spec = importlib.util.spec_from_file_location('_spacemouse_test', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.setattr(module.SpaceMouseExpert, '_read_spacemouse', lambda _: None)
-    policy = module.SpaceMousePolicy(device_path='/dev/hidraw6')
-    assert opened == [{'device': 'matching-model', 'path': '/dev/hidraw6'}]
-    assert policy.spacemouse.device is device
-    policy.spacemouse.latest_buttons = [1, 0]
+def test_spacemouse_gripper_release(monkeypatch):
+    from client.real_utils import spacemouse
+    state = SimpleNamespace(t=1, x=0, y=0, z=0, roll=0, pitch=0, yaw=0, buttons=[1, 0])
+    monkeypatch.setattr(spacemouse, "open_spacemouse", lambda *args: SimpleNamespace(read=lambda: state))
+    monkeypatch.setattr(spacemouse.SpaceMouseExpert, '_read_spacemouse', lambda _: None)
+    policy = spacemouse.SpaceMousePolicy()
     pressed, info = policy.forward(None, include_info=True)
     assert info['button_pressed'] and pressed[6] == 1
-    policy.spacemouse.latest_buttons = [0, 0]
+    state.t, state.buttons = 2, [0, 0]
+    policy.spacemouse._read_once()
     released, info = policy.forward(None, include_info=True)
     assert info['gripper_changed'] and released[6] == -1
     assert not policy.forward(None, include_info=True)[1]['gripper_changed']
@@ -409,12 +456,13 @@ def test_profile_loaded_once_and_workstation_does_not_redial(workstation, monkey
                            recover=False, lazy=True, timeout=2)
     port = env.client._server.socket.getsockname()[1]
     thread = threading.Thread(target=lambda: asyncio.run(run_client._run_client(
-        '127.0.0.1', port, 'task.py', 30, 'robot.json')), daemon=True)
+        '127.0.0.1', port, 'task.py', 30, 'robot.json', launch_controllers=True)), daemon=True)
     thread.start()
     try:
         env.reset()
         env.reset()
         assert loads == [('task.py', 'robot.json')]
+        assert FakeEnv.instances[0].kwargs['launch_controller'] is True
         assert 'robot_profile=robot.json task=task.py' in caplog.text
         assert 'mirror_robot_coordinates' in caplog.text
         assert 'control_hz' in caplog.text

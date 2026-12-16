@@ -1,15 +1,18 @@
 # Robot demonstration collection
 
 Run workstation commands from the EXPO repository root with `client/.venv`
-active. Use the companion DROID checkout and start the robot servers as described
-in [multi-robot setup](multi_robot.md#workstation-setup). The same robot JSONs
+active. Start the [NUC launcher](multi_robot.md#robot-servers) for the selected
+arms and wait for `Ready`. The same robot JSONs
 select server ports, SpaceMouse paths, camera serials/eyes, bounds and reset joints.
 Only one process can own a camera; close rollout clients or camera viewers before
 starting collection on those cameras. Collection does not need a learner or GPU.
 
 ## Collect episodes
 
-Use one terminal per robot. Both collectors can run independently:
+Use one terminal per robot. Each collector checks its cameras and opens
+its SpaceMouse before attaching to the running controllers. Check the
+[device assignments](multi_robot.md#device-checks) after a USB change.
+Use `--launch-controllers` only for WS-triggered startup on a standalone server.
 
 ```bash
 ROBOT_ID=0 NUM_EPISODES=15 bash scripts/pick/collect_data.sh --keep-vertical

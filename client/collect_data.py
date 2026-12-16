@@ -17,7 +17,7 @@ from absl import app, flags
 from ml_collections import config_flags
 from droid.misc.time import time_ms
 
-from client.real_utils.config import apply_robot_config
+from client.real_utils.config import apply_robot_config, check_cameras
 from client.real_utils.vertical_control import vertical_orientation, vertical_velocity_action
 from droid.trajectory_utils.trajectory_writer import write_dict_to_hdf5
 
@@ -44,6 +44,8 @@ flags.DEFINE_string(
     None,
     "Robot JSON overriding the task's server, camera, and SpaceMouse settings.",
 )
+flags.DEFINE_bool("launch_controllers", False, "With a robot profile, start controllers on a standalone DROID server.")
+flags.DEFINE_alias("launch-controllers", "launch_controllers")
 flags.DEFINE_bool(
     "save_right_images",
     True,
@@ -465,7 +467,7 @@ def run_and_route_one(env, controller, base_dir, *, keys=None, keep_vertical=Fal
 
 
 def main(_):
-    from client.real_utils.spacemouse import SpaceMousePolicy
+    from client.real_utils.spacemouse import spacemouse_policy
 
     if FLAGS.video_encoder_threads < 1:
         raise ValueError("video_encoder_threads must be positive")
@@ -486,15 +488,13 @@ def main(_):
     if task_config.get("record_camera"):
         env_kwargs["video_dir"] = os.path.join(base_dir, "recordings")
     env_kwargs.setdefault("release_unused_cameras", False)
+    if FLAGS.robot_config:
+        env_kwargs["launch_controller"] = FLAGS.launch_controllers
+        check_cameras(env_kwargs)
+    controller = spacemouse_policy(task_config)
     env = task_config.env(**env_kwargs)
     # Teleop collection ends episodes on success/detector/manual/bounds only, not the step budget.
     env.ignore_auto_reset = True
-    controller = SpaceMousePolicy(
-        max_lin_vel=task_config.collect_max_lin_vel,
-        max_rot_vel=task_config.collect_max_rot_vel,
-        device_number=task_config.get("spacemouse_device_number", 0),
-        device_path=task_config.get("spacemouse_device_path"),
-    )
 
     try:
         with CollectionKeys() as keys:

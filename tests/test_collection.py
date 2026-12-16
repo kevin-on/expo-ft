@@ -319,7 +319,8 @@ def test_vertical_feedback_limits_rotation_and_preserves_translation_gripper(cur
 
 
 @pytest.mark.parametrize("stereo", [False, True])
-def test_main_applies_profile_devices_and_preserves_camera_options(collect, monkeypatch, tmp_path, stereo):
+@pytest.mark.parametrize("launch", [False, True])
+def test_main_applies_profile_devices_and_preserves_camera_options(collect, monkeypatch, tmp_path, stereo, launch):
     env, controller = hardware()
     factory = Mock(return_value=env)
     task = ConfigDict(dict(env=factory, bounds=np.zeros((3, 2)),
@@ -328,12 +329,15 @@ def test_main_applies_profile_devices_and_preserves_camera_options(collect, monk
                            record_camera="record_left"))
     profile = tmp_path / "robot.json"
     profile.write_text(json.dumps(dict(
-        side_camera_id="side_right", wrist_camera_id="wrist_left",
-        robot_server_port=4243, spacemouse_device_path="/dev/hidraw1",
+        robot_id=1, camera_serials=["12", "34"], wrist_camera_serial="34",
+        side_camera_id="12_right", wrist_camera_id="34_left",
+        robot_server_ip="172.16.0.1", robot_server_port=4243,
+        spacemouse_device_path="/dev/hidraw4", spacemouse_model="SpaceMouse Wireless",
         bounds=[[.3, .5], [-.2, .2], [.1, .4]],
     )))
     policy = Mock(return_value=controller)
-    monkeypatch.setitem(sys.modules, "client.real_utils.spacemouse", SimpleNamespace(SpaceMousePolicy=policy))
+    monkeypatch.setattr("client.real_utils.spacemouse.SpaceMousePolicy", policy)
+    monkeypatch.setattr(collect, "check_cameras", lambda kwargs: None)
     keys = Mock()
     monkeypatch.setattr(collect, "CollectionKeys", lambda: nullcontext(keys))
     run = Mock()
@@ -341,11 +345,14 @@ def test_main_applies_profile_devices_and_preserves_camera_options(collect, monk
     monkeypatch.setattr(collect, "FLAGS", SimpleNamespace(
         video_encoder_threads=2, video_save_width=320, video_save_height=180,
         task_config=task, robot_config=str(profile), save_root=str(tmp_path),
+        launch_controllers=launch,
         save_right_images=stereo, num_episodes=1, test_detector=False, keep_vertical=True,
     ))
     collect.main(None)
     kwargs = factory.call_args.kwargs
+    assert kwargs["robot_server_ip"] == "172.16.0.1"
     assert kwargs["robot_server_port"] == 4243
+    assert kwargs["launch_controller"] is launch
     assert kwargs["read_all_camera_eyes"] is stereo
     assert kwargs["video_dir"] == str(tmp_path / "recordings")
     assert kwargs["release_unused_cameras"] is False
@@ -354,7 +361,7 @@ def test_main_applies_profile_devices_and_preserves_camera_options(collect, monk
     assert kwargs["gripper_action_space"] == "velocity"
     assert isinstance(kwargs["bounds"], np.ndarray)
     policy.assert_called_once_with(max_lin_vel=.5, max_rot_vel=.1,
-                                   device_number=0, device_path="/dev/hidraw1")
+                                   device_number=0, device_path="/dev/hidraw4", device_model="SpaceMouse Wireless")
     assert env.ignore_auto_reset is True
     assert run.call_args.kwargs["keep_vertical"] is True
     assert run.call_args.kwargs["save_right_images"] is stereo

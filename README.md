@@ -81,12 +81,12 @@ Install:
 ```bash
 # From the repo root.
 # 1. Install client dependencies into ./client/.venv.
-cd client && uv sync && cd ..
+uv sync --project client --python 3.11 --locked --inexact
 
 # 2. (Optional) Install pyzed if you use a ZED camera. Must be a separate step
 #    because the pyzed wheel's numpy>=2.0 metadata over-constrains a binary
 #    that actually works against numpy 1.x, so we bypass uv's resolver.
-bash client/install_pyzed.sh
+bash client/install_pyzed.sh  # Fresh installation or SDK change only. --inexact preserves pyzed.
 ```
 
 ## Overview and Code Structure
@@ -176,8 +176,8 @@ The data steps below are shared by both pipelines; after them, select one pipeli
 
 For profile-based one/two-robot collection, teleop, camera alignment and dataset
 conversion, follow [the data collection guide](docs/data_collection.md).
-Start the per-robot DROID servers as described in
-[multi-robot setup](docs/multi_robot.md#workstation-setup), then run one collector
+Start one [NUC launcher](docs/multi_robot.md#robot-servers) for the selected
+arms and wait for `Ready`. Then run one collector
 per terminal on the workstation:
 
 ```bash

@@ -2,18 +2,30 @@
 import threading
 import time
 import numpy as np
-import pyspacemouse
 from typing import Tuple
 
-from client.real_utils.spacemouse_device import open_spacemouse_path
+from client.real_utils.spacemouse_device import AXIS_INPUT_TIMEOUT, open_spacemouse
+
+
+def spacemouse_policy(task):
+    if "robot_id" in task and not task.get("spacemouse_device_path") and "spacemouse_device_number" not in task:
+        raise ValueError("Robot profile requires a SpaceMouse device path or number")
+    return SpaceMousePolicy(
+        max_lin_vel=task.collect_max_lin_vel,
+        max_rot_vel=task.collect_max_rot_vel,
+        device_number=task.get("spacemouse_device_number", 0),
+        device_path=task.get("spacemouse_device_path"),
+        device_model=task.get("spacemouse_model"),
+    )
+
 
 class SpaceMousePolicy:
-    def __init__(self, max_lin_vel=1, max_rot_vel=1, device_number=0, device_path=None):
+    def __init__(self, max_lin_vel=1, max_rot_vel=1, device_number=0, device_path=None, device_model=None):
         self.movement_enabled = False
         self._gripper_pressed = False
         self.max_lin_vel = max_lin_vel
         self.max_rot_vel = max_rot_vel
-        self.spacemouse = SpaceMouseExpert(device_number=device_number, device_path=device_path)
+        self.spacemouse = SpaceMouseExpert(device_number, device_path, device_model)
         # One-shot flags for keyboard A/B (e.g. calibration); set by GUI, read and cleared by get_info()
         self._virtual_success = False
         self._virtual_failure = False
@@ -90,51 +102,46 @@ class SpaceMousePolicy:
         self._virtual_failure = False
 
 class SpaceMouseExpert:
-    """
-    This class provides an interface to the SpaceMouse.
-    It continuously reads the SpaceMouse state and provide
-    a "get_action" method to get the latest action and button state.
-    """
+    """Read SpaceMouse reports in the background for collection and intervention."""
 
-    def __init__(self, device_number=0, device_path=None):
-        if device_path is None:
-            self.device = pyspacemouse.open(DeviceNumber=device_number)
-        else:
-            self.device = open_spacemouse_path(device_path)
-
+    def __init__(self, device_number=0, device_path=None, device_model=None):
+        self.device = open_spacemouse(device_number, device_path, device_model)
         self.state_lock = threading.Lock()
-        # Pre-allocate arrays to avoid allocation inside lock
+        self.reader_error = None
         self.latest_action = np.zeros(6, dtype=np.float64)
-        self.latest_buttons = [0, 0]
-        # Start a thread to continuously read the SpaceMouse state
-        self.thread = threading.Thread(target=self._read_spacemouse)
-        self.thread.daemon = True
+        # PySpaceMouse refreshes state.t even for button-only reports.
+        self.device.dof_callback = self._update_axes
+        self._read_once()  # Nonblocking, so an idle mouse needs no operator input.
+        self.thread = threading.Thread(target=self._read_spacemouse, daemon=True)
         self.thread.start()
 
+    def _update_axes(self, state):
+        with self.state_lock:
+            self.latest_action[:] = -state.y, state.x, state.z, -state.roll, -state.pitch, -state.yaw
+            self.last_axis_at = time.monotonic()
+
+    def _read_once(self):
+        state = self.device.read()
+        if state is None:
+            raise RuntimeError("SpaceMouse disconnected")
+        with self.state_lock:
+            self.latest_buttons = list(state.buttons) if hasattr(state.buttons, '__iter__') else [state.buttons]
+
     def _read_spacemouse(self):
-        """Continuously read spacemouse in background thread."""
-        while True:
-            state = self.device.read()
-            if state is not None:
-                # Create array outside lock to minimize lock time
-                action = np.array(
-                    [-state.y, state.x, state.z, -state.roll, -state.pitch, -state.yaw],
-                    dtype=np.float64
-                )  # spacemouse axis matched with robot base frame
-                buttons = list(state.buttons) if hasattr(state.buttons, '__iter__') else [state.buttons]
-                
-                # Hold lock only for the minimal time needed to update
-                with self.state_lock:
-                    self.latest_action[:] = action  # In-place update, faster than assignment
-                    self.latest_buttons = buttons
-            # Small sleep to prevent excessive CPU usage and allow other threads to run
-            time.sleep(0.001)  # 10ms sleep = ~100Hz max read rate
+        try:
+            while True:
+                self._read_once()
+                time.sleep(0.001)
+        except Exception as exc:
+            with self.state_lock:
+                self.reader_error = exc
 
     def get_action(self) -> Tuple[np.ndarray, list]:
-        """Returns the latest action and button state of the SpaceMouse."""
-        # Hold lock only for the minimal time needed to copy
         with self.state_lock:
-            # Return copies to ensure thread safety
+            if self.reader_error is not None:
+                raise RuntimeError(f"SpaceMouse read failed: {self.reader_error}") from self.reader_error
+            if np.any(self.latest_action) and time.monotonic() - self.last_axis_at > AXIS_INPUT_TIMEOUT:
+                raise RuntimeError("SpaceMouse axis reports stopped")
             return self.latest_action.copy(), self.latest_buttons.copy()
 
 

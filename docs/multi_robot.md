@@ -41,19 +41,25 @@ normalization must use the same convention; this trainer does not convert them.
 
 ## Workstation setup
 
-Use the accompanying `droid-multi-robot-v2` worktree. Its `multi-robot-v2` branch
-starts at `pd-perry/droid` `main`, commit
-`04b7551ff8a4901b9914cc4dbca4d066771ae9a7`, and adds robot routing, camera
-selection and freshness handling. Use the `multi-robot-v2` branch, not the base
-commit alone. `origin` remains `kevin-on/droid`.
+Use `kevin-on/droid` and `kevin-on/openpi`, both on `multi-robot-v2`.
+The DROID branch starts at `pd-perry/droid` main `04b7551`. Its camera
+buffer, per-robot routing and NUC launcher are required. Install the ZED SDK
+and [configure HID access](../README.md#setup) first. From the EXPO root,
+link the sibling checkouts if the paths are absent.
 
 ```bash
-# If client/droid is absent, link the sibling worktree before installing dependencies.
 ln -s ../../droid-multi-robot-v2 client/droid
+ln -s ../../../../openpi-multi-robot-v2 expo_ft/agents/vla/openpi
+uv sync --project client --python 3.11 --locked --inexact
+bash client/install_pyzed.sh  # fresh environment or SDK change only
+source client/.venv/bin/activate
+python -c 'import droid, pyzed.sl, pyspacemouse; print(droid.__file__, pyzed.sl.Camera.get_sdk_version())'
 ```
 
-The existing client dependency setup installs `client/droid` editable.
-Push the companion branch commits before fetching them on other machines.
+The client lock includes Cython for the separately installed pyzed wheel
+and ipywidgets for Open3D. Keep `--inexact` on subsequent syncs to preserve
+pyzed. Verify the printed DROID path points to the intended checkout.
+
 The robot JSONs configure side capture at 1080p and wrist at 720p, both at 15 FPS.
 During training/evaluation, only the eye named by each `side_camera_id` /
 `wrist_camera_id` is retrieved:
@@ -95,27 +101,43 @@ incomplete round. Demonstration collection keeps its ordinary reset.
 
 ### Robot servers
 
-Keep identical robot JSON files on the NUC and WS. Check the arm IP, ports,
-gripper device, camera serials, SpaceMouse path, bounds and reset joints for
-each robot. Use the companion DROID checkout on both hosts. The NUC needs
-[kevin-on/fairo `7258138`](https://github.com/kevin-on/fairo/tree/7258138e2460dae53d5a5ae204b4aa63f9d16f54/polymetis)
-for blocking resets with `return_log=False`. Set `sudo_password` locally in
-`droid/misc/parameters.py` for controller launch.
-
-From the DROID root in the Polymetis environment, run one command per terminal.
-Adjust the EXPO checkout path as needed.
+Keep the same `configs/robots/robot-N.json` on the GPU, WS and NUC. Verify
+the arm IP, ports, gripper device, bounds and reset joints before use.
+The NUC uses the DROID branch above with Polymetis from
+[kevin-on/fairo `multi-robot` at `7258138`](https://github.com/kevin-on/fairo/tree/7258138e2460dae53d5a5ae204b4aa63f9d16f54/polymetis).
+After building Polymetis, check both the Python import and native binaries
+from the DROID root in its environment. Compare hashes with the intended build.
 
 ```bash
-python scripts/server/run_server.py --robot-config ../expo-ft/configs/robots/robot-0.json \
-  --control-config config/control/experiment.json
-
-python scripts/server/run_server.py --robot-config ../expo-ft/configs/robots/robot-1.json \
-  --control-config config/control/experiment.json
+export DROID_PYTHON="$(command -v python)"
+git submodule status droid/fairo
+"$DROID_PYTHON" -c 'import droid, polymetis; print(droid.__file__, polymetis.__file__)'
+build=$("$DROID_PYTHON" -c 'from polymetis.utils.data_dir import BUILD_DIR; print(BUILD_DIR)')
+sha256sum "$build/run_server" "$build/franka_panda_client"
+ldd "$build/run_server" | grep libtorch_server_ops
 ```
 
-Both use the Panda hardware YAML and the same EXPO settings (15 Hz IK, 4 s
-maximum move time, gripper speed 0.05 and force 0.1). The task controls rollout Hz.
-Each server manages only its own controllers.
+For one or both arms, run **one** launcher on the eight-CPU NUC. It changes
+host CPU and IRQ assignments for the session. Review the companion DROID
+`docs/software-setup/host-installation.md` prerequisites first. Pass only the
+selected JSON for one arm. Adjust the EXPO path for your checkout.
+
+```bash
+robots=../expo-ft/configs/robots
+scripts/server/launch.sh --robot-type panda --control-config config/control/experiment.json \
+  --robot-config "$robots/robot-0.json" "$robots/robot-1.json"
+```
+
+Wait for `Ready`. The launcher owns the controllers until Ctrl+C and keeps
+them running across WS reconnects. It prompts for sudo or uses
+`DROID_SUDO_PASSWORD`. The robot type selects `config/panda` or `config/fr3`.
+The EXPO control profile uses 15 Hz IK, a 4 s maximum move, gripper speed
+0.05 and force 0.1. The task sets rollout Hz.
+
+Profile-based teleop, collection, training and eval attach by default.
+Use `--launch-controllers` only with a standalone DROID server when the WS
+should start or restart controllers. Original collection and rollout commands
+without a robot profile keep their existing controller startup behavior.
 
 From two terminals on the WS, using the client environment:
 
@@ -129,11 +151,30 @@ python -m client.run_client --host GPU_HOST --port 8103 \
   --robot-config configs/robots/robot-1.json
 ```
 
-WS loads each profile once at startup. Restart it after editing the file. Task
-language, control rate, action spaces and episode limit must agree with the GPU
-task; robot JSON cannot override them. WS checks these task settings before
-hardware creation. Run the same code version on the GPU and WS. Existing
-single-robot commands without a robot profile remain available.
+### Device checks
+
+WS loads the selected profile at startup. Restart after edits. Set
+`robot_server_ip` and `robot_server_port` in each profile. Keep the
+`robot-N.json` files together so collection and rollout can reject duplicate
+RPC endpoints, explicit SpaceMouse paths and camera serials (including HQ).
+Only the selected robot's devices need to be connected.
+
+At environment creation the GPU sends the expected robot ID, side and wrist
+IDs (serial plus eye), task language, control rate, action spaces and episode
+limit. WS checks these before opening devices. Use matching GPU and client
+versions. Collection and rollout also check that the required ZEDs report
+`AVAILABLE` before connecting to the robot.
+
+R0 uses `/dev/hidraw0`. R1 uses `/dev/hidraw4` with `spacemouse_model` set to
+`SpaceMouse Wireless` because the USB ID identifies the Universal Receiver.
+Check the paths after reconnecting USB devices. Teleop, collection and
+intervention open the selected HID before connecting to the robot. Set
+`"enable_spacemouse": false` in a WS robot profile for policy-only training.
+Profile eval never opens a mouse. Collection always needs one.
+Collection and training check the first nonblocking read before robot setup.
+A read error or a nonzero axis held without fresh axis reports for over one
+second stops collection or the training round. Idle and button-only states
+do not time out.
 
 ## Training
 
@@ -187,7 +228,8 @@ single-robot commands still use the separate preset/weight/assets settings.
 
 For multi-robot training and evaluation, WS checks that the profile's
 `robot_id` matches the GPU's expected ID for `client_port + robot_id` before
-opening hardware. Single-robot training accepts either profile on `client_port`.
+opening hardware. Single-robot training accepts either ID on `client_port` and checks the camera
+views against the GPU profile for that ID.
 To train only robot1 with the WS commands above, use `--num_robot=1 --client_port=8103`
 and pass only robot1's demo path.
 

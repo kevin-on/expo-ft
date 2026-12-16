@@ -70,7 +70,7 @@ def test_profiles_read_once_and_cli_overrides(teleop):
         np.testing.assert_array_equal(config.bounds, profile['bounds'])
         assert not config.launch_controllers
     overridden = single.parse_args(['--robot-config', str(paths[1]), '--device-number', '1', '--server-port', '4249'])
-    assert overridden.device_path is None
+    assert overridden.device_path is None and overridden.device_model is None
     assert overridden.device_number == 1 and overridden.server_port == 4249
 
 
@@ -93,26 +93,74 @@ def test_axis_mapping_and_gripper_hold_semantics(teleop):
     np.testing.assert_array_equal(single.action_from_state(mouse(x=.01), config), 0)
 
 
-def test_hid_exact_path_shared_but_index_behavior_preserved(teleop):
-    from client.real_utils import spacemouse as collection
+@pytest.mark.parametrize("robot_id,product,override", [(0, 0xc62e, None), (1, 0xc652, None), (1, 0xc652, "/dev/hidraw8")])
+def test_wireless_buttons_for_direct_hid_and_receiver(teleop, robot_id, product, override):
+    from client.real_utils import spacemouse, spacemouse_device
     single, _ = teleop
-    hid = SimpleNamespace(path='/dev/test', vendor_id=0x256f, product_id=0xc62e)
-    with patch.object(single.pyspacemouse, 'Enumeration') as enumeration, \
-         patch.object(single.pyspacemouse, 'open') as opened, \
-         patch.object(collection.threading.Thread, 'start'):
-        enumeration.return_value.find.return_value = [hid]
-        single.open_spacemouse(0, hid.path)
-        collection.SpaceMouseExpert(device_path=hid.path)
-        assert opened.call_count == 2
-        assert all(call.kwargs == dict(device='SpaceMouse Wireless', path=hid.path) for call in opened.call_args_list)
-        opened.reset_mock()
-        collection.SpaceMouseExpert(device_number=99)
-        opened.assert_called_once_with(DeviceNumber=99)
-        with patch.object(single.pyspacemouse, 'list_devices', return_value=['SpaceMouse Wireless']), pytest.raises(ValueError):
-            single.open_spacemouse(99)
-        enumeration.return_value.find.return_value = []
-        with pytest.raises(ValueError, match='not found'):
-            single.open_spacemouse(0, hid.path)
+    path = ROOT / f"configs/robots/robot-{robot_id}.json"
+    cli = ["--device-path", override] if override else []
+    args = single.parse_args(["--robot-config", str(path), *cli])
+    hid = Mock(path=override or ("/dev/hidraw0", "/dev/hidraw4")[robot_id], vendor_id=0x256f,
+               product_id=product, serial_number="")
+    hid.read.return_value = bytearray()
+    with patch.object(spacemouse_device.pyspacemouse, "Enumeration") as enum, \
+         patch.object(spacemouse.threading.Thread, "start"):
+        enum.return_value.find.return_value = [hid]
+        device = single.open_spacemouse(args.device_number, args.device_path, args.device_model)
+        policy = spacemouse.SpaceMouseExpert(args.device_number, args.device_path, args.device_model)
+        for mouse in (device, policy.device):
+            assert mouse.device is hid
+            for bits, buttons, gripper in [(0, [0, 0], 0), (1, [1, 0], 1), (2, [0, 1], -1), (3, [1, 1], 0)]:
+                mouse.process([3, bits] + [0] * 11)
+                assert list(mouse.tuple_state.buttons) == buttons
+                assert single.action_from_state(mouse.tuple_state, args)[-1] == gripper
+        hid.set_nonblocking.assert_called_with(True)
+        assert hid.open.call_count == 2
+        assert device is not policy.device
+
+
+def test_spacemouse_never_falls_back_to_other_device(teleop):
+    from client.real_utils.spacemouse_device import pyspacemouse
+    single, _ = teleop
+    with patch.object(pyspacemouse, "list_devices", return_value=["SpaceMouse Wireless"]), \
+         patch.object(pyspacemouse, "open") as opened, pytest.raises(ValueError, match="unavailable"):
+        single.open_spacemouse(99)
+    opened.assert_not_called()
+    with patch.object(pyspacemouse, "Enumeration") as enum:
+        enum.return_value.find.return_value = []
+        with pytest.raises(ValueError, match="not found"):
+            single.open_spacemouse(0, "/dev/missing", "SpaceMouse Wireless")
+        hid = Mock(path="/dev/test", vendor_id=0x256f, product_id=0xc652)
+        enum.return_value.find.return_value = [hid]
+        with pytest.raises(ValueError, match="Unsupported SpaceMouse model"):
+            single.open_spacemouse(0, hid.path, "unknown")
+        hid.open.assert_not_called()
+
+
+def test_only_axis_reports_refresh_motion_timeout(teleop):
+    from client.real_utils import spacemouse
+    from client.real_utils.spacemouse_device import pyspacemouse
+    hid = Mock(path="/dev/hidraw4", vendor_id=0x256f, product_id=0xc652, serial_number="")
+    motion = [1, 175] + [0] * 11
+    hid.read.side_effect = [motion, [], [3, 1], motion, [1] + [0] * 12, [3, 0]]
+    with patch.object(pyspacemouse, "Enumeration") as enum, \
+         patch.object(spacemouse.threading.Thread, "start"), patch.object(spacemouse, "time") as clock:
+        enum.return_value.find.return_value = [hid]
+        clock.monotonic.return_value = 0
+        policy = spacemouse.SpaceMousePolicy(device_path=hid.path, device_model="SpaceMouse Wireless")
+        assert policy.forward(None)[1] == .5
+        clock.monotonic.return_value = .8
+        policy.spacemouse._read_once()  # Empty nonblocking read.
+        clock.monotonic.return_value = 1.1
+        policy.spacemouse._read_once()  # Button only, axes still cached.
+        with pytest.raises(RuntimeError, match="axis reports stopped"):
+            policy.forward(None)
+        policy.spacemouse._read_once()  # Identical motion, fresh report.
+        assert policy.forward(None)[1] == .5
+        for gripper in (1, -1):
+            policy.spacemouse._read_once()
+            clock.monotonic.return_value += 2
+            np.testing.assert_array_equal(policy.forward(None), [0] * 6 + [gripper])
 
 
 def test_collection_gripper_changed_and_release_behavior(teleop):

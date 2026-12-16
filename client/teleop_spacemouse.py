@@ -10,15 +10,13 @@ import sys
 import time
 
 import numpy as np
-import pyspacemouse
 
 from droid.misc.parameters import nuc_ip as default_nuc_ip
 from droid.misc.server_interface import ServerInterface
-from client.real_utils.spacemouse_device import open_spacemouse_path
+from client.real_utils.spacemouse_device import AXIS_INPUT_TIMEOUT, open_spacemouse
 
 
 CONTROL_PERIOD = 0.1  # Match the pick collection loop's 10 Hz command rate.
-AXIS_INPUT_TIMEOUT = 1.0
 
 
 def parse_args(argv=None):
@@ -91,6 +89,7 @@ def resolve_config(robot_config=None, nuc_ip=None, server_port=None,
     if args.device_path is None and args.device_number is None:
         args.device_path = config.get("spacemouse_device_path")
         args.device_number = config.get("spacemouse_device_number", 0)
+    args.device_model = config.get("spacemouse_model") if args.device_path is not None else None
     if args.device_number is None:
         args.device_number = 0
     if type(args.server_port) is not int or not 1 <= args.server_port <= 65535:
@@ -118,26 +117,6 @@ def resolve_config(robot_config=None, nuc_ip=None, server_port=None,
             raise ValueError(f'{robot_config}: invalid/missing bounds: {exc}') from exc
         args.bounds = bounds
     return args
-
-
-def open_spacemouse(device_number, device_path=None):
-    if device_path is not None:
-        device = open_spacemouse_path(device_path)
-        if device is None:
-            raise RuntimeError(f"Failed to open SpaceMouse at {device_path}")
-        return device
-    names = pyspacemouse.list_devices()
-    if not names:
-        raise RuntimeError("No supported SpaceMouse found")
-    name = names[0]
-    count = names.count(name)
-    # pyspacemouse 1.x silently falls back to device 0 for an invalid index.
-    if not 0 <= device_number < count:
-        raise ValueError(f"Device {device_number} is unavailable; {count} {name} device(s) found")
-    device = pyspacemouse.open(device=name, DeviceNumber=device_number)
-    if device is None:
-        raise RuntimeError("Failed to open SpaceMouse")
-    return device
 
 
 def action_from_state(state, args):
@@ -248,7 +227,7 @@ def teleoperate(robot, device, args):
 
 def run(args):
     with ExitStack() as cleanup:
-        device = open_spacemouse(args.device_number, args.device_path)
+        device = open_spacemouse(args.device_number, args.device_path, args.device_model)
         cleanup.callback(device.close)
         print(f"SpaceMouse: {device.device.path} -> DROID {args.nuc_ip}:{args.server_port}", flush=True)
         if args.launch_controllers:

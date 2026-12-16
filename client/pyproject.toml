@@ -5,14 +5,16 @@ description = "EXPO-FT client (actor): rollout server and data collection for re
 requires-python = ">=3.11"
 dependencies = [
     "absl-py>=2.0.0",
+    "cython>=3.0.0",  # Runtime requirement of the separately installed pyzed wheel.
     "droid",
     "imageio[ffmpeg]",  # ffmpeg extra needed for MP4 episode recording
+    "ipywidgets>=8.0.4",  # Required by Open3D's installed wheel.
     "ml-collections",
     "numpy",
     "openpi-client",
     # cv2 comes transitively from droid as opencv-contrib-python (superset of opencv-python).
     # Do NOT add opencv-python here — it clobbers opencv-contrib-python's cv2.aruco at install time.
-    "pyspacemouse<2",  # 2.x changed the API; client/real_utils/spacemouse.py uses 1.x's `pyspacemouse.read()`
+    "pyspacemouse<2",  # 2.x changed the device selection/read API used by client/real_utils/spacemouse.py.
     "tyro",
     "websockets~=13.1",  # 14+ tightened handshake strictness; pin to match server side
 ]

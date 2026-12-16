@@ -912,6 +912,8 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
     def connect(*, port, env_creation_request, **kwargs):
         slot = port - args.client_port
         assert env_creation_request["expected_robot_id"] == slot
+        assert env_creation_request["expected_camera_views"][str(slot)]["wrist_camera_id"] == (
+            "15577469_left", "12841040_right")[slot]
         return envs[slot]
 
     module("expo_ft.env.env_client", EnvClientWrapper=connect)

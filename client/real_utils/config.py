@@ -1,11 +1,12 @@
 """Shared task loading and hardware-only robot profile overrides."""
 import json
 import os
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
-from expo_ft.env.contract import TASK_KEYS
+from expo_ft.env.contract import TASK_KEYS, camera_serials, camera_views
 
 
 def apply_robot_config(task, robot_config_path):
@@ -14,10 +15,48 @@ def apply_robot_config(task, robot_config_path):
             robot = json.load(file)
         if set(robot) & set(TASK_KEYS):
             raise ValueError('Robot config cannot override common task settings')
+        ip, port = robot.get("robot_server_ip"), robot.get("robot_server_port")
+        if not isinstance(ip, str) or not ip.strip():
+            raise ValueError("Robot config requires robot_server_ip")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("robot_server_port must be an integer between 1 and 65535")
+        camera_views(robot)
         for key, value in robot.items():
             current = task.get(key)
             task[key] = np.asarray(value, dtype=current.dtype) if isinstance(current, np.ndarray) else value
+        # Collection has no GPU peer to check ownership. Only compare local profiles here.
+        serials = camera_serials(task)
+        mouse = robot.get("spacemouse_device_path")
+        path = Path(robot_config_path)
+        for peer in path.parent.glob("robot-*.json"):
+            number = peer.stem.removeprefix("robot-")
+            if not number.isdecimal() or int(number) == robot["robot_id"]:
+                continue
+            other = json.loads(peer.read_text())
+            if (ip, port) == (other.get("robot_server_ip"), other.get("robot_server_port")):
+                raise ValueError(f"Duplicate robot server endpoint {ip}:{port} in {peer}")
+            if mouse and mouse == other.get("spacemouse_device_path"):
+                raise ValueError(f"Duplicate SpaceMouse path {mouse} in {peer}")
+            overlap = serials & camera_serials(other)
+            if overlap:
+                raise ValueError(f"Camera ownership overlaps with {peer}: {sorted(overlap)}")
     return task
+
+
+def check_cameras(profile):
+    """Use the same discovery lock as DROID when multiple clients start together."""
+    import fcntl
+    import tempfile
+    import pyzed.sl as sl
+
+    lock = Path(tempfile.gettempdir()) / f"droid-zed-init-{os.getuid()}.lock"
+    with lock.open("a") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        available = {str(camera.serial_number) for camera in sl.Camera.get_device_list()
+                     if camera.camera_state == sl.CAMERA_STATE.AVAILABLE}
+    missing = camera_serials(profile) - available
+    if missing:
+        raise RuntimeError(f"Robot {profile['robot_id']}: ZED cameras missing or busy: {sorted(missing)}")
 
 
 def load_task_config(config_path: Optional[str], robot_config_path=None):

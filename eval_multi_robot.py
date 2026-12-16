@@ -12,7 +12,7 @@ import threading
 from ml_collections import ConfigDict
 import numpy as np
 
-from expo_ft.env.contract import IMAGE_KEYS, task_settings
+from expo_ft.env.contract import IMAGE_KEYS, expected_camera_views, task_settings
 from expo_ft.env.robot_eval import evaluate
 
 
@@ -195,6 +195,7 @@ def main(argv=None):
         raise SystemExit("Evaluation needs an interactive terminal (use ssh -tt).")
     curses.set_escdelay(25)
     task = runpy.run_path(args.config_task)["get_config"]()
+    views = expected_camera_views(args.robot_ids)
     config, replan_steps = evaluation_config(args, task)
     args.output_dir = args.output_dir.expanduser().resolve()
     args.output_dir.mkdir(parents=True, exist_ok=False)
@@ -215,6 +216,7 @@ def main(argv=None):
             envs[robot_id] = EnvClientWrapper(host=args.client_host, port=args.client_port + robot_id,
                 env_creation_request=dict(env_usage="eval", example_action=task.example_action,
                     expected_robot_id=robot_id,
+                    expected_camera_views=views,
                     expected_task_settings=task_settings(task),
                     video_dir=str(video_root / f"robot{robot_id}") if args.save_video else ""),
                 recover=False, lazy=True, timeout=args.rpc_timeout)

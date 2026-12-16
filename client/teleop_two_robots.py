@@ -381,7 +381,7 @@ def run(configs):
     with ExitStack() as cleanup:
         devices = []
         for config in configs:
-            device = single.open_spacemouse(config.device_number, config.device_path)
+            device = single.open_spacemouse(config.device_number, config.device_path, config.device_model)
             cleanup.callback(device.close)
             devices.append(device)
         if devices[0].device.path == devices[1].device.path:

@@ -19,9 +19,9 @@ import websockets
 import websockets.asyncio.client as _client
 from openpi_client import msgpack_numpy
 
-from client.real_utils.config import load_task_config
+from client.real_utils.config import check_cameras, load_task_config
 from client.real_utils.model_frame import ModelFrame
-from expo_ft.env.contract import validate_task
+from expo_ft.env.contract import camera_views, validate_task
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ['PYOPENGL_PLATFORM'] = 'egl'
@@ -39,6 +39,8 @@ class Args:
     """
 
     robot_config: Optional[str] = None
+    launch_controllers: bool = False
+    """Start controllers on a standalone DROID server instead of attaching with a robot profile."""
     host: str = "localhost"
     port: int = 8102
     config_task_path: str = "configs/task/pick.py"
@@ -55,31 +57,26 @@ _task_config: Optional[Any] = None
 _env_create_counter: int = 0
 _step_timing_threshold_ms: float = 30.0
 
-# Human-in-the-loop: lazy spacemouse for droid envs
+# Profile training opens the device before robot setup. Legacy clients open it on first use.
 _spacemouse_policy: Optional[Any] = None
 _HUMAN_OVERRIDE_NORM_THRESHOLD = 1e-4
 
 
+def _spacemouse(task_config):
+    global _spacemouse_policy
+    if _spacemouse_policy is None:
+        from client.real_utils.spacemouse import spacemouse_policy
+        _spacemouse_policy = spacemouse_policy(task_config)
+    return _spacemouse_policy
+
+
 def _get_human_override_action(task_config: Optional[Any] = None, *, include_gripper=False) -> tuple:
     """Return (action_7d or None, is_human). Assumes 7D action space."""
-    global _spacemouse_policy
-    try:
-        if _spacemouse_policy is None:
-            from client.real_utils.spacemouse import SpaceMousePolicy
-            _spacemouse_policy = SpaceMousePolicy(
-                max_lin_vel=task_config.collect_max_lin_vel,
-                max_rot_vel=task_config.collect_max_rot_vel,
-                device_number=task_config.get("spacemouse_device_number", 0),
-                device_path=task_config.get("spacemouse_device_path"),
-            )
-        action_7d, info = _spacemouse_policy.forward(None, include_info=True)
-        is_active = np.linalg.norm(action_7d[:6]) > _HUMAN_OVERRIDE_NORM_THRESHOLD
-        if include_gripper:
-            is_active = is_active or info.get("button_pressed", False) or info.get("gripper_changed", False)
-        return (action_7d, True) if is_active else (None, False)
-    except Exception as e:
-        logging.getLogger(__name__).warning("Spacemouse unavailable (%s), using policy action.", e)
-        return None, False
+    action_7d, info = _spacemouse(task_config).forward(None, include_info=True)
+    is_active = np.linalg.norm(action_7d[:6]) > _HUMAN_OVERRIDE_NORM_THRESHOLD
+    if include_gripper:
+        is_active = is_active or info.get("button_pressed", False) or info.get("gripper_changed", False)
+    return (action_7d, True) if is_active else (None, False)
 
 
 async def _handle_environment_request(websocket, frame=None, *, robot_profile=False):
@@ -111,6 +108,10 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                         actual_id = task_config.get("robot_id")
                         if expected_id is not None and expected_id != actual_id:
                             raise ValueError(f"Robot ID mismatch: expected {expected_id}, got {actual_id}")
+                        expected = request.get("expected_camera_views", {}).get(str(actual_id))
+                        actual = camera_views(task_config)
+                        if expected != actual:
+                            raise ValueError(f"Robot {actual_id} camera mismatch: expected {expected}, got {actual}")
                     _task_config = task_config
                     env_name = task_config.env_name
                     env_usage = request["env_usage"]
@@ -128,8 +129,14 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                     profile_eval = robot_profile and env_usage == "eval"
                     if profile_eval and not env_kwargs["video_dir"]:
                         env_kwargs["record_camera"] = None
+                    enable_mouse = (not profile_eval and task_config.env_type == "droid"
+                                    and task_config.get("enable_spacemouse", True))
+                    if robot_profile:
+                        check_cameras(env_kwargs)
+                        if enable_mouse:
+                            _spacemouse(task_config)
                     env = task_config.env(**env_kwargs)
-                    env.profile_eval = profile_eval
+                    env.enable_spacemouse = enable_mouse
                     _env_storage[env_id] = env
                     logger.info(f"Environment {env_id} created successfully")
                     
@@ -192,7 +199,7 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                         action_type = "policy"
                         is_human = False
                         t_human0 = time.perf_counter()
-                        if not env.profile_eval and _task_config is not None and _task_config.env_type == "droid":
+                        if env.enable_spacemouse:
                             sm_action, is_human = _get_human_override_action(
                                 _task_config, include_gripper=robot_profile)
                             if is_human and sm_action is not None:
@@ -320,6 +327,7 @@ async def _run_client(
     config_task_path: Optional[str],
     step_timing_threshold_ms: float,
     robot_config: Optional[str] = None,
+    launch_controllers: bool = False,
 ):
     """Dial the learner/eval host (which listens) and serve operations over that
     connection. Legacy mode redials on disconnect; robot-profile mode exits after
@@ -330,6 +338,7 @@ async def _run_client(
     logger = logging.getLogger(__name__)
     if robot_config:
         _task_config = load_task_config(config_task_path, robot_config)
+        _task_config.launch_controller = launch_controllers
         frame = ModelFrame(_task_config.get("model_frame"), require_explicit=True)
         if frame.mirror_robot_coordinates and _task_config.action_space != "cartesian_velocity":
             raise ValueError("Mirrored robots require cartesian_velocity actions")
@@ -380,6 +389,7 @@ async def main_async(args: Args) -> None:
         args.config_task_path,
         args.step_timing_threshold_ms,
         args.robot_config,
+        args.launch_controllers,
     )
 
 def main(args: Args) -> None:

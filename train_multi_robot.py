@@ -12,7 +12,7 @@ from absl import app, flags
 from ml_collections import config_flags
 import numpy as np
 
-from expo_ft.env.contract import task_settings
+from expo_ft.env.contract import expected_camera_views, task_settings
 from expo_ft.env.rollout import collect_round, wait_for_workers
 from expo_ft.env.training_dashboard import TrainingDashboard
 
@@ -283,6 +283,8 @@ def main(_):
     if args.config_task.env_type != "droid":
         raise ValueError("This entrypoint supports the DROID task format")
     paths = demo_paths(args)
+    # A single training slot can be served by either physical robot.
+    views = expected_camera_views(range(max(2, args.num_robot)))
     run_dir = Path(args.output_dir).resolve() / args.run_name
     camera_keys = tuple(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
     settings = training_settings(args, run_dir, camera_keys)
@@ -329,6 +331,7 @@ def main(_):
             envs.append(EnvClientWrapper(host=args.client_host, port=args.client_port + slot,
                 env_creation_request=dict(env_usage="train", example_action=example_action,
                     expected_robot_id=slot if args.num_robot > 1 else None,
+                    expected_camera_views=views,
                     episode_offset=state["round"],
                     video_dir=str(run_dir / "videos" / f"robot{slot}"),
                     expected_task_settings=task_settings(args.config_task)),
