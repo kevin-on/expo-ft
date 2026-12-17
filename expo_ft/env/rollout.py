@@ -47,6 +47,8 @@ def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, 
         action, action_type = env.step(command)
         if stopped.is_set():
             return
+        if not np.isfinite(action).all():
+            raise ValueError(f"Robot {robot_id} returned a nonfinite executed action")
         control_steps += 1
         if action_type == "human":
             is_hil = True

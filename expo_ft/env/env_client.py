@@ -38,6 +38,7 @@ class EnvClient:
         self._closed = False
         self.host = host
         self.port = port
+        self.robot_id = None
         self._packer = msgpack_numpy.Packer()
         # Termination/detection piggybacked on the last get_observation() response,
         # consumed by get_info_for_step() so it needs no separate round-trip.
@@ -190,6 +191,10 @@ class EnvClient:
     def create_env(self, request: dict) -> Tuple[str, str]:
         """Create an environment."""
         response = self._call_operation("create_env", self._prepare_request(request))
+        self.robot_id = response.get("robot_id")
+        if "expected_robot_id" in request and request["expected_robot_id"] is None:
+            if str(self.robot_id) not in request["expected_camera_views"]:
+                raise ValueError(f"Missing or unexpected robot ID from workstation: {self.robot_id}")
         return response["env_id"], response["task_description"]
 
     def reset(self, env_id: str) -> Tuple[Dict[str, Any], bool]:

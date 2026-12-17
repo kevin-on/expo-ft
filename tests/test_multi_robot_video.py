@@ -81,6 +81,14 @@ def test_reset_only_clears_episode_without_camera_or_video_frame(robot_env):
     assert env._video_frames['wrist'][0].shape == (10, 22, 4)
 
 
+def test_reset_with_observation_clears_previous_result_and_keeps_fresh_frame(robot_env):
+    robot_env.done, robot_env.success, robot_env.reward, robot_env.info = True, True, 1, {"old": True}
+    observation = robot_env.reset()
+    assert (robot_env.done, robot_env.success, robot_env.reward, robot_env.info) == (False, False, 0, {})
+    assert robot_env.prev_obs is robot_env.raw
+    assert observation["exterior_image_1_left"].shape[:2] == (4, 6)
+
+
 def test_reset_freshness_and_camera_cleanup_need_no_robot_profile(robot_env):
     env = type(robot_env)()
     try:

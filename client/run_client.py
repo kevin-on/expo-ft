@@ -142,6 +142,8 @@ async def _handle_environment_request(websocket, frame=None, *, robot_profile=Fa
                     
                     task_description = task_config.language_instruction
                     response = {"status": "success", "env_id": env_id, "task_description": task_description}
+                    if robot_profile:
+                        response["robot_id"] = actual_id
                     await websocket.send(packer.pack(response))
                     logger.info(f"Sent create_env response for {env_id}")
                     

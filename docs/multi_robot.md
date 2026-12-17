@@ -211,9 +211,10 @@ python train_multi_robot.py \
 `assets/<asset_id>/norm_stats.json`. Actor and replay use the saved model,
 action horizon, freeze filter, image settings, preprocessing and normalization.
 The recipe must reproduce the saved settings with the installed OpenPI source.
-SFT must use Cartesian pose plus gripper state and 7D actions (Cartesian
-velocity plus gripper), in the same model coordinates as the demonstrations
-and online observations. See the companion OpenPI
+SFT must use Cartesian pose plus gripper state and 7D actions in the same model
+coordinates as the demonstrations and online observations. Training and evaluation
+require `action_space=cartesian_velocity` and `gripper_action_space=velocity`.
+See the companion OpenPI
 [EXPO SFT example](https://github.com/kevin-on/openpi/blob/multi-robot-v2/examples/droid/README_train.md#expo-multi-robot-sft)
 for normalization, training and optional camera omission. Bare weight
 directories and compact checkpoints are not supported by this config.
@@ -328,6 +329,9 @@ It stays at zero during warmup or with `--num_updates=0`, including after resume
 
 ## Checkpoints and failures
 
+Training stops if an executed action returned by WS or a metric from any
+`agent.update()` contains NaN or Inf. The failed round is never saved.
+
 After each round's updates, `episodes/ROUND.pkl` stores that round's complete
 episodes; `episodes/step-STEPS.json` stores counters and sampling RNGs at the
 aggregate transition count. These records are saved even during warmup.
@@ -355,13 +359,17 @@ records the resolved SFT config and the SHA-256 of the declared `norm_stats.json
 Resume and EXPO evaluation reject missing or mismatched records, including
 older runs that lack this information.
 
-Resume requires the same demo paths in the same order, `num_data`, and
+Resume checks each physical robot's side and wrist serials and eyes against
+`camera_views` in `settings.json`. For a single slot, the first completed round
+records only the connected robot. Resume requires that same robot even if its
+port changes. Runs without this record cannot resume.
+
+Resume also requires the same demo paths in the same order, `num_data`, and
 per-robot capacity. Older shared-buffer runs cannot resume here. The driver
 reloads demos, restores complete rounds to each robot's buffer, and restores
 the model and RNGs for robot selection, replay and offline mixing. Sampling
 is on demand, with no prefetched batches left at checkpoint time. New rounds
-replace records after the checkpoint. Keep the same connection-to-robot
-assignment. `max_steps`, output location, connection address,
+replace records after the checkpoint. `max_steps`, output location, connection address,
 RPC timeout and checkpoint cadence may change.
 
 A disconnect, RPC timeout or rollout exception aborts the round and closes the

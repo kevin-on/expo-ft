@@ -148,6 +148,52 @@ def initial_state():
                 combine_rng=np.asarray(jax.random.PRNGKey(29)).tolist())
 
 
+@pytest.mark.parametrize("field, value", [("action_space", "cartesian_position"), ("gripper_action_space", "position")])
+def test_reject_position_tasks_before_creating_run(tmp_path, field, value):
+    from configs.task import pick
+
+    task = pick.get_config()
+    task[field] = value
+    with pytest.raises(ValueError, match="Cartesian velocity and gripper velocity"):
+        trainer.training_settings(arguments(config_task=task), tmp_path / "run", ())
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("num_robot", [1, 2])
+def test_resume_checks_only_participating_camera_views(tmp_path, monkeypatch, num_robot):
+    from ml_collections import ConfigDict
+    from configs.task import pick
+    from expo_ft.env import contract
+
+    args = arguments(config=ConfigDict(), config_task=pick.get_config(), num_robot=num_robot,
+                     replay_capacity=200, num_data=0, seed=42, dataset_path="demo", resume=False)
+    run = tmp_path / "run"
+    settings = trainer.training_settings(args, run, ())
+    path = run / "settings.json"
+    if num_robot == 1:
+        settings["camera_views"] = contract.expected_camera_views([1])
+        path.write_text(json.dumps(settings))
+    args.resume = True
+    assert trainer.training_settings(args, run, ()) == settings
+    if num_robot == 2:
+        (tmp_path / "robot-0.json").write_bytes((contract.ROBOT_DIR / "robot-0.json").read_bytes())
+    robot = json.loads((contract.ROBOT_DIR / "robot-1.json").read_text())
+    monkeypatch.setattr(contract, "ROBOT_DIR", tmp_path)
+    profile = tmp_path / "robot-1.json"
+    profile.write_text(json.dumps(robot))
+    assert trainer.training_settings(args, run, ()) == settings
+    for change in (dict(side_camera_id="29838012_right"),
+                   dict(wrist_camera_id="123_right", wrist_camera_serial="123", camera_serials=["29838012", "123"])):
+        profile.write_text(json.dumps(robot | change))
+        with pytest.raises(ValueError, match="camera views"):
+            trainer.training_settings(args, run, ())
+    profile.write_text(json.dumps(robot))
+    del settings["camera_views"]
+    path.write_text(json.dumps(settings))
+    with pytest.raises(ValueError, match="camera"):
+        trainer.training_settings(args, run, ())
+
+
 @pytest.mark.parametrize("dataset,paths,ratio,expected", [
     (None, ["r0", "r1"], 0, [["r0"], ["r1"]]),
     ("both", [], 0, [["both"], []]),
@@ -190,6 +236,38 @@ def test_reject_missing_or_conflicting_demo_sources(dataset, paths, ratio):
 def run_rounds(args, agent, batches, envs, state=None, dashboard=None):
     with ThreadPoolExecutor(max_workers=len(envs)) as workers:
         return list(training_rounds(args, agent, batches, envs, state or initial_state(), None, workers, dashboard))
+
+
+@pytest.mark.parametrize("bad_value", [np.nan, np.inf])
+def test_nonfinite_update_stops_before_next_update_or_round(bad_value):
+    class BadAgent(Agent):
+        def update(self, *args):
+            agent, info = super().update(*args)
+            if self.version == 0:
+                info["norms"] = jax.device_put(np.array([1., bad_value]))
+            return agent, info
+
+    events = []
+    batches = Batches(events, 1)
+    with ThreadPoolExecutor(1) as workers:
+        rounds = training_rounds(arguments(), BadAgent(events), batches, [Env(0, 1, events)],
+                                 initial_state(), None, workers)
+        with pytest.raises(FloatingPointError, match="round 1, update 1"):
+            next(rounds)  # No round is yielded for checkpointing.
+    assert batches.calls == 1
+    assert [event[1] for event in events if event[0] == "sample"] == [0]
+
+
+@pytest.mark.parametrize("kind, value", [("policy", np.nan), ("human", np.inf)])
+def test_nonfinite_executed_action_rejects_whole_round(kind, value):
+    events = []
+    batches = Batches(events)
+    envs = [Env(slot, 1, events) for slot in range(2)]
+    envs[1].step = lambda command: (np.array([value]), kind)
+    with pytest.raises(ValueError, match="nonfinite executed action"):
+        run_rounds(arguments(), Agent(events), batches, envs)
+    assert not batches.episodes and not batches.calls
+    assert all(env.closed.is_set() for env in envs)
 
 
 @pytest.mark.parametrize("num_robot", [1, 3])

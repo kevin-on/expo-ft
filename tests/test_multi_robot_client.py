@@ -182,7 +182,16 @@ def test_single_robot_training_accepts_robot1(workstation):
     workstation['expected_robot_id'] = None
     with serve_workstation(workstation) as env:
         env.reset()
+        assert env.client.robot_id == 1
         assert len(FakeEnv.instances) == 1
+
+
+def test_single_robot_resume_rejects_switch_before_opening_hardware(workstation):
+    workstation['expected_robot_id'] = None
+    workstation['expected_camera_views'] = expected_camera_views([0])
+    with serve_workstation(workstation) as env, pytest.raises(RuntimeError, match="camera mismatch"):
+        env.reset()
+    assert not FakeEnv.instances
 
 
 @pytest.mark.parametrize("expected_id", [None, 1])

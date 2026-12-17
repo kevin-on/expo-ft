@@ -12,7 +12,7 @@ import threading
 from ml_collections import ConfigDict
 import numpy as np
 
-from expo_ft.env.contract import IMAGE_KEYS, expected_camera_views, task_settings
+from expo_ft.env.contract import IMAGE_KEYS, expected_camera_views, task_settings, validate_action_space
 from expo_ft.env.robot_eval import evaluate
 
 
@@ -57,8 +57,7 @@ def evaluation_config(args, task):
 
     if task.env_type != "droid" or min(task.control_hz, task.auto_reset_steps) <= 0:
         raise ValueError("Evaluation requires a DROID task with positive control_hz and auto_reset_steps")
-    if (task.action_space, task.gripper_action_space) != ("cartesian_velocity", "velocity"):
-        raise ValueError("Evaluation requires Cartesian velocity and gripper velocity")
+    validate_action_space(task)
     if args.policy == "sft":
         config = multi_robot_pi_config.get_config()
         config.initial_sft_checkpoint = str(args.sft_checkpoint.expanduser().resolve())

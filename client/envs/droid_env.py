@@ -154,10 +154,10 @@ class DroidEnv(RobotEnv):
         self._video_frames = {"side": [], "wrist": [], "record": []}
         super().reset(randomize=self.reset_random)
         self.camera_reader.require_fresh(time.time_ns() / 1e6)
-        if return_observation:
-            return self.get_observation()
         self.prev_obs = None
         self.done, self.success, self.reward, self.info = False, False, 0, {}
+        if return_observation:
+            return self.get_observation()
 
     def _before_reset(self, *, verify_home=False):
         """Override in subclasses to e.g. reset detector sequence and move_up before reset."""

@@ -12,7 +12,7 @@ from absl import app, flags
 from ml_collections import config_flags
 import numpy as np
 
-from expo_ft.env.contract import expected_camera_views, task_settings
+from expo_ft.env.contract import expected_camera_views, task_settings, validate_action_space
 from expo_ft.env.rollout import collect_round, wait_for_workers
 from expo_ft.env.training_dashboard import TrainingDashboard
 
@@ -92,6 +92,9 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
             batch, actor_batch, combine_rng = batches.next_batch(combine_rng)
             agent = agent.replace(rng=jax.device_put(agent.rng, replicated_sharding))
             agent, info = agent.update(agent, batch, args.utd_ratio, actor_batch)
+            info = jax.device_get(info)
+            if not all(np.isfinite(value).all() for value in jax.tree.leaves(info)):
+                raise FloatingPointError(f"Nonfinite learner metric at round {state['round'] + 1}, update {update + 1}")
             metrics.update({f"training/{key}": value for key, value in info.items()})
         if updates:
             jax.block_until_ready(agent)
@@ -220,6 +223,7 @@ def initialize_replay(args, paths, camera_keys):
 
 
 def training_settings(args, run_dir, camera_keys):
+    validate_action_space(args.config_task)
     settings = dict(replay_layout="per_robot", model=json.loads(args.config.to_json_best_effort()),
                     task=dict(task_settings(args.config_task), edit_action_xyzg=args.config_task.edit_action_xyzg,
                               critic_camera_keys=list(camera_keys)))
@@ -231,15 +235,26 @@ def training_settings(args, run_dir, camera_keys):
 
         settings["sft"] = sft_settings(args.config.initial_sft_checkpoint)
     path = run_dir / "settings.json"
+    if args.num_robot > 1:
+        settings["camera_views"] = expected_camera_views(range(args.num_robot))
     if args.resume:
         saved = json.loads(path.read_text())
+        if args.num_robot == 1:
+            robot_ids = set(saved.get("camera_views", {}))
+            if robot_ids not in ({"0"}, {"1"}):
+                raise ValueError("Expected one physical robot in settings.json camera_views")
+            settings["camera_views"] = expected_camera_views(map(int, robot_ids))
+        if saved.get("camera_views") != settings["camera_views"]:
+            raise ValueError("Resume requires the original robot camera views in settings.json")
         if saved.get("sft") != settings.get("sft"):
             raise ValueError("Missing or mismatched SFT config or normalization in settings.json")
         if saved != settings:
             raise ValueError("Resume requires the same model, task, replay and learning settings")
     else:
         run_dir.mkdir(parents=True, exist_ok=False)
-        path.write_text(json.dumps(settings, indent=2) + "\n")
+        # A single slot accepts either robot. Its ID is known only after the lazy WS handshake.
+        if args.num_robot > 1:
+            path.write_text(json.dumps(settings, indent=2) + "\n")
     return settings
 
 
@@ -283,11 +298,10 @@ def main(_):
     if args.config_task.env_type != "droid":
         raise ValueError("This entrypoint supports the DROID task format")
     paths = demo_paths(args)
-    # A single training slot can be served by either physical robot.
-    views = expected_camera_views(range(max(2, args.num_robot)))
     run_dir = Path(args.output_dir).resolve() / args.run_name
     camera_keys = tuple(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
     settings = training_settings(args, run_dir, camera_keys)
+    views = settings.get("camera_views") or expected_camera_views([0, 1])
     records_dir = run_dir / "episodes"
     records_dir.mkdir(exist_ok=True)
     checkpoint_dir = run_dir / "checkpoints"
@@ -341,6 +355,11 @@ def main(_):
         with session:
             for agent, episodes, state, metrics in training_rounds(
                     args, agent, batches, envs, state, replicated_sharding, reset_workers, dashboard):
+                if "camera_views" not in settings:
+                    robot_id = str(envs[0].client.robot_id)
+                    settings["camera_views"] = {robot_id: views[robot_id]}
+                    (run_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+                    wandb.config.update({"camera_views": settings["camera_views"]})
                 save_round(args, manager, agent, batches, episodes, state, records_dir, save_checkpoint)
                 wandb.log(metrics, step=state["steps"])
                 logging.info("Round %d: %d total steps, %d episodes, %d updates", state["round"],

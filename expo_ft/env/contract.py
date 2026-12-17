@@ -27,6 +27,11 @@ def task_settings(task):
     return {key: task[key] for key in TASK_KEYS}
 
 
+def validate_action_space(task):
+    if (task.action_space, task.gripper_action_space) != ("cartesian_velocity", "velocity"):
+        raise ValueError("EXPO requires Cartesian velocity and gripper velocity")
+
+
 def camera_views(profile):
     """Validate physical side/wrist assignments without importing workstation SDKs."""
     if type(profile.get("robot_id")) is not int or profile["robot_id"] < 0:

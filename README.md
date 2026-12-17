@@ -32,31 +32,19 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ### Clone the forks
 
-For `multi-robot-v2`, use the companion OpenPI and DROID worktrees described in
-[multi-robot setup](docs/multi_robot.md#workstation-setup). This branch requires
-the additions on their `multi-robot-v2` branches, not just the upstream bases.
-
-EXPO-FT and Real-Time EXPO-FT depend on two GitHub forks - OpenPI (used by the server) and DROID (used by the client). Clone **both before running `uv sync`**. uv installs them as editable local checkouts (see the `[tool.uv.sources]` blocks in `pyproject.toml` and `client/pyproject.toml`), so `uv sync` fails if they aren't present yet. OpenPI lives under `expo_ft/agents/vla/openpi` (used by both envs); DROID lives under `client/droid` (only the client venv needs it).
-
-
-**EXPO-FT**: [modified OpenPI](https://github.com/pd-perry/openpi/tree/expo_ft) and a [DROID fork](https://github.com/pd-perry/droid). 
+This branch uses the same companion checkouts for one or two robots. Even
+without a robot profile, `DroidEnv.reset()` calls the camera buffer's
+`require_fresh()`. Clone both forks from the repo root before `uv sync`,
+or [link the matching worktrees](docs/multi_robot.md#workstation-setup).
 
 ```bash
-# From the repo root.
-git clone -b expo_ft https://github.com/pd-perry/openpi.git expo_ft/agents/vla/openpi
-git clone https://github.com/pd-perry/droid.git client/droid
+git clone -b multi-robot-v2 https://github.com/kevin-on/openpi.git expo_ft/agents/vla/openpi
+git clone -b multi-robot-v2 https://github.com/kevin-on/droid.git client/droid
 ```
 
-
-**Real-Time EXPO-FT**: [modified OpenPI](https://github.com/pd-perry/openpi/tree/real-time-expo-ft) on the `real-time-expo-ft` branch and a [DROID fork](https://github.com/pd-perry/droid). 
-
-```bash
-# From the repo root.
-git clone -b real-time-expo-ft https://github.com/pd-perry/openpi.git expo_ft/agents/vla/openpi
-git clone -b real-time-expo-ft https://github.com/pd-perry/droid.git client/droid
-```
-
-
+For the original EXPO-FT or Real-Time EXPO-FT dependencies, follow the
+[upstream setup](https://github.com/pd-perry/expo-ft#clone-the-forks)
+in a separate upstream checkout.
 
 ### Server (Learner)
 
@@ -137,11 +125,15 @@ You can plug in your own online fine-tuning algorithm by implementing it in `exp
 
 ### OpenPI Setup
 
-For multi-robot-v2, use the [companion OpenPI branch](docs/multi_robot.md#training), based on `pd-perry/openpi` `expo_ft`. Original single-robot EXPO-FT uses that upstream `expo_ft` branch; Real-Time EXPO-FT requires `real-time-expo-ft` for prefix-inpainted sampling and per-token adaRMS conditioning. See [Clone the forks](#clone-the-forks) for those separate setups. OpenPI is installed editable at `expo_ft/agents/vla/openpi`.
+The [companion OpenPI branch](docs/multi_robot.md#training) is based on
+`pd-perry/openpi` `expo_ft` and is installed editable at `expo_ft/agents/vla/openpi`.
 
 ### DROID Setup
 
-For multi-robot-v2, use the [companion DROID branch and robot profiles](docs/multi_robot.md#workstation-setup), based on `pd-perry/droid` `main`, with selected-eye background capture and per-robot controller routing. Original single-robot and Real-Time dependency choices are listed in [Clone the forks](#clone-the-forks). DROID is installed editable at `client/droid`. See its local `docs/software-setup/host-installation.md` for installation and the [upstream DROID documentation](https://droid-dataset.github.io/droid/) for hardware setup and calibration.
+The [companion DROID branch](docs/multi_robot.md#workstation-setup) is installed
+editable at `client/droid`. See its local `docs/software-setup/host-installation.md`
+for installation and the [upstream DROID documentation](https://droid-dataset.github.io/droid/)
+for hardware setup and calibration.
 
 Configure hardware before running the client. Multi-robot-v2 uses robot profiles; the client settings below apply when running without a profile.
 
