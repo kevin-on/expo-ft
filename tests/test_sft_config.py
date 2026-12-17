@@ -92,7 +92,7 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
     config, source, root, _ = sft_checkpoint
     task = pick.get_config()
     run = tmp_path / "online"
-    train = SimpleNamespace(config=config, config_task=task, resume=False, num_robot=2, replan_steps=3,
+    train = SimpleNamespace(config=config, config_task=task, resume=False, robot_ids=[0, 1], replan_steps=3,
                             num_updates=2, warmup_episodes=1, replay_capacity=200, batch_size=4, utd_ratio=1,
                             offline_ratio=0, num_data=0, seed=42, dataset_path=None,
                             robot_dataset_path=["r0", "r1"])

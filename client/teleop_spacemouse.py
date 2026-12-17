@@ -3,7 +3,6 @@
 import argparse
 from contextlib import ExitStack
 import math
-import json
 import os
 import select
 import sys
@@ -11,8 +10,9 @@ import time
 
 import numpy as np
 
-from droid.misc.parameters import nuc_ip as default_nuc_ip
 from droid.misc.server_interface import ServerInterface
+from client.real_utils.config import load_robot_profile, load_task_config
+from expo_ft.env.contract import robot_workspace
 from client.real_utils.spacemouse_device import AXIS_INPUT_TIMEOUT, open_spacemouse
 
 
@@ -21,12 +21,14 @@ CONTROL_PERIOD = 0.1  # Match the pick collection loop's 10 Hz command rate.
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--robot-config", help="Robot JSON with server address/port and SpaceMouse selection; cameras are ignored.")
+    parser.add_argument("--robot-config", required=True, help="Robot JSON with server address/port and SpaceMouse selection; cameras are ignored.")
+    parser.add_argument("--task-config", default="configs/task/pick.py",
+                        help="Task config with per-robot bounds and reset_joints (default: configs/task/pick.py).")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--device-number", type=int, help="SpaceMouse index (default: 0 without a robot config).")
+    selection.add_argument("--device-number", type=int, help="SpaceMouse index.")
     selection.add_argument("--device-path", help="Exact HID path, e.g. /dev/hidraw2; overrides JSON selection.")
     parser.add_argument("--nuc-ip", help="Override the NUC address.")
-    parser.add_argument("--server-port", type=int, help="Override the DROID RPC port (default: 4242 without a robot config).")
+    parser.add_argument("--server-port", type=int, help="Override the DROID RPC port.")
     parser.add_argument("--max-lin-vel", type=float, default=0.5,
                         help="Normalized translation scale, not m/s (default: 0.5).")
     parser.add_argument("--max-rot-vel", type=float, default=0.1,
@@ -34,58 +36,39 @@ def parse_args(argv=None):
     parser.add_argument("--deadzone", type=float, default=0.05,
                         help="Ignore small axis inputs (default: 0.05).")
     parser.add_argument("--measure-bounds", action="store_true",
-                        help="Display live robot-base XYZ in meters (same coordinates as config.bounds).")
+                        help="Display live robot-base XYZ in meters (same coordinates as task workspace bounds).")
     args = parser.parse_args(argv)
     try:
         return resolve_config(**vars(args))
-    except ValueError as exc:
+    except (ValueError, ImportError, OSError) as exc:
         parser.error(str(exc))
 
 
-def resolve_config(robot_config=None, nuc_ip=None, server_port=None,
+def resolve_config(robot_config, nuc_ip=None, server_port=None,
                    device_number=None, device_path=None, max_lin_vel=.5,
                    max_rot_vel=.1, deadzone=.05,
-                   measure_bounds=False, keep_vertical=False, use_bounds=False):
+                   measure_bounds=False, keep_vertical=False, use_bounds=False,
+                   task_config="configs/task/pick.py"):
     """Resolve CLI overrides and one robot JSON read for either teleop entrypoint."""
     args = argparse.Namespace(
-        robot_config=robot_config, nuc_ip=nuc_ip, server_port=server_port,
+        robot_config=robot_config, task_config=task_config, nuc_ip=nuc_ip, server_port=server_port,
         device_number=device_number, device_path=device_path, max_lin_vel=max_lin_vel,
         max_rot_vel=max_rot_vel, deadzone=deadzone,
         measure_bounds=measure_bounds, keep_vertical=keep_vertical)
-    config = {}
-    if args.robot_config:
-        try:
-            with open(args.robot_config) as file:
-                config = json.load(file)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"Cannot read robot config: {exc}")
-        if not isinstance(config, dict):
-            raise ValueError("Robot config must be a JSON object")
-        # A partial robot config must not silently route to robot 0.
-        if args.nuc_ip is None and not config.get("robot_server_ip"):
-            raise ValueError("Robot config requires robot_server_ip")
-        if args.server_port is None and "robot_server_port" not in config:
-            raise ValueError("Robot config requires robot_server_port")
-        if (args.device_path is None and args.device_number is None
-                and not config.get("spacemouse_device_path")
-                and "spacemouse_device_number" not in config):
-            raise ValueError("Robot config requires a SpaceMouse path or number")
-    args.reset_joints = config.get("reset_joints")
-    if args.reset_joints is not None:
-        try:
-            joints = np.asarray(args.reset_joints, dtype=np.float64)
-        except (TypeError, ValueError):
-            raise ValueError("reset_joints must contain seven finite joint angles in radians")
-        if joints.shape != (7,) or not np.isfinite(joints).all():
-            raise ValueError("reset_joints must contain seven finite joint angles in radians")
-        args.reset_joints = joints
+    config = load_robot_profile(robot_config)
+    args.robot_id = config.get("robot_id")
+    workspace = robot_workspace(load_task_config(task_config), args.robot_id)
+    args.reset_joints = workspace["reset_joints"]
+    args.bounds = workspace["bounds"] if use_bounds else None
     if args.nuc_ip is None:
-        args.nuc_ip = config.get("robot_server_ip", default_nuc_ip)
+        args.nuc_ip = config.get("robot_server_ip")
     if args.server_port is None:
-        args.server_port = config.get("robot_server_port", 4242)
+        args.server_port = config.get("robot_server_port")
     if args.device_path is None and args.device_number is None:
         args.device_path = config.get("spacemouse_device_path")
-        args.device_number = config.get("spacemouse_device_number", 0)
+        args.device_number = config.get("spacemouse_device_number")
+        if not args.device_path and args.device_number is None:
+            raise ValueError("Robot config requires a SpaceMouse path or number")
     args.device_model = config.get("spacemouse_model") if args.device_path is not None else None
     if args.device_number is None:
         args.device_number = 0
@@ -96,23 +79,13 @@ def resolve_config(robot_config=None, nuc_ip=None, server_port=None,
     if type(args.device_number) is not int or args.device_number < 0:
         raise ValueError("--device-number must be non-negative")
     if not isinstance(args.nuc_ip, str) or not args.nuc_ip.strip():
-        raise ValueError("Set nuc_ip in DROID parameters or pass --nuc-ip")
+        raise ValueError("Set robot_server_ip in the profile or pass --nuc-ip")
     for name in ("max_lin_vel", "max_rot_vel", "deadzone"):
         value = getattr(args, name)
         if not math.isfinite(value) or not 0 <= value <= 1:
             raise ValueError("--" + name.replace("_", "-") + " must be finite and between 0 and 1")
     if args.deadzone == 1:
         raise ValueError("--deadzone must be less than 1")
-    args.bounds = None
-    if use_bounds:
-        try:
-            bounds = np.asarray(config['bounds'], dtype=np.float64)
-            if (bounds.shape != (3, 2) or not np.isfinite(bounds).all()
-                    or not np.all(bounds[:, 0] < bounds[:, 1])):
-                raise ValueError('expected finite [[xmin,xmax],[ymin,ymax],[zmin,zmax]], min < max')
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f'{robot_config}: invalid/missing bounds: {exc}') from exc
-        args.bounds = bounds
     return args
 
 
@@ -176,9 +149,7 @@ def teleoperate(robot, device, args):
                 action = action_from_state(state, args)
                 reset_requested = read_reset_request()
                 if reset_requested:
-                    if args.reset_joints is None:
-                        print("\nNo reset_joints in this robot JSON; reset not sent.", flush=True)
-                    elif np.any(action) or await_release:
+                    if np.any(action) or await_release:
                         print("\nRelease SpaceMouse, then type r + Enter again.", flush=True)
                     else:
                         # A failed/interrupted RPC may already have moved the arm.
@@ -241,10 +212,9 @@ def run(args):
         print("Starting at the current pose; no task workspace bounds are applied.", flush=True)
         print("Move/twist: arm | button 0: close | button 1: open | release: hold", flush=True)
         print("Ctrl+C: hold current pose and exit.", flush=True)
-        if args.reset_joints is not None:
-            print("Release SpaceMouse, then r + Enter: move arm to this JSON's reset_joints [rad].", flush=True)
+        print("Release SpaceMouse, then r + Enter: move arm to this task's reset_joints [rad].", flush=True)
         if args.measure_bounds:
-            print("Live XYZ: robot base frame, meters, same as config.bounds (no robot1 mirror).", flush=True)
+            print("Live XYZ: robot base frame, meters, same as task workspace bounds (no robot1 mirror).", flush=True)
         try:
             teleoperate(robot, device, args)
         finally:

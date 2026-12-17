@@ -7,11 +7,11 @@ import time
 import types
 from types import SimpleNamespace
 
-from ml_collections import ConfigDict
 import numpy as np
 import pytest
 
 import eval_multi_robot as evaluator
+from configs.task import pick
 from expo_ft.env import dashboard, robot_eval, rollout
 from expo_ft.env.contract import EpisodeStartCancelled, MODEL_KEYS, task_settings
 
@@ -85,10 +85,10 @@ def use_keyboard(monkeypatch, command):
 
 
 def task_config():
-    return ConfigDict(dict(env_type="droid", auto_reset_steps=80, control_hz=100000,
-        action_space="cartesian_velocity", gripper_action_space="velocity",
-        language_instruction="pick cube", edit_action_xyzg=True,
-        example_action=np.zeros((1, 7))))
+    task = pick.get_config()
+    task.control_hz = 100000
+    task.language_instruction = "pick cube"
+    return task
 
 
 def install_fake_connection(monkeypatch, constructor):
@@ -134,14 +134,15 @@ def test_main_maps_selected_robot_ports_videos_and_episode_counts(monkeypatch, t
         assert call["host"] == "127.0.0.1"
         assert call["port"] == 9200 + robot_id
         assert call["timeout"] == 17
-        assert call["recover"] is False and call["lazy"] is True
+        assert call["lazy"] is True
         request = call["env_creation_request"]
         assert request["env_usage"] == "eval"
         assert request["expected_robot_id"] == robot_id
         assert request["expected_camera_views"][str(robot_id)]["side_camera_id"] == (
             "38651013_right", "29838012_left")[robot_id]
-        assert request["expected_task_settings"] == task_settings(task)
-        np.testing.assert_array_equal(request["example_action"], task.example_action)
+        expected = request["expected_task_settings"]
+        assert all(expected[key] == value for key, value in task_settings(task).items())
+        assert expected["bounds"] == task.robot_workspaces[str(robot_id)].bounds
         assert request["video_dir"] == str(output / "videos" / f"robot{robot_id}")
         assert env.starts == 2 and env.resets == 3
         assert env.closed

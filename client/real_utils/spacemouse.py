@@ -8,7 +8,7 @@ from client.real_utils.spacemouse_device import AXIS_INPUT_TIMEOUT, open_spacemo
 
 
 def spacemouse_policy(task):
-    if "robot_id" in task and not task.get("spacemouse_device_path") and "spacemouse_device_number" not in task:
+    if not task.get("spacemouse_device_path") and "spacemouse_device_number" not in task:
         raise ValueError("Robot profile requires a SpaceMouse device path or number")
     return SpaceMousePolicy(
         max_lin_vel=task.collect_max_lin_vel,

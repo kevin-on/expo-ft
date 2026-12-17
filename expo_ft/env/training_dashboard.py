@@ -53,7 +53,7 @@ class RobotProgress:
 
 
 class TrainingDashboard:
-    def __init__(self, num_robot, max_steps, mode):
+    def __init__(self, robot_ids, max_steps, mode):
         if mode == "auto":
             self.auto = True
         elif mode == "manual":
@@ -62,7 +62,8 @@ class TrainingDashboard:
             raise ValueError(f"Unsupported rollout mode: {mode}")
         self.condition = threading.Condition()
         self.stopped = threading.Event()
-        self.robots = [RobotProgress(self.condition) for _ in range(num_robot)]
+        self.robot_ids = list(robot_ids)
+        self.robots = [RobotProgress(self.condition) for _ in self.robot_ids]
         self.max_steps = max_steps
         self.round = self.policy_step = 0
         self.phase = "Initial reset"
@@ -111,16 +112,16 @@ class TrainingDashboard:
         with self.condition:
             if key == "m":
                 self.auto = not self.auto
-            for i, robot in enumerate(self.robots):
-                if robot.status in ("STARTING", "RUNNING", "HUMAN") and i < 2 and key == "df"[i]:
+            for robot_id, robot in zip(self.robot_ids, self.robots, strict=True):
+                if robot.status in ("STARTING", "RUNNING", "HUMAN") and key == "df"[robot_id]:
                     self.auto = False
                     robot.status = "DISCARDING"
                     robot.stopped.set()
                     robot.clear_attempt()
-                elif robot.status in ("READY", "BLOCKED") and i < 2 and key == "rt"[i]:
+                elif robot.status in ("READY", "BLOCKED") and key == "rt"[robot_id]:
                     robot.status = "RESETTING"
                     robot.notice = ""
-                elif robot.status == "READY" and (self.auto or key in (" ", str(i))):
+                elif robot.status == "READY" and (self.auto or key in (" ", str(robot_id))):
                     robot.status = "STARTING"
             self.condition.notify_all()
 
@@ -171,10 +172,11 @@ class TrainingDashboard:
     def lines(self):
         mode = "AUTO" if self.auto else "MANUAL"
         lines = [f"Online FT   {mode}   Round {self.round}   Policy {self.policy_step}   {self.phase}",
-                 "0/1 start   Space start READY   r/t reset READY or BLOCKED",
-                 "d/f discard current + manual   m auto/manual   q quit"]
+                 f"{'/'.join(map(str, self.robot_ids))} start   Space start READY   "
+                 f"{'/'.join('rt'[i] for i in self.robot_ids)} reset READY or BLOCKED",
+                 f"{'/'.join('df'[i] for i in self.robot_ids)} discard current + manual   m auto/manual   q quit"]
         total = 0
-        for i, robot in enumerate(self.robots):
+        for robot_id, robot in zip(self.robot_ids, self.robots, strict=True):
             running = robot.started is not None
             seconds = time.monotonic() - robot.started if running else robot.seconds
             transitions = robot.transitions + (robot.steps - robot.handoffs if running else 0)
@@ -182,7 +184,7 @@ class TrainingDashboard:
             rate = robot.successes / robot.episodes if robot.episodes else 0
             hz = live_hz(robot.step_times) if running else None
             hz_text = f"{hz:.1f}" if hz is not None else "-"
-            lines.extend(["", f"robot{i}  {robot.status:<10}  success {robot.successes}/{robot.episodes} "
+            lines.extend(["", f"robot{robot_id}  {robot.status:<10}  success {robot.successes}/{robot.episodes} "
                           f"({rate:.0%})  last {robot.last}  transitions {transitions:,}",
                           f"        step {robot.steps}/{self.max_steps}  {hz_text} Hz  "
                           f"human {robot.human}  {seconds:.1f}s"])

@@ -3,7 +3,7 @@
 0: robot0 pose -> mirrored robot1 pose; 1: robot1 -> mirrored robot0.
 r: robot0 joint reset; t: robot1 joint reset; q/Ctrl+C: exit and attempt hold.
 No cameras or automatic initial reset. --use-bounds limits teleop XYZ targets
-using each JSON's bounds; joint resets and motion trajectories are not constrained.
+using each robot's task bounds; joint resets and motion trajectories are not constrained.
 Controllers must already be running.
 --keep-vertical actively aligns tool +Z with base -Z, including at startup.
 """
@@ -239,8 +239,6 @@ def request_move(robots, key, now):
         robot = robots[index]
         if not robot.ready(now):
             return f'robot{index}: release SpaceMouse and wait for fresh telemetry.'
-        if robot.config.reset_joints is None:
-            return f'robot{index}: reset_joints missing from its config.'
         robot.pending = ('joint reset', robot.config.reset_joints.copy())
         return f'robot{index}: joint reset requested; gripper unchanged.'
     return None
@@ -280,7 +278,7 @@ def panel_lines(robot, now):
 def draw(screen, robots, message):
     screen.erase()
     height, width = screen.getmaxyx()
-    bounds_label = ('JSON bounds ON (teleop targets; reset exempt)' if any(r.bounds is not None for r in robots)
+    bounds_label = ('Task bounds ON (teleop targets; reset exempt)' if any(r.bounds is not None for r in robots)
                     else 'no task XYZ bounds')
     rows = [f'Two-robot teleop | physical base coordinates | {bounds_label}',
             '0: mirror 0->1  1: mirror 1->0  r: reset 0  t: reset 1  q: quit',
@@ -350,11 +348,13 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--robot0-config', required=True)
     parser.add_argument('--robot1-config', required=True)
+    parser.add_argument('--task-config', default='configs/task/pick.py',
+                        help='Task config with per-robot bounds and reset_joints (default: configs/task/pick.py).')
     parser.add_argument('--keep-vertical', action='store_true',
                         help='Actively keep tool +Z toward base -Z; ignore mouse rotation. '
                              'Starts correcting immediately; reset is an exception, then alignment resumes.')
     parser.add_argument('--use-bounds', action='store_true',
-                        help='Limit teleop XYZ targets using each robot JSON bounds (meters, base frame). '
+                        help='Limit teleop XYZ targets using each robot task bounds (meters, base frame). '
                              'Outside mirror targets are rejected; joint reset/trajectories are not constrained.')
     parser.add_argument('--max-lin-vel', type=float, default=.5)
     parser.add_argument('--max-rot-vel', type=float, default=.1)
@@ -362,12 +362,15 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     try:
         configs = [single.resolve_config(
-            robot_config=path, max_lin_vel=args.max_lin_vel, max_rot_vel=args.max_rot_vel,
+            robot_config=path, task_config=args.task_config,
+            max_lin_vel=args.max_lin_vel, max_rot_vel=args.max_rot_vel,
             deadzone=args.deadzone,
             keep_vertical=args.keep_vertical, use_bounds=args.use_bounds)
             for path in (args.robot0_config, args.robot1_config)]
-    except ValueError as exc:
+    except (ValueError, ImportError, OSError) as exc:
         parser.error(str(exc))
+    if [config.robot_id for config in configs] != [0, 1]:
+        parser.error("Expected profiles for robot0 and robot1 in that order")
     if (configs[0].nuc_ip, configs[0].server_port) == (configs[1].nuc_ip, configs[1].server_port):
         parser.error('robot0 and robot1 must have distinct NUC server endpoints')
     if configs[0].device_path and configs[0].device_path == configs[1].device_path:

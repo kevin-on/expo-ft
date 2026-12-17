@@ -1,7 +1,5 @@
 """Pick task: DROID real robot, pick up the cube."""
 
-import numpy as np
-
 from configs.task import real_base
 
 try:
@@ -21,11 +19,27 @@ def get_config():
     config.env_name = "pick"
     config.language_instruction = "pick up the cube"
 
-    delta = 0.2
-    config.bounds = np.array([[0.48-delta, 0.48+delta], [0.007-delta, 0.007+delta], [0.1, 0.45]])
-    config.reset_joints = np.array([
-        0.005655035376548767, 0.10885079205036163, 0.009642823599278927, -2.44547176361084, -0.021355044096708298, 2.542558431625366, -0.04585753753781319
-    ])
+    config.camera_kwargs.hand_camera.camera_fps = 15
+    config.camera_kwargs.varied_camera.camera_fps = 15
+    config.camera_kwargs.varied_camera.capture_resolution = "1080p"
+
+    # Physical robot base frames, before any model-frame mirroring.
+    config.robot_workspaces = {
+        "0": dict(
+            bounds=[[0.37569, 0.55683], [-0.20414, -0.04981], [0.1, 0.45]],
+            reset_joints=[
+                -0.20995794236660004, 0.08763495087623596, -0.05272112786769867,
+                -2.4447317123413086, 0.015352600254118443, 2.5280442237854004, -0.35601145029067993,
+            ],
+        ),
+        "1": dict(
+            bounds=[[0.37569, 0.55683], [0.04981, 0.20414], [0.1, 0.45]],
+            reset_joints=[
+                0.19057147204875946, 0.09065241366624832, 0.07822838425636292,
+                -2.437016248703003, -0.01811368204653263, 2.5242793560028076, 0.36346545815467834,
+            ],
+        ),
+    }
 
     config.auto_reset_steps = 80
 

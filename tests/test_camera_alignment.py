@@ -28,6 +28,9 @@ def test_profile_capture_modes_mirrors_and_overrides(alignment):
     assert [pair.name for pair in args.pairs] == ['Side', 'Wrist']
     assert args.pairs[0].resolutions == ('1080p', '1080p')
     assert args.pairs[1].resolutions == ('720p', '720p')
+    assert all(pair.fps == (15, 15) for pair in args.pairs)
+    dynamic = alignment.parse_args(['--task-config', 'configs/task/dynamic_pick.py'])
+    assert all(pair.resolutions == ('720p', '720p') and pair.fps == (30, 30) for pair in dynamic.pairs)
     args = alignment.parse_args(['--wrist-only', '--flip', 'both', '--wrist1', '123', '--fps', '60'])
     assert len(args.pairs) == 1
     assert args.pairs[0].serials[0] == 123

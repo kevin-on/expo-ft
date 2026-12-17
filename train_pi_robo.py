@@ -1,5 +1,5 @@
 #! /usr/bin/env python
-"""Online RL fine-tuning of a pi0.5 policy on the real robot."""
+"""Single-arm synchronous Real-Time EXPO-FT and BC. Use train_multi_robot.py for EXPO-FT."""
 import logging
 import os
 import threading
@@ -21,6 +21,7 @@ from expo_ft.agents import initialize_checkpoint_dir
 from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
 from expo_ft.data.replay_buffer import create_replay_buffer, _critic_key_to_storage
 from expo_ft.data.batch_processor import BatchProcessor
+from expo_ft.env.contract import environment_request, expected_camera_views
 from expo_ft.env.env_client import EnvClientWrapper
 from expo_ft.env.droid_utils import process_droid_dataset
 from expo_ft.utils.log_utils import EpisodeState, TrainingStats
@@ -61,7 +62,9 @@ flags.DEFINE_string("output_dir", "./logs", "Directory for logs and checkpoints.
 flags.DEFINE_integer("fsdp_devices", 1, "Number of FSDP devices for sharding.")
 
 flags.DEFINE_string("client_host", "0.0.0.0", "Bind host to listen on; the rollout client dials in.")
-flags.DEFINE_integer("client_port", 8102, "Bind port to listen on.")
+flags.DEFINE_integer("client_port", 8102, "Robot i connects to client_port + i.")
+flags.DEFINE_integer("robot_id", 0, "Physical robot for this run.", lower_bound=0, upper_bound=1)
+flags.DEFINE_float("rpc_timeout", 300.0, "Timeout for connecting or receiving a robot response.", lower_bound=0.001)
 
 flags.DEFINE_integer("replan_steps", 8, "Number of replan steps for evaluation.")
 flags.DEFINE_integer(
@@ -75,7 +78,7 @@ flags.DEFINE_float("sim_latency", 0.0, "Simulated extra inference latency in ms 
 flags.DEFINE_string("dataset_path", "", "Path to the dataset.")
 config_flags.DEFINE_config_file(
     "config",
-    "configs/model/expo_ft_pi_config.py",
+    "configs/model/realtime_expo_ft_pi_config.py",
     "File path to the training hyperparameter configuration.",
     lock_config=False,
 )
@@ -97,7 +100,17 @@ def main(_):
             f"Batch size {FLAGS.batch_size} must be divisible by "
             f"the number of devices {jax.device_count()}"
         )
-    set_compilation_cache_dir(f"sync-{FLAGS.config.model_cls}")
+    model_cls = FLAGS.config.model_cls
+    # BCLearner uses human-intervention chunks for the actor batch only (no critic).
+    use_dagger_hil_sampling = model_cls == "BCLearner"
+    if model_cls == "BCLearner":
+        from expo_ft.agents.alg.bc import load_agent, restore_checkpoint, save_checkpoint
+    elif model_cls == "RealTimeEXPOFTLearner":
+        from expo_ft.agents.alg.realtime_expo_ft import load_agent, restore_checkpoint, save_checkpoint
+    else:
+        raise ValueError(f"Unsupported model class: {model_cls}")
+
+    set_compilation_cache_dir(f"sync-{model_cls}")
 
     mesh = openpi_sharding.make_mesh(FLAGS.fsdp_devices)
     data_sharding = jax.sharding.NamedSharding(
@@ -136,18 +149,6 @@ def main(_):
     if not dataset:
         raise ValueError(f"No demos loaded from {FLAGS.dataset_path}.")
     example_action = dataset[0]['actions'][np.newaxis]
-
-    model_cls = FLAGS.config.model_cls
-    # BCLearner uses human-intervention chunks for the actor batch only (no critic).
-    use_dagger_hil_sampling = model_cls == "BCLearner"
-    if model_cls == "BCLearner":
-        from expo_ft.agents.alg.bc import load_agent, restore_checkpoint, save_checkpoint
-    elif model_cls == "EXPOLearner":
-        from expo_ft.agents.alg.expo_ft import load_agent, restore_checkpoint, save_checkpoint
-    elif model_cls == "RealTimeEXPOFTLearner":
-        from expo_ft.agents.alg.realtime_expo_ft import load_agent, restore_checkpoint, save_checkpoint
-    else:
-        raise ValueError(f"Unsupported model class: {model_cls}")
 
     # Same string run_client returns as task_description, without needing the env yet.
     task_description = FLAGS.config_task.language_instruction
@@ -232,16 +233,11 @@ def main(_):
 
     # The env is created only now: EnvClientWrapper blocks until the rollout client
     # dials in, and the agent build above is the slow part.
-    train_env_creation_request = {
-        "example_action": example_action,
-        "env_usage": "train",
-        "video_dir": train_video_dir,
-    }
-    logging.info("Creating environment...")
+    robot_id = FLAGS.robot_id
     env = EnvClientWrapper(
-        env_creation_request=train_env_creation_request,
-        host=FLAGS.client_host,
-        port=FLAGS.client_port
+        environment_request(FLAGS.config_task, robot_id, expected_camera_views([robot_id]),
+                            env_usage="train", video_dir=train_video_dir),
+        host=FLAGS.client_host, port=FLAGS.client_port + robot_id, timeout=FLAGS.rpc_timeout,
     )
     env.reset()
     logging.info(f"Created training environment {env.env_id}")
@@ -452,6 +448,7 @@ def main(_):
     sampler.close()
     prefetch_pool.shutdown(wait=False)
     reset_executor.shutdown(wait=True)
+    env.close()
 
 
 if __name__ == "__main__":

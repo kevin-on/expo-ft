@@ -16,6 +16,7 @@ from ml_collections import config_flags
 
 from expo_ft.agents import initialize_checkpoint_dir
 from expo_ft.data.replay_buffer import create_replay_buffer, _critic_key_to_storage
+from expo_ft.env.contract import environment_request, expected_camera_views
 from expo_ft.env.env_client import EnvClientWrapper
 from expo_ft.env.droid_utils import process_droid_dataset
 
@@ -41,7 +42,9 @@ flags.DEFINE_integer("seed", 42, "Random seed.")
 flags.DEFINE_string("checkpoint_dir", "", "Checkpoint directory (e.g. .../checkpoints/<run_name>/checkpoints).")
 flags.DEFINE_integer("checkpoint_step", None, "Checkpoint step to load; default is latest.")
 flags.DEFINE_string("client_host", "0.0.0.0", "Bind host to listen on; the rollout client dials in.")
-flags.DEFINE_integer("client_port", 8102, "Bind port to listen on.")
+flags.DEFINE_integer("client_port", 8102, "Robot i connects to client_port + i.")
+flags.DEFINE_integer("robot_id", 0, "Physical robot for this run.", lower_bound=0, upper_bound=1)
+flags.DEFINE_float("rpc_timeout", 300.0, "Timeout for connecting or receiving a robot response.", lower_bound=0.001)
 flags.DEFINE_integer("num_episodes", 10, "Number of evaluation episodes.")
 flags.DEFINE_integer("replan_steps", 8, "Replan every N steps (match training).")
 flags.DEFINE_integer(
@@ -211,18 +214,11 @@ def main(_):
         os.makedirs(video_dir, exist_ok=True)
         logger.info("Saving evaluation videos to %s", video_dir)
 
-    eval_env_creation_request = {
-        "example_action": example_action,
-        "env_usage": "eval",
-        # Shared-FS path the client env writes to: arms the env-side recorders
-        # (HQ record_camera MP4s, and DroidEnv's raw episode videos).
-        "video_dir": video_dir or "",
-    }
-    logger.info("Listening for rollout client on %s:%s ...", FLAGS.client_host, FLAGS.client_port)
+    robot_id = FLAGS.robot_id
     env = EnvClientWrapper(
-        env_creation_request=eval_env_creation_request,
-        host=FLAGS.client_host,
-        port=FLAGS.client_port,
+        environment_request(FLAGS.config_task, robot_id, expected_camera_views([robot_id]),
+                            env_usage="eval", video_dir=video_dir or ""),
+        host=FLAGS.client_host, port=FLAGS.client_port + robot_id, timeout=FLAGS.rpc_timeout,
     )
     print("resetting environment...")
     env.reset()
@@ -458,6 +454,7 @@ def main(_):
     print(f"success_rate={success_rate:.2f} mean_return={mean_return:.2f} mean_len={mean_len:.1f}")
     if inference_executor is not None:
         inference_executor.shutdown(wait=True)
+    env.close()
 
 
 if __name__ == "__main__":

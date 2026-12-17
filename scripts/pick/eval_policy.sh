@@ -10,6 +10,7 @@ python eval_droid_policy.py \
     --config=configs/model/expo_ft_pi_config.py \
     --dataset_path=./data/pick_cube_balance/success \
     --num_data=1 \
+    --robot_id="${ROBOT_ID:-0}" \
     --client_host="$CLIENT_IP" \
     --client_port=8102 \
     --config.N=8 \

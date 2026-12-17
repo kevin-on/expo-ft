@@ -9,12 +9,17 @@ import threading
 import time
 from types import SimpleNamespace
 
-import cv2
 import numpy as np
 import pytest
 
 from client.envs.utils import process_image_for_obs
 from client.real_utils import async_video, vis_utils
+
+
+ROBOT_PROFILE = dict(robot_server_ip="172.16.0.1", robot_server_port=4242,
+                     camera_serials=["side", "wrist"], wrist_camera_serial="wrist",
+                     side_camera_id="side_right", wrist_camera_id="wrist_left",
+                     camera_kwargs={"hand_camera": {"resolution": "720p"}})
 
 
 @pytest.fixture
@@ -40,21 +45,22 @@ def robot_env(tmp_path):
 
         def get_observation(self):
             self.reads += 1
+            self.raw["prepared_images"] = {
+                key: self.robot_kwargs["image_processor"](image)
+                for key, image in self.raw["image"].items()
+            }
             return self.raw
 
         def close(self):
             pass
 
-    namespace = dict(RobotEnv=RobotEnv, np=np, cv2=cv2, logging=logging, time=time,
+    namespace = dict(RobotEnv=RobotEnv, np=np, logging=logging, time=time,
                      Path=Path, shutil=shutil, tempfile=tempfile,
                      EpisodeVideoWriter=async_video.EpisodeVideoWriter,
                      process_image_for_obs=process_image_for_obs,
-                     success_detector_manual=lambda: None,
-                     raw_frame_from_raw_obs=vis_utils.raw_frame_from_raw_obs,
-                     save_episode_video_to_disk=vis_utils.save_episode_video)
+                     success_detector_manual=lambda: None)
     exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), 'exec'), namespace)
-    env = namespace['DroidEnv'](env_usage="eval", camera_serials=['side', 'wrist'], side_camera_id='side_right',
-                                wrist_camera_id='wrist_left', video_dir=str(tmp_path), image_size=(4, 6),
+    env = namespace['DroidEnv'](**ROBOT_PROFILE, env_usage="eval", video_dir=str(tmp_path), image_size=(4, 6),
                                 bounds=np.array([[-1., 1.]] * 3), auto_reset_steps=1, control_hz=10)
     env.detect = lambda _: (False, False)
     try:
@@ -89,14 +95,27 @@ def test_reset_with_observation_clears_previous_result_and_keeps_fresh_frame(rob
     assert observation["exterior_image_1_left"].shape[:2] == (4, 6)
 
 
-def test_reset_freshness_and_camera_cleanup_need_no_robot_profile(robot_env):
-    env = type(robot_env)()
+def test_reset_freshness_and_camera_cleanup_without_video(robot_env):
+    env = type(robot_env)(**ROBOT_PROFILE)
     try:
         env.reset(return_observation=False)
         assert env.reset_finished <= env.fresh_after <= time.time_ns() / 1e6
     finally:
         env.close()
     assert env._cameras_closed
+
+
+def test_observation_uses_prepared_images_without_conversion(robot_env, monkeypatch):
+    raw = robot_env.get_raw_observation()
+
+    def convert(*args, **kwargs):
+        raise AssertionError("DROID already prepared the observation images")
+
+    monkeypatch.setitem(type(robot_env).observation_image.__globals__, "process_image_for_obs", convert)
+    observation = robot_env.transform_observation(raw)
+    for camera_id, key in (("side_right", "exterior_image_1_left"), ("wrist_left", "wrist_image_left")):
+        assert robot_env.observation_image(raw, camera_id) is raw["prepared_images"][camera_id]
+        assert observation[key] is raw["prepared_images"][camera_id]
 
 
 def test_release_stops_capture_before_removing_camera(monkeypatch):
@@ -203,16 +222,16 @@ def test_encoder_bounds_pending_episodes_and_logs_one_view_failure(monkeypatch, 
     assert 'encoder failed' in caplog.text
 
 
-def test_sync_observation_videos_follow_control_hz(robot_env, tmp_path, monkeypatch):
+def test_observation_videos_follow_control_hz(robot_env, tmp_path, monkeypatch):
     rates = []
     monkeypatch.setattr(vis_utils.imageio, "mimwrite", lambda *args, **kw: rates.append(kw["fps"]))
-    env = type(robot_env)(side_camera_id="side_right", wrist_camera_id="wrist_left",
-                          record_camera="wrist_left", bounds=robot_env.bounds, image_size=(4, 6),
+    env = type(robot_env)(**ROBOT_PROFILE, record_camera="wrist_left", bounds=robot_env.bounds, image_size=(4, 6),
                           video_dir=str(tmp_path), control_hz=12)
     try:
         env.get_observation()
         env.get_info_for_step(manual_override="success")
-        assert rates == [12, 12]
+        env._video_writer.wait()
+        assert rates == [12, 12, 12]
     finally:
         env.close()
 
@@ -231,9 +250,7 @@ def test_save_always_preserves_resolution_and_limits_encoder_threads(tmp_path, m
 
 @pytest.mark.parametrize("both_eyes", [False, True])
 def test_collection_camera_selection_preserves_online_default(robot_env, both_eyes):
-    env = type(robot_env)(camera_serials=["side", "wrist"],
-                          side_camera_id="side_right", wrist_camera_id="wrist_left",
-                          read_all_camera_eyes=both_eyes)
+    env = type(robot_env)(**ROBOT_PROFILE, read_all_camera_eyes=both_eyes)
     try:
         expected = {"side": ["left", "right"], "wrist": ["left", "right"]} if both_eyes else {
             "side": ["right"], "wrist": ["left"]}
@@ -393,7 +410,7 @@ def test_eval_never_claims_or_discards_preexisting_episode_directory(robot_env):
 
 
 def test_eval_video_apis_are_noops_without_video(robot_env):
-    env = type(robot_env)()
+    env = type(robot_env)(**ROBOT_PROFILE)
     try:
         env.begin_episode()
         env.discard_episode(1)

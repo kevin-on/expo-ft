@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -139,7 +140,7 @@ def arguments(**overrides):
     return SimpleNamespace(**dict(
         max_steps=10, replan_steps=2, num_updates=2, warmup_episodes=0,
         batch_size=1, utd_ratio=7, config_task=SimpleNamespace(control_hz=100000),
-        rollout_dashboard=False, rollout_mode="auto", offline_ratio=0, robot_dataset_path=[],
+        rollout_dashboard=False, rollout_mode="auto", offline_ratio=0, robot_dataset_path=[], robot_ids=[0, 1],
     ) | overrides)
 
 
@@ -159,23 +160,23 @@ def test_reject_position_tasks_before_creating_run(tmp_path, field, value):
     assert not (tmp_path / "run").exists()
 
 
-@pytest.mark.parametrize("num_robot", [1, 2])
-def test_resume_checks_only_participating_camera_views(tmp_path, monkeypatch, num_robot):
+@pytest.mark.parametrize("robot_ids", [[1], [0, 1], [1, 0]])
+def test_resume_checks_only_participating_camera_views(tmp_path, monkeypatch, robot_ids):
     from ml_collections import ConfigDict
     from configs.task import pick
     from expo_ft.env import contract
 
-    args = arguments(config=ConfigDict(), config_task=pick.get_config(), num_robot=num_robot,
+    args = arguments(config=ConfigDict(), config_task=pick.get_config(), robot_ids=robot_ids,
                      replay_capacity=200, num_data=0, seed=42, dataset_path="demo", resume=False)
     run = tmp_path / "run"
     settings = trainer.training_settings(args, run, ())
     path = run / "settings.json"
-    if num_robot == 1:
-        settings["camera_views"] = contract.expected_camera_views([1])
-        path.write_text(json.dumps(settings))
+    assert json.loads(path.read_text()) == settings
+    assert settings["robot_ids"] == robot_ids
+    assert "num_robot" not in settings
     args.resume = True
     assert trainer.training_settings(args, run, ()) == settings
-    if num_robot == 2:
+    if 0 in robot_ids:
         (tmp_path / "robot-0.json").write_bytes((contract.ROBOT_DIR / "robot-0.json").read_bytes())
     robot = json.loads((contract.ROBOT_DIR / "robot-1.json").read_text())
     monkeypatch.setattr(contract, "ROBOT_DIR", tmp_path)
@@ -194,15 +195,46 @@ def test_resume_checks_only_participating_camera_views(tmp_path, monkeypatch, nu
         trainer.training_settings(args, run, ())
 
 
-@pytest.mark.parametrize("dataset,paths,ratio,expected", [
-    (None, ["r0", "r1"], 0, [["r0"], ["r1"]]),
-    ("both", [], 0, [["both"], []]),
-    ("both", [], .5, [[], [], ["both"]]),
+@pytest.mark.parametrize("robot_ids,changed", [([0], [1]), ([1], [0]), ([0, 1], [1, 0]), ([1, 0], [0, 1])])
+def test_resume_preserves_physical_ids_and_buffer_order(tmp_path, robot_ids, changed):
+    from ml_collections import ConfigDict
+    from configs.task import pick
+
+    args = arguments(config=ConfigDict(), config_task=pick.get_config(), robot_ids=robot_ids,
+                     replay_capacity=200, num_data=0, seed=42, dataset_path="demo", resume=False)
+    run = tmp_path / "run"
+    settings = trainer.training_settings(args, run, ())
+    args.resume = True
+    args.robot_ids = changed
+    with pytest.raises(ValueError, match="ordered robot_ids"):
+        trainer.training_settings(args, run, ())
+    args.robot_ids = robot_ids
+    assert trainer.training_settings(args, run, ()) == settings
+    if robot_ids != [1, 0]:
+        legacy = dict(settings, num_robot=len(robot_ids))
+        del legacy["robot_ids"]
+        (run / "settings.json").write_text(json.dumps(legacy))
+        assert trainer.training_settings(args, run, ()) == settings
+        args.robot_ids = changed
+        with pytest.raises(ValueError, match="ordered robot_ids"):
+            trainer.training_settings(args, run, ())
+
+
+@pytest.mark.parametrize("robot_ids,dataset,paths,ratio,expected", [
+    ([0, 1], None, ["r0", "r1"], 0, [["r0"], ["r1"]]),
+    ([1, 0], None, ["r1", "r0"], 0, [["r1"], ["r0"]]),
+    ([1], None, ["r1"], 0, [["r1"]]),
+    ([0, 1], "both", [], 0, [["both"], []]),
+    ([1, 0], "both", [], 0, [["both"], []]),
+    ([1], "both", [], 0, [["both"]]),
+    ([0, 1], "both", [], .5, [[], [], ["both"]]),
+    ([1, 0], "both", [], .5, [[], [], ["both"]]),
+    ([1], "both", [], .5, [[], ["both"]]),
 ])
-def test_demo_routing_and_per_path_limit(monkeypatch, dataset, paths, ratio, expected):
+def test_demo_routing_and_per_path_limit(monkeypatch, robot_ids, dataset, paths, ratio, expected):
     args = arguments(dataset_path=dataset, robot_dataset_path=paths, offline_ratio=ratio,
                      config=None, config_task=SimpleNamespace(language_instruction="pick"),
-                     num_robot=2, num_data=20, seed=42, replay_capacity=100)
+                     robot_ids=robot_ids, num_data=20, seed=42, replay_capacity=100)
 
     def load(path, task, num_data):
         assert num_data == 20
@@ -220,7 +252,7 @@ def test_demo_routing_and_per_path_limit(monkeypatch, dataset, paths, ratio, exp
     monkeypatch.setitem(sys.modules, "expo_ft.data.replay_buffer", SimpleNamespace(create_replay_buffer=create))
     monkeypatch.setitem(sys.modules, "expo_ft.env.droid_utils", SimpleNamespace(process_droid_dataset=load))
     trainer.initialize_replay(args, trainer.demo_paths(args), ())
-    assert created == list(zip([42, 43, 42], expected))
+    assert created == list(zip([42 + i for i in range(len(robot_ids))] + ([42] if ratio else []), expected))
 
 
 @pytest.mark.parametrize("dataset,paths,ratio", [
@@ -230,7 +262,7 @@ def test_demo_routing_and_per_path_limit(monkeypatch, dataset, paths, ratio, exp
 def test_reject_missing_or_conflicting_demo_sources(dataset, paths, ratio):
     with pytest.raises(ValueError, match="robot_dataset_path"):
         trainer.demo_paths(arguments(dataset_path=dataset, robot_dataset_path=paths,
-                                     num_robot=2, offline_ratio=ratio))
+                                     robot_ids=[0, 1], offline_ratio=ratio))
 
 
 def run_rounds(args, agent, batches, envs, state=None, dashboard=None):
@@ -250,7 +282,7 @@ def test_nonfinite_update_stops_before_next_update_or_round(bad_value):
     events = []
     batches = Batches(events, 1)
     with ThreadPoolExecutor(1) as workers:
-        rounds = training_rounds(arguments(), BadAgent(events), batches, [Env(0, 1, events)],
+        rounds = training_rounds(arguments(robot_ids=[0]), BadAgent(events), batches, [Env(0, 1, events)],
                                  initial_state(), None, workers)
         with pytest.raises(FloatingPointError, match="round 1, update 1"):
             next(rounds)  # No round is yielded for checkpointing.
@@ -270,18 +302,25 @@ def test_nonfinite_executed_action_rejects_whole_round(kind, value):
     assert all(env.closed.is_set() for env in envs)
 
 
-@pytest.mark.parametrize("num_robot", [1, 3])
-def test_complete_round_barrier_and_fixed_updates_for_one_or_many_robots(num_robot):
+@pytest.mark.parametrize("robot_ids", [[0], [1], [0, 1], [1, 0]])
+def test_complete_round_barrier_and_fixed_updates_for_selected_robots(robot_ids):
+    num_robot = len(robot_ids)
     events = []
-    envs = [Env(slot, slot + 2, events) for slot in range(num_robot)]
+    envs = [Env(robot_id, robot_id + 2, events) for robot_id in robot_ids]
     batches = Batches(events, num_robot)
     round_steps = sum(env.length for env in envs)
-    args = arguments(max_steps=2 * round_steps)
+    args = arguments(max_steps=2 * round_steps, robot_ids=robot_ids)
     rounds = run_rounds(args, Agent(events), batches, envs)
 
     assert [item[3]["updates"] for item in rounds] == [2, 2]
     assert batches.calls == 4  # K per round, independent of the number of robots.
     assert rounds[-1][0].version == 4
+    metrics = rounds[-1][3]
+    assert {key.split('/')[0] for key in metrics if key.startswith('robot')} == {
+        f"robot{robot_id}" for robot_id in robot_ids}
+    for robot_id in robot_ids:
+        assert metrics[f"robot{robot_id}/success"] == bool(robot_id % 2)
+        assert metrics[f"robot{robot_id}/steps"] == robot_id + 2
     assert [item[2]["steps"] for item in rounds] == [round_steps, 2 * round_steps]
     assert [item[2]["episodes"] for item in rounds] == [num_robot, 2 * num_robot]
     for round_id in (1, 2):
@@ -297,7 +336,7 @@ def test_complete_round_barrier_and_fixed_updates_for_one_or_many_robots(num_rob
         resets_done = [i for i, event in enumerate(events) if event[0] == "reset_done" and event[1] == round_id]
         starts = [i for i, event in enumerate(events) if event[0] == "start" and event[1] == round_id]
         assert max(resets_done) < min(starts)
-    assert events.index(("ready", 2)) < events.index(("start", 2, 0))
+    assert events.index(("ready", 2)) < events.index(("start", 2, robot_ids[0]))
     assert all(env.resets == 2 for env in envs)  # No reset after the final round.
     samples_per_round = sum((env.length + 1) // 2 for env in envs)
     assert [event[1] for event in events if event[0] == "sample"] == (
@@ -306,9 +345,9 @@ def test_complete_round_barrier_and_fixed_updates_for_one_or_many_robots(num_rob
     for episode_id, (rows, success) in enumerate(batches.episodes):
         slot = episode_id % num_robot
         assert len(rows) == envs[slot].length
-        assert success == bool(slot % 2)
+        assert success == bool(robot_ids[slot] % 2)
         assert [row["dones"] for row in rows] == [False] * (len(rows) - 1) + [True]
-        assert all(int(row["observations"]["cartesian_position"][0]) // 1000 == slot for row in rows)
+        assert all(int(row["observations"]["cartesian_position"][0]) // 1000 == robot_ids[slot] for row in rows)
 
 
 @pytest.mark.parametrize("warmup", [0, 1, 10])
@@ -351,11 +390,11 @@ def test_updates_wait_until_replay_has_a_complete_sampling_window():
 
 def test_concurrent_inference_advances_one_shared_rng_without_overlap():
     events = []
-    barrier = threading.Barrier(4)
-    envs = [Env(slot, 2, events, barrier) for slot in range(4)]
+    barrier = threading.Barrier(2)
+    envs = [Env(slot, 4, events, barrier) for slot in range(2)]
     agent = Agent(events)
     args = arguments(max_steps=8, replan_steps=1, num_updates=1)
-    final_agent, _, state, _ = run_rounds(args, agent, Batches(events, 4), envs)[0]
+    final_agent, _, state, _ = run_rounds(args, agent, Batches(events, 2), envs)[0]
 
     expected_rng = agent.rng
     expected_keys = []
@@ -375,7 +414,7 @@ def test_resume_state_advances_to_complete_round_then_stops():
     batches = Batches(events, 1)
     state = initial_state() | dict(round=7, steps=10, episodes=9)
     before = copy.deepcopy(state)
-    args = arguments(max_steps=12)
+    args = arguments(max_steps=12, robot_ids=[0])
     rounds = run_rounds(args, Agent(events), batches, [env], state)
     agent, episodes, resumed, metrics = rounds[0]
 
@@ -397,7 +436,7 @@ def test_zero_updates_keeps_collecting_without_sampling_batches():
     events = []
     env = Env(0, 1, events)
     batches = Batches(events, 1)
-    args = arguments(max_steps=2, num_updates=0)
+    args = arguments(max_steps=2, num_updates=0, robot_ids=[0])
     rounds = run_rounds(args, Agent(events), batches, [env])
 
     assert len(rounds) == 2
@@ -417,7 +456,7 @@ def test_round_interventions_include_warmup_and_weight_steps_by_episode_length(
     episodes = [dict(success=success, rollout_hz=15, control_steps=length,
                      transitions=[dict(is_hil=i in human) for i in range(length)])
                 for success, human, length in zip(successes, human_indices, (2, 4))]
-    monkeypatch.setattr(trainer, "collect_round", lambda *args: episodes)
+    monkeypatch.setattr(trainer, "collect_round", lambda *args, **kwargs: episodes)
     envs = [Env(slot, length, events) for slot, length in enumerate((2, 4))]
     metrics = run_rounds(arguments(max_steps=6, warmup_episodes=10),
                          Agent(events), Batches(events), envs)[0][3]
@@ -469,7 +508,7 @@ def test_reset_overlaps_updates_but_initial_observation_waits_for_both():
 
 
 def test_dashboard_drains_input_before_round_and_individual_ready():
-    ui = TrainingDashboard(2, 10, "manual")
+    ui = TrainingDashboard([0, 1], 10, "manual")
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb"), os.fdopen(writer, "wb", buffering=0) as keys:
         ui._fd = reader
@@ -495,7 +534,7 @@ def test_dashboard_drains_input_before_round_and_individual_ready():
 
 
 def test_dashboard_skips_split_escape_sequences_and_stops_on_eof():
-    ui = TrainingDashboard(2, 10, "manual")
+    ui = TrainingDashboard([0, 1], 10, "manual")
     ui.ready(1, [{"state": "ready"}] * 2)
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb"), ui.condition:
@@ -521,7 +560,7 @@ def test_dashboard_skips_split_escape_sequences_and_stops_on_eof():
 
 def test_training_dashboard_starts_independently_and_waits_for_the_round():
     events = []
-    ui = TrainingDashboard(2, 10, "manual")
+    ui = TrainingDashboard([0, 1], 10, "manual")
     batches = Batches(events)
     resetting, release, updated = threading.Event(), threading.Event(), threading.Event()
 
@@ -593,7 +632,7 @@ def test_training_dashboard_starts_independently_and_waits_for_the_round():
 def test_joint_check_cancels_only_one_start_and_keeps_round_intact(mode, issue):
     events = []
     batches = Batches(events)
-    ui = TrainingDashboard(2, 10, mode)
+    ui = TrainingDashboard([0, 1], 10, mode)
 
     class Arm(Env):
         checks = 0
@@ -645,7 +684,7 @@ def test_joint_check_cancels_only_one_start_and_keeps_round_intact(mode, issue):
 
 def test_discard_during_terminal_observation_retries_only_that_robot():
     events = []
-    ui = TrainingDashboard(2, 10, "auto")
+    ui = TrainingDashboard([0, 1], 10, "auto")
     batches = Batches(events)
     pending, release = threading.Event(), threading.Event()
 
@@ -722,7 +761,7 @@ def test_headless_block_waits_for_peer_and_never_inserts_partial_round():
 
 
 def test_quit_finishes_requested_discard_without_another_reset():
-    ui = TrainingDashboard(2, 10, "auto")
+    ui = TrainingDashboard([0, 1], 10, "auto")
     events = []
     batches = Batches(events)
     entered = threading.Barrier(2)
@@ -751,7 +790,7 @@ def test_quit_finishes_requested_discard_without_another_reset():
 @pytest.mark.parametrize("failure", [False, True])
 def test_dashboard_quit_or_reset_error_wakes_idle_and_blocked_workers(failure):
     events = []
-    ui = TrainingDashboard(2, 10, "manual")
+    ui = TrainingDashboard([0, 1], 10, "manual")
     batches = Batches(events)
     blocked = threading.Event()
 
@@ -793,14 +832,14 @@ def test_dashboard_quit_or_reset_error_wakes_idle_and_blocked_workers(failure):
 @pytest.mark.parametrize("warmup, updates, policy_step", [(10, 2, 0), (0, 0, 0), (1, 2, 4)])
 def test_dashboard_policy_step_survives_resume(tmp_path, warmup, updates, policy_step):
     events = []
-    ui = TrainingDashboard(2, 10, "auto")
+    ui = TrainingDashboard([0, 1], 10, "auto")
     args = arguments(max_steps=4, warmup_episodes=warmup, num_updates=updates)
     batches = Batches(events)
     envs = [Env(i, 2, events) for i in range(2)]
     (agent, episodes, state, _), = run_rounds(args, Agent(events), batches, envs, dashboard=ui)
     manager = SimpleNamespace(all_steps=lambda: [4], wait_until_finished=lambda: None)
     save_round(args, manager, agent, batches, episodes, state, tmp_path, lambda *_: None)
-    restored = TrainingDashboard(2, 10, "manual")
+    restored = TrainingDashboard([0, 1], 10, "manual")
     restore_round(manager, Agent(events), Batches(events), tmp_path, lambda *_, step: agent, restored)
     assert restored.policy_step == ui.policy_step == policy_step
 
@@ -866,7 +905,7 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     assert saved == [8, 25]  # Manual saves work with interval=0 and coalesce with interval saves.
 
     restored_batches = Batches(events)
-    ui = TrainingDashboard(2, 10, "manual")
+    ui = TrainingDashboard([0, 1], 10, "manual")
     agent, state = restore_round(manager, Agent(events), restored_batches, records, restore_model, ui)
     assert [(r.episodes, r.successes, r.last, r.transitions) for r in ui.robots] == [
         (3, 0, "FAIL", 12), (3, 3, "SUCCESS", 13)]
@@ -917,8 +956,9 @@ def test_failed_manual_checkpoint_keeps_request(tmp_path, fault):
     assert request.is_file()
 
 
+@pytest.mark.parametrize("robot_ids", [[0], [1], [0, 1], [1, 0]])
 @pytest.mark.parametrize("fault", ["reset", "update", "persistence"])
-def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, tmp_path, fault):
+def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, tmp_path, fault, robot_ids):
     from ml_collections import ConfigDict
 
     events = []
@@ -927,20 +967,21 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
 
     class FaultEnv(Env):
         def reset_only(self):
+            if fault == "reset" and self.resets == 0 and self.slot == robot_ids[-1]:
+                if len(robot_ids) > 1:
+                    assert blocked.wait(5)
+                raise failure
             target = 0 if fault == "reset" else 1
-            if self.resets == target and self.slot == 0:
+            if self.resets == target and self.slot == robot_ids[0]:
                 blocked.set()
                 assert self.closed.wait(5), "reset executor joined before sockets were closed"
                 events.append(("reset_unblocked", self.slot))
                 raise OSError("connection closed")
-            if self.resets == 0 and self.slot == 1 and fault == "reset":
-                assert blocked.wait(5)
-                raise failure
             return super().reset_only()
 
         def close(self):
             super().close()
-            if self.slot == 0:
+            if self.slot == robot_ids[0]:
                 raise OSError("close error must not prevent peer cleanup")
 
     class FaultAgent(Agent):
@@ -950,18 +991,21 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
                 raise failure
             return super().update(*args)
 
-    envs = [FaultEnv(slot, 1, events) for slot in range(2)]
-    batches = Batches(events)
+    envs = {robot_id: FaultEnv(robot_id, 1, events) for robot_id in robot_ids}
+    batches = Batches(events, len(robot_ids))
     manager = SimpleNamespace(close=lambda: events.append("manager_closed"))
-    args = arguments(max_steps=8, num_updates=1, num_robot=2, fsdp_devices=1,
+    from configs.task import pick
+    task = pick.get_config()
+    task.control_hz = 100000
+    task.auto_reset_steps = 10
+    task.critic_camera_keys = []
+    args = arguments(max_steps=8, num_updates=1, robot_ids=robot_ids, fsdp_devices=1,
                      rpc_timeout=1, replay_capacity=32, offline_ratio=0, num_data=0,
                      output_dir=str(tmp_path), run_name="fault", project_name="test", resume=False,
                      seed=42, dataset_path="demos", client_host="localhost", client_port=8102,
                      checkpoint_interval=10,
                      config=ConfigDict(dict(model_cls="EXPOLearner")),
-                     config_task=ConfigDict(dict(env_type="droid", control_hz=100000,
-                         auto_reset_steps=10, action_space="cartesian_velocity", gripper_action_space="velocity",
-                         language_instruction="test", edit_action_xyzg=None, critic_camera_keys=[])))
+                     config_task=task)
     monkeypatch.setattr(trainer, "FLAGS", args)
 
     def module(name, **attributes):
@@ -988,8 +1032,12 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
     module("expo_ft.data.replay_buffer", create_replay_buffer=make_buffer, _critic_key_to_storage=lambda key: key)
     module("expo_ft.env.droid_utils", process_droid_dataset=lambda *a, **k: [dict(actions=np.zeros(2))])
     def connect(*, port, env_creation_request, **kwargs):
+        saved = json.loads((tmp_path / "fault" / "settings.json").read_text())
+        assert saved["robot_ids"] == robot_ids
         slot = port - args.client_port
+        assert slot in robot_ids
         assert env_creation_request["expected_robot_id"] == slot
+        assert env_creation_request["video_dir"] == str(tmp_path / "fault" / "videos" / f"robot{slot}")
         assert env_creation_request["expected_camera_views"][str(slot)]["wrist_camera_id"] == (
             "15577469_left", "12841040_right")[slot]
         return envs[slot]
@@ -1010,5 +1058,64 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
     with pytest.raises(RuntimeError) as raised:
         trainer.main(None)
     assert raised.value is failure
-    assert all(env.closed.is_set() for env in envs)
-    assert events.index(("reset_unblocked", 0)) < events.index("manager_closed")
+    assert all(env.closed.is_set() for env in envs.values())
+    if fault != "reset" or len(robot_ids) > 1:
+        assert events.index(("reset_unblocked", robot_ids[0])) < events.index("manager_closed")
+
+
+@pytest.mark.parametrize("robot_ids", [[0], [1], [0, 1], [1, 0]])
+def test_dashboard_uses_physical_ids_for_labels_and_shortcuts(robot_ids):
+    ui = TrainingDashboard(robot_ids, 10, "manual")
+    ui.ready(1, [{"state": "ready"}] * len(robot_ids))
+    for slot, robot_id in enumerate(robot_ids):
+        lines = ui.lines()
+        assert any(f"robot{robot_id}  READY" in line for line in lines)
+        ui.handle_key("rt"[robot_id])
+        assert ui.robots[slot].status == "RESETTING"
+        ui.home_checked(slot, {"state": "ready"})
+        if len(robot_ids) == 1:
+            ui.handle_key(str(1 - robot_id))
+            ui.handle_key("rt"[1 - robot_id])
+            ui.handle_key("df"[1 - robot_id])
+            assert ui.robots[slot].status == "READY"
+        ui.handle_key(str(robot_id))
+        assert ui.robots[slot].status == "STARTING"
+        ui.handle_key("df"[robot_id])
+        assert ui.robots[slot].status == "DISCARDING"
+        assert not ui.auto
+        assert all(other.status == "READY" for other in ui.robots[slot + 1:])
+
+
+@pytest.mark.parametrize("ids,expected", [
+    ([], [0, 1]), (["--robot_ids", "0"], [0]), (["--robot_ids", "1"], [1]),
+    (["--robot_ids", "0", "1"], [0, 1]), (["--robot_ids", "1", "0"], [1, 0]),
+    (["--robot_ids=1", "0"], [1, 0]),
+])
+def test_robot_id_flags_preserve_config_overrides(tmp_path, ids, expected):
+    config = tmp_path / "config.py"
+    config.write_text("from ml_collections import ConfigDict\ndef get_config():\n"
+                      "    return ConfigDict(dict(learning_rate=1.0, control_hz=15))\n")
+    argv = ["train", f"--config={config}", f"--config_task={config}",
+            "--run_name=test", "--replay_capacity=200"]
+    argv += ids
+    argv += ["--config.learning_rate=0.25", "--config_task.control_hz=20"]
+    code = ("import json, sys; import train_multi_robot as train; train.parse_flags(sys.argv); "
+            "print(json.dumps([train.FLAGS.robot_ids, train.FLAGS.config.learning_rate, "
+            "train.FLAGS.config_task.control_hz]))")
+    result = subprocess.run([sys.executable, "-B", "-c", code, *argv[1:]],
+                            capture_output=True, text=True, check=True)
+    assert json.loads(result.stdout) == [expected, 0.25, 20]
+
+
+@pytest.mark.parametrize("ids", [[], ["0", "0"], ["1", "1"], ["2"], ["-1"], ["bad"]])
+def test_robot_id_flags_reject_invalid_selection(tmp_path, ids):
+    from absl import flags
+    from absl.testing import flagsaver
+
+    config = tmp_path / "config.py"
+    config.write_text("from ml_collections import ConfigDict\ndef get_config():\n    return ConfigDict()\n")
+    argv = ["train", f"--config={config}", f"--config_task={config}",
+            "--run_name=test", "--replay_capacity=200", "--robot_ids", *ids]
+    with flagsaver.flagsaver(), pytest.raises((flags.Error, SystemExit)):
+        trainer.FLAGS.unparse_flags()
+        trainer.parse_flags(argv)

@@ -4,14 +4,12 @@ from pathlib import Path
 import shutil
 import tempfile
 
-import cv2
 import numpy as np
 
 from droid.robot_env import RobotEnv
 from client.envs.utils import process_image_for_obs
 from client.envs.zed_recorder import ZedRecorder, normalize_zed_serial, release_unused_zeds, release_zed_from_reader
 from client.real_utils.async_video import EpisodeVideoWriter
-from client.real_utils.vis_utils import raw_frame_from_raw_obs, save_episode_video as save_episode_video_to_disk
 from client.real_utils.detector import PickBlocksDetector
 from client.real_utils.detector import LightPlugDetector
 from client.real_utils.detector import success_detector_manual
@@ -42,6 +40,7 @@ class DroidEnv(RobotEnv):
         camera_extrinsics = None,
         record_camera = None,
         read_all_camera_eyes = False,
+        detector_image_key = None,
         reset_joint_tolerance_rad = 0.1,
         **kwargs,
     ):
@@ -51,24 +50,22 @@ class DroidEnv(RobotEnv):
         self._home_result = {"state": "ready"}
         robot_kwargs = {key: kwargs[key] for key in (
             "robot_server_ip", "robot_server_port",
-            "camera_serials", "wrist_camera_serial",
-        ) if key in kwargs}
-        # Preserve the original camera defaults when no robot profile is supplied.
-        if "camera_serials" in kwargs:
-            if "camera_kwargs" in kwargs:
-                robot_kwargs["camera_kwargs"] = kwargs["camera_kwargs"]
-            views = {}
-            for camera_id in (side_camera_id, wrist_camera_id):
-                if camera_id:
-                    serial, eye = camera_id.rsplit("_", 1)
-                    if read_all_camera_eyes:
-                        views[serial] = ["left", "right"]
-                    else:
-                        views.setdefault(serial, []).append(eye)
-            robot_kwargs["camera_views"] = views
-            robot_kwargs["image_processor"] = lambda image: process_image_for_obs(
-                image, bgr_to_rgb=True, image_size=image_size
-            )
+            "camera_serials", "wrist_camera_serial", "camera_kwargs",
+        )}
+        views = {}
+        selected = [side_camera_id, wrist_camera_id]
+        if detector_image_key and detector_image_key not in selected:
+            selected.append(detector_image_key)
+        for camera_id in selected:
+            serial, eye = camera_id.rsplit("_", 1)
+            if read_all_camera_eyes:
+                views[serial] = ["left", "right"]
+            else:
+                views.setdefault(serial, []).append(eye)
+        robot_kwargs["camera_views"] = views
+        robot_kwargs["image_processor"] = lambda image: process_image_for_obs(
+            image, bgr_to_rgb=True, image_size=image_size
+        )
         super().__init__(
             action_space=action_space,
             gripper_action_space=gripper_action_space,
@@ -100,13 +97,11 @@ class DroidEnv(RobotEnv):
         self.prev_obs = None
         self.control_hz = control_hz
         self.video_dir = video_dir
-        self._raw_frame_buffer = []
-        self._record_frame_buffer = []
         self.env_usage = env_usage
         self._ep_count = episode_offset
         self._episode_dir = None
         self._video_frames = {"side": [], "wrist": [], "record": []}
-        self._video_writer = EpisodeVideoWriter(fps=self.control_hz) if "camera_serials" in kwargs and video_dir else None
+        self._video_writer = EpisodeVideoWriter(fps=self.control_hz) if video_dir else None
 
     def begin_episode(self):
         if not self.video_dir:
@@ -149,8 +144,6 @@ class DroidEnv(RobotEnv):
     def _reset_robot(self, return_observation):
         self._steps_since_reset = 0
         self._episode_dir = None
-        self._raw_frame_buffer = []
-        self._record_frame_buffer = []
         self._video_frames = {"side": [], "wrist": [], "record": []}
         super().reset(randomize=self.reset_random)
         self.camera_reader.require_fresh(time.time_ns() / 1e6)
@@ -245,18 +238,6 @@ class DroidEnv(RobotEnv):
                                               episode_dir=True)
                 else:
                     self._video_writer.submit(videos, self.video_dir, self._ep_count)
-            if self.video_dir and self._raw_frame_buffer:
-                save_episode_video_to_disk(
-                    self._raw_frame_buffer, self._episode_dir or self.video_dir, self._ep_count,
-                    fps=self.control_hz, episode_dir=self._episode_dir is not None,
-                )
-                self._raw_frame_buffer = []
-            if self.video_dir and self._record_frame_buffer:
-                save_episode_video_to_disk(
-                    self._record_frame_buffer, self._episode_dir or self.video_dir, self._ep_count,
-                    fps=self.control_hz, prefix="record", episode_dir=self._episode_dir is not None,
-                )
-                self._record_frame_buffer = []
             if self.video_dir:
                 self._ep_count += 1
         self.done, self.success, self.reward, self.info = done, success, 1.0 if success else 0.0, {}
@@ -274,10 +255,7 @@ class DroidEnv(RobotEnv):
         return raw_obs
 
     def observation_image(self, raw_obs, camera_id):
-        if "prepared_images" in raw_obs:
-            return raw_obs["prepared_images"][camera_id]
-        # Without a robot profile, keep the original on-demand conversion.
-        return process_image_for_obs(raw_obs["image"][camera_id], bgr_to_rgb=True, image_size=self.image_size)
+        return raw_obs["prepared_images"][camera_id]
 
     def transform_observation(self, raw_obs):
         # match the input of DroidDataset
@@ -316,17 +294,6 @@ class DroidEnv(RobotEnv):
                 if camera_id in raw_obs.get("image", {}):
                     # DROID already copied this frame out of the reusable SDK buffer.
                     self._video_frames[view].append(raw_obs["image"][camera_id])
-        elif self.video_dir:
-            frame = raw_frame_from_raw_obs(raw_obs, self.side_camera_id, self.wrist_camera_id)
-            if frame is not None:
-                self._raw_frame_buffer.append(frame)
-            if self.record_camera and self.record_camera in raw_obs.get("image", {}):
-                rec = np.asarray(raw_obs["image"][self.record_camera], dtype=np.uint8)
-                if rec.shape[-1] == 4:
-                    rec = cv2.cvtColor(rec, cv2.COLOR_BGRA2RGB)
-                else:
-                    rec = cv2.cvtColor(rec, cv2.COLOR_BGR2RGB)
-                self._record_frame_buffer.append(rec)
         return self.transform_observation(raw_obs)
 
     def reached_boundary(self, raw_obs):
@@ -580,7 +547,7 @@ class Light2Env(DroidEnv):
 
     def __init__(
         self,
-        detector_image_key="27904255_left",
+        detector_image_key,
         max_yellow_pixels=100,
         consecutive_frames=5,
         detect_size=384,
@@ -588,8 +555,8 @@ class Light2Env(DroidEnv):
         success_reset_randomize_magnitude=0.06,
         **kwargs,
     ):
-        super().__init__(**kwargs)
-        self.detector_image_key = detector_image_key
+        super().__init__(detector_image_key=detector_image_key, **kwargs)
+        self.record_camera = self.detector_image_key = detector_image_key
         self.max_yellow_pixels = int(max_yellow_pixels)
         self.consecutive_frames = int(consecutive_frames)
         self.detect_size = detect_size

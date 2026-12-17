@@ -322,17 +322,18 @@ def test_vertical_feedback_limits_rotation_and_preserves_translation_gripper(cur
 def test_main_applies_profile_devices_and_preserves_camera_options(collect, monkeypatch, tmp_path, stereo):
     env, controller = hardware()
     factory = Mock(return_value=env)
-    task = ConfigDict(dict(env=factory, bounds=np.zeros((3, 2)),
+    bounds = [[.3, .5], [-.2, .2], [.1, .4]]
+    task = ConfigDict(dict(env=factory, record_fps=30,
+                           robot_workspaces={"1": dict(bounds=bounds, reset_joints=[.2] * 7)},
                            collect_max_lin_vel=.5, collect_max_rot_vel=.1,
-                           action_space="joint_velocity", gripper_action_space="position",
-                           record_camera="record_left"))
+                           action_space="joint_velocity", gripper_action_space="position"))
     profile = tmp_path / "robot.json"
     profile.write_text(json.dumps(dict(
         robot_id=1, camera_serials=["12", "34"], wrist_camera_serial="34",
         side_camera_id="12_right", wrist_camera_id="34_left",
         robot_server_ip="172.16.0.1", robot_server_port=4243,
         spacemouse_device_path="/dev/hidraw4", spacemouse_model="SpaceMouse Wireless",
-        bounds=[[.3, .5], [-.2, .2], [.1, .4]],
+        record_camera="90000000",
     )))
     policy = Mock(return_value=controller)
     monkeypatch.setattr("client.real_utils.spacemouse.SpaceMousePolicy", policy)
@@ -357,7 +358,9 @@ def test_main_applies_profile_devices_and_preserves_camera_options(collect, monk
     assert "camera_buffer" not in kwargs
     assert kwargs["action_space"] == "cartesian_velocity"
     assert kwargs["gripper_action_space"] == "velocity"
-    assert isinstance(kwargs["bounds"], np.ndarray)
+    np.testing.assert_array_equal(kwargs["bounds"], bounds)
+    np.testing.assert_array_equal(kwargs["reset_joints"], [.2] * 7)
+    assert "robot_workspaces" not in kwargs
     policy.assert_called_once_with(max_lin_vel=.5, max_rot_vel=.1,
                                    device_number=0, device_path="/dev/hidraw4", device_model="SpaceMouse Wireless")
     assert env.ignore_auto_reset is True

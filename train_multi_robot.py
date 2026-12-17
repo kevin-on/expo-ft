@@ -12,21 +12,24 @@ from absl import app, flags
 from ml_collections import config_flags
 import numpy as np
 
-from expo_ft.env.contract import expected_camera_views, task_settings, validate_action_space
+from expo_ft.env.contract import environment_request, expected_camera_views, task_settings, validate_action_space
 from expo_ft.env.rollout import collect_round, wait_for_workers
 from expo_ft.env.training_dashboard import TrainingDashboard
 
 FLAGS = flags.FLAGS
 config_flags.DEFINE_config_file("config", "configs/model/multi_robot_pi_config.py", "EXPO-FT model config.", lock_config=False)
 config_flags.DEFINE_config_file("config_task", "configs/task/pick.py", "Shared task config.", lock_config=False)
-flags.DEFINE_string("dataset_path", None, "One demonstration dataset for buffer 0 or the offline mixer.")
-flags.DEFINE_multi_string("robot_dataset_path", [], "One model-frame demo dataset per robot, in connection order.")
+flags.DEFINE_string("dataset_path", None, "One demonstration dataset for the first selected buffer or the offline mixer.")
+flags.DEFINE_multi_string("robot_dataset_path", [], "One model-frame demo dataset per robot, in robot_ids order.")
 flags.DEFINE_string("run_name", None, "Run directory name.", required=True)
 flags.DEFINE_string("output_dir", "logs", "Run directory parent.")
 flags.DEFINE_string("project_name", "expo-ft", "WandB project; WANDB_MODE=disabled disables upload.")
-flags.DEFINE_integer("num_robot", 2, "Concurrent rollout connections; also supports one.")
+flags.DEFINE_multi_integer("robot_ids", [0, 1], "Ordered physical robot IDs: --robot_ids 0, 1, or 0 1.",
+                           lower_bound=0, upper_bound=1)
+flags.register_validator("robot_ids", lambda ids: bool(ids) and len(ids) == len(set(ids)),
+                         message="robot_ids must be nonempty and unique")
 flags.DEFINE_string("client_host", "0.0.0.0", "Listen address.")
-flags.DEFINE_integer("client_port", 8102, "First port; each connection uses client_port + slot.")
+flags.DEFINE_integer("client_port", 8102, "Robot i connects to client_port + i.")
 flags.DEFINE_float("rpc_timeout", 300.0, "Timeout for connecting or receiving a robot response.")
 flags.DEFINE_integer("replan_steps", 8, "Executed actions per policy chunk.")
 flags.DEFINE_integer("num_updates", 3, "agent.update calls per eligible ROUND, independent of robot count; zero disables updates.")
@@ -44,6 +47,19 @@ flags.DEFINE_boolean("resume", False, "Resume the latest completed checkpoint in
 flags.DEFINE_boolean("rollout_dashboard", False, "Show interactive training controls in the terminal.")
 flags.DEFINE_enum("rollout_mode", "auto", ["auto", "manual"], "Initial rollout mode. Manual requires --rollout_dashboard.")
 flags.DEFINE_string("rollout_log", None, "Log file when using the dashboard (default: RUN_DIR/rollout.log).")
+
+
+def parse_flags(argv):
+    """Accept eval-style ID lists while preserving absl/config-file overrides."""
+    expanded = []
+    reading_ids = False
+    for arg in argv:
+        if arg.startswith("--"):
+            reading_ids = arg.split("=", 1)[0] == "--robot_ids"
+        elif reading_ids and expanded[-1] != "--robot_ids":
+            arg = f"--robot_ids={arg}"
+        expanded.append(arg)
+    return app.parse_flags_with_usage(expanded)
 
 
 def training_rounds(args, agent, batches, envs, state, replicated_sharding, reset_workers, dashboard=None):
@@ -70,7 +86,8 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
         wait_for_workers(resets, dashboard)
         if dashboard:
             dashboard.ready(state["round"] + 1, [reset.result() for reset in resets])
-        episodes = collect_round(envs, sample, args.replan_steps, args.config_task.control_hz, dashboard)
+        episodes = collect_round(envs, sample, args.replan_steps, args.config_task.control_hz, dashboard,
+                                 robot_ids=args.robot_ids)
         round_steps = sum(len(episode["transitions"]) for episode in episodes)
         for buffer, episode in zip(batches.replay_buffers, episodes, strict=True):
             buffer.insert_episode(episode)
@@ -99,7 +116,7 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
         if updates:
             jax.block_until_ready(agent)
         control_steps = human_steps = intervened = unassisted_successes = 0
-        for slot, episode in enumerate(episodes):
+        for robot_id, episode in zip(args.robot_ids, episodes, strict=True):
             length = episode["control_steps"]
             human = sum(row["is_hil"] for row in episode["transitions"])
             had_intervention = human > 0
@@ -108,12 +125,12 @@ def training_rounds(args, agent, batches, envs, state, replicated_sharding, rese
             human_steps += human
             intervened += had_intervention
             unassisted_successes += unassisted_success
-            metrics.update({f"robot{slot}/success": float(episode["success"]),
-                            f"robot{slot}/steps": length,
-                            f"robot{slot}/rollout_hz": episode["rollout_hz"],
-                            f"robot{slot}/intervention_rate": human / length,
-                            f"robot{slot}/had_intervention": float(had_intervention),
-                            f"robot{slot}/success_without_intervention": float(unassisted_success)})
+            metrics.update({f"robot{robot_id}/success": float(episode["success"]),
+                            f"robot{robot_id}/steps": length,
+                            f"robot{robot_id}/rollout_hz": episode["rollout_hz"],
+                            f"robot{robot_id}/intervention_rate": human / length,
+                            f"robot{robot_id}/had_intervention": float(had_intervention),
+                            f"robot{robot_id}/success_without_intervention": float(unassisted_success)})
         metrics.update({"training/intervention_rate": human_steps / control_steps,
                         "training/had_intervention": intervened / len(episodes),
                         "training/success_without_intervention": unassisted_successes / len(episodes)})
@@ -185,8 +202,8 @@ def demo_paths(args):
     if args.robot_dataset_path:
         if args.dataset_path or args.offline_ratio != 0:
             raise ValueError("--robot_dataset_path requires offline_ratio=0 and no --dataset_path")
-        if len(args.robot_dataset_path) != args.num_robot or not all(p.strip() for p in args.robot_dataset_path):
-            raise ValueError("Provide one --robot_dataset_path per robot in connection order")
+        if len(args.robot_dataset_path) != len(args.robot_ids) or not all(p.strip() for p in args.robot_dataset_path):
+            raise ValueError("Provide one --robot_dataset_path per robot in robot_ids order")
         return args.robot_dataset_path
     if not args.dataset_path or not args.dataset_path.strip():
         raise ValueError("Specify --dataset_path or one --robot_dataset_path per robot")
@@ -208,7 +225,7 @@ def initialize_replay(args, paths, camera_keys):
     rb_args = dict(config=args.config, example_action=example_action, capacity=args.replay_capacity,
                    task_description=args.config_task.language_instruction, replan_steps=args.replan_steps,
                    delay=0, critic_camera_keys=camera_keys)
-    buffers = [create_replay_buffer(seed=args.seed + slot, **rb_args) for slot in range(args.num_robot)]
+    buffers = [create_replay_buffer(seed=args.seed + slot, **rb_args) for slot in range(len(args.robot_ids))]
     offline = None
     if args.offline_ratio > 0:
         offline = create_replay_buffer(seed=args.seed, **rb_args)
@@ -216,10 +233,10 @@ def initialize_replay(args, paths, camera_keys):
         if not offline.num_eligible():
             raise ValueError("Offline replay needs more transitions than replan_steps")
     else:
-        # A single --dataset_path seeds only slot 0, even with multiple robots.
+        # A single --dataset_path seeds only the first selected buffer.
         for slot, dataset in enumerate(datasets):
             buffers[slot].insert_dataset(dataset)
-    return buffers, offline, example_action
+    return buffers, offline
 
 
 def training_settings(args, run_dir, camera_keys):
@@ -228,22 +245,26 @@ def training_settings(args, run_dir, camera_keys):
                     task=dict(task_settings(args.config_task), edit_action_xyzg=args.config_task.edit_action_xyzg,
                               critic_camera_keys=list(camera_keys)))
     settings.update({key: getattr(args, key) for key in (
-        "num_robot", "replan_steps", "num_updates", "warmup_episodes", "replay_capacity",
+        "robot_ids", "replan_steps", "num_updates", "warmup_episodes", "replay_capacity",
         "batch_size", "utd_ratio", "offline_ratio", "num_data", "seed", "dataset_path", "robot_dataset_path")})
     if "initial_sft_checkpoint" in args.config:
         from expo_ft.utils.train_utils import sft_settings
 
         settings["sft"] = sft_settings(args.config.initial_sft_checkpoint)
     path = run_dir / "settings.json"
-    if args.num_robot > 1:
-        settings["camera_views"] = expected_camera_views(range(args.num_robot))
+    settings["camera_views"] = expected_camera_views(args.robot_ids)
     if args.resume:
         saved = json.loads(path.read_text())
-        if args.num_robot == 1:
-            robot_ids = set(saved.get("camera_views", {}))
-            if robot_ids not in ({"0"}, {"1"}):
-                raise ValueError("Expected one physical robot in settings.json camera_views")
-            settings["camera_views"] = expected_camera_views(map(int, robot_ids))
+        if "robot_ids" not in saved:
+            # Previous v2 runs stored connection count and resolved physical views.
+            views = saved.get("camera_views", {})
+            if saved.get("num_robot") == 1 and set(views) in ({"0"}, {"1"}):
+                saved["robot_ids"] = [int(next(iter(views)))]
+            elif saved.get("num_robot") == 2 and set(views) == {"0", "1"}:
+                saved["robot_ids"] = [0, 1]
+            saved.pop("num_robot", None)
+        if saved.get("robot_ids") != settings["robot_ids"]:
+            raise ValueError("Resume requires the same ordered robot_ids in settings.json")
         if saved.get("camera_views") != settings["camera_views"]:
             raise ValueError("Resume requires the original robot camera views in settings.json")
         if saved.get("sft") != settings.get("sft"):
@@ -252,9 +273,7 @@ def training_settings(args, run_dir, camera_keys):
             raise ValueError("Resume requires the same model, task, replay and learning settings")
     else:
         run_dir.mkdir(parents=True, exist_ok=False)
-        # A single slot accepts either robot. Its ID is known only after the lazy WS handshake.
-        if args.num_robot > 1:
-            path.write_text(json.dumps(settings, indent=2) + "\n")
+        path.write_text(json.dumps(settings, indent=2) + "\n")
     return settings
 
 
@@ -277,14 +296,14 @@ def main(_):
     if args.rollout_dashboard:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise ValueError("Rollout dashboard requires an interactive terminal (ssh -tt, srun --pty)")
-        dashboard = TrainingDashboard(args.num_robot, args.config_task.auto_reset_steps, args.rollout_mode)
+        dashboard = TrainingDashboard(args.robot_ids, args.config_task.auto_reset_steps, args.rollout_mode)
     elif args.rollout_mode == "manual":
         raise ValueError("Manual rollout requires --rollout_dashboard")
     elif args.rollout_mode != "auto":
         raise ValueError(f"Unsupported rollout mode: {args.rollout_mode}")
     if jax.process_count() != 1 or args.config.model_cls != "EXPOLearner":
         raise ValueError("This entrypoint supports single-process EXPO-FT only")
-    if (min(args.num_robot, args.replan_steps, args.max_steps, args.replay_capacity,
+    if (min(len(args.robot_ids), args.replan_steps, args.max_steps, args.replay_capacity,
             args.batch_size, args.utd_ratio, args.fsdp_devices) < 1
             or min(args.num_updates, args.warmup_episodes, args.checkpoint_interval, args.num_data) < 0
             or not 0 <= args.offline_ratio <= 1 or args.rpc_timeout <= 0
@@ -301,13 +320,13 @@ def main(_):
     run_dir = Path(args.output_dir).resolve() / args.run_name
     camera_keys = tuple(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
     settings = training_settings(args, run_dir, camera_keys)
-    views = settings.get("camera_views") or expected_camera_views([0, 1])
+    views = settings["camera_views"]
     records_dir = run_dir / "episodes"
     records_dir.mkdir(exist_ok=True)
     checkpoint_dir = run_dir / "checkpoints"
     manager, resuming = initialize_checkpoint_dir(checkpoint_dir, keep_period=None, overwrite=False, resume=args.resume)
     envs = []
-    reset_workers = ThreadPoolExecutor(max_workers=args.num_robot, thread_name_prefix="robot-reset")
+    reset_workers = ThreadPoolExecutor(max_workers=len(args.robot_ids), thread_name_prefix="robot-reset")
     try:
         if args.resume and not resuming:
             raise ValueError("No completed checkpoint to resume")
@@ -322,7 +341,7 @@ def main(_):
             raise ValueError("Require replan_steps <= model action horizon < replay_capacity")
         if args.replay_capacity <= args.config_task.auto_reset_steps:
             raise ValueError("Replay must hold more than one complete robot episode")
-        buffers, offline, example_action = initialize_replay(args, paths, camera_keys)
+        buffers, offline = initialize_replay(args, paths, camera_keys)
         batches = BatchProcessor(buffers, offline, data_sharding, args.batch_size, args.utd_ratio,
                                  args.offline_ratio, args.config.get("actor_success_only", False), False)
         example_buffer = buffers[0] if offline is None else offline
@@ -341,25 +360,17 @@ def main(_):
             agent, state = restore_round(manager, agent, batches, records_dir, restore_checkpoint, dashboard)
         init_wandb(checkpoint_dir, resuming, args.project_name, args.run_name)
         wandb.config.update(settings, allow_val_change=resuming)
-        for slot in range(args.num_robot):
-            envs.append(EnvClientWrapper(host=args.client_host, port=args.client_port + slot,
-                env_creation_request=dict(env_usage="train", example_action=example_action,
-                    expected_robot_id=slot if args.num_robot > 1 else None,
-                    expected_camera_views=views,
-                    episode_offset=state["round"],
-                    video_dir=str(run_dir / "videos" / f"robot{slot}"),
-                    expected_task_settings=task_settings(args.config_task)),
-                recover=False, lazy=True, timeout=args.rpc_timeout))
+        for robot_id in args.robot_ids:
+            envs.append(EnvClientWrapper(host=args.client_host, port=args.client_port + robot_id,
+                env_creation_request=environment_request(
+                    args.config_task, robot_id, views, env_usage="train",
+                    video_dir=run_dir / "videos" / f"robot{robot_id}", episode_offset=state["round"]),
+                lazy=True, timeout=args.rpc_timeout))
 
         session = dashboard.run(Path(args.rollout_log or run_dir / "rollout.log")) if dashboard else nullcontext()
         with session:
             for agent, episodes, state, metrics in training_rounds(
                     args, agent, batches, envs, state, replicated_sharding, reset_workers, dashboard):
-                if "camera_views" not in settings:
-                    robot_id = str(envs[0].client.robot_id)
-                    settings["camera_views"] = {robot_id: views[robot_id]}
-                    (run_dir / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
-                    wandb.config.update({"camera_views": settings["camera_views"]})
                 save_round(args, manager, agent, batches, episodes, state, records_dir, save_checkpoint)
                 wandb.log(metrics, step=state["steps"])
                 logging.info("Round %d: %d total steps, %d episodes, %d updates", state["round"],
@@ -377,4 +388,4 @@ def main(_):
 
 
 if __name__ == "__main__":
-    app.run(main)
+    app.run(main, flags_parser=parse_flags)

@@ -45,7 +45,7 @@ def mouse(**values):
 
 
 def robot(dual, index=0, **settings):
-    config = dual.single.resolve_config(**settings)
+    config = dual.single.resolve_config(ROOT / f"configs/robots/robot-{index}.json", **settings)
     config.reset_joints = np.arange(7) / 10
     raw = dict(cartesian_position=[.4, .2, .3, 2.8, -.3, .7],
                joint_positions=[.1] * 7, gripper_position=.3)
@@ -60,6 +60,7 @@ def robot(dual, index=0, **settings):
 def test_profiles_read_once_and_cli_overrides(teleop):
     single, dual = teleop
     paths = [ROOT / f'configs/robots/robot-{i}.json' for i in (0, 1)]
+    task = single.load_task_config('configs/task/pick.py')
     with patch('builtins.open', wraps=open) as reads, patch.object(single, 'parse_args', side_effect=AssertionError):
         configs = dual.parse_args(['--robot0-config', str(paths[0]), '--robot1-config', str(paths[1]), '--use-bounds'])
     assert [call.args[0] for call in reads.call_args_list] == [str(path) for path in paths]
@@ -67,10 +68,45 @@ def test_profiles_read_once_and_cli_overrides(teleop):
         profile = json.loads(path.read_text())
         assert config.server_port == profile['robot_server_port']
         assert config.device_path == profile['spacemouse_device_path']
-        np.testing.assert_array_equal(config.bounds, profile['bounds'])
+        workspace = task.robot_workspaces[str(profile['robot_id'])]
+        np.testing.assert_array_equal(config.bounds, workspace.bounds)
+        np.testing.assert_array_equal(config.reset_joints, workspace.reset_joints)
     overridden = single.parse_args(['--robot-config', str(paths[1]), '--device-number', '1', '--server-port', '4249'])
     assert overridden.device_path is None and overridden.device_model is None
     assert overridden.device_number == 1 and overridden.server_port == 4249
+    assert overridden.bounds is None
+
+
+def test_task_workspace_uses_profile_id_without_camera_fields(teleop, tmp_path):
+    single, dual = teleop
+    workspaces = {
+        '0': dict(bounds=[[0, 1], [0, 2], [0, 3]], reset_joints=[.1] * 7),
+        '1': dict(bounds=[[2, 3], [3, 4], [4, 5]], reset_joints=[.2] * 7),
+    }
+    task = tmp_path / 'task.py'
+    task.write_text(f'def get_config():\n    return {dict(robot_workspaces=workspaces)!r}\n')
+    paths = []
+    for robot_id in (0, 1):
+        path = tmp_path / f'robot-{robot_id}.json'
+        path.write_text(json.dumps(dict(robot_id=robot_id, robot_server_ip='nuc',
+                                       robot_server_port=4242 + robot_id, spacemouse_device_number=robot_id)))
+        paths.append(str(path))
+    cli = ['--robot0-config', paths[0], '--robot1-config', paths[1], '--task-config', str(task)]
+    configs = dual.parse_args([*cli, '--use-bounds'])
+    for config, robot_id in zip(configs, (0, 1)):
+        np.testing.assert_array_equal(config.bounds, workspaces[str(robot_id)]['bounds'])
+        np.testing.assert_array_equal(config.reset_joints, workspaces[str(robot_id)]['reset_joints'])
+    assert all(config.bounds is None for config in dual.parse_args(cli))
+    with pytest.raises(SystemExit):
+        dual.parse_args(['--robot0-config', paths[1], '--robot1-config', paths[0], '--task-config', str(task)])
+    config = single.parse_args(['--robot-config', paths[1], '--task-config', str(task), '--nuc-ip', 'override'])
+    assert config.nuc_ip == 'override' and config.bounds is None
+    np.testing.assert_array_equal(config.reset_joints, workspaces['1']['reset_joints'])
+
+
+def test_teleop_requires_a_robot_profile(teleop):
+    with pytest.raises(SystemExit):
+        teleop[0].parse_args([])
 
 
 @pytest.mark.parametrize('values', [{}, {'robot_server_ip': 'nuc'},
@@ -84,7 +120,7 @@ def test_partial_profiles_fail_before_hardware(teleop, tmp_path, values):
 
 def test_axis_mapping_and_gripper_hold_semantics(teleop):
     single, _ = teleop
-    config = single.parse_args([])
+    config = single.resolve_config(ROOT / "configs/robots/robot-0.json")
     np.testing.assert_allclose(single.action_from_state(mouse(x=1, y=.4, z=-1, roll=.5, pitch=-.5, yaw=1, buttons=[1, 0]), config),
                                [-.2, .5, -.5, -.05, .05, -.1, 1])
     for buttons, expected in [([0, 0], 0), ([1, 1], 0), ([0, 1], -1)]:
@@ -181,7 +217,7 @@ def test_single_release_and_disconnect_hold_current_gripper(teleop):
     with patch.object(single.time, 'monotonic', side_effect=itertools.count(0, .2)), \
          patch.object(single.time, 'sleep'), patch.object(single, 'read_reset_request', return_value=False), \
          pytest.raises(KeyboardInterrupt):
-        single.teleoperate(command, device, single.parse_args([]))
+        single.teleoperate(command, device, single.resolve_config(ROOT / "configs/robots/robot-0.json"))
     assert command.update_command.call_count == 2
     hold = command.update_command.call_args
     np.testing.assert_allclose(hold.args[0], [.1] * 7 + [.7])
@@ -190,7 +226,7 @@ def test_single_release_and_disconnect_hold_current_gripper(teleop):
 
 def test_single_joint_reset_and_physical_bounds_display(teleop, capsys):
     single, _ = teleop
-    args = single.parse_args([])
+    args = single.resolve_config(ROOT / "configs/robots/robot-0.json")
     args.reset_joints = np.arange(7) / 10
     command, device = Mock(), Mock()
     command.get_robot_state.return_value = ({'cartesian_position': [.28, -.193, .1, 2, 3, 4]}, {})

@@ -10,9 +10,6 @@ def get_config():
     config.action_space = "cartesian_velocity"
     config.gripper_action_space = "velocity"
 
-    # Cartesian workspace bounds and nominal joint reset pose; override per task.
-    config.bounds = None
-    config.reset_joints = None
     config.reset_joint_tolerance_rad = 0.1
     
     # Robot initial position randomization around reset_joints.
@@ -20,19 +17,16 @@ def get_config():
     config.randomize_low = np.array([0.0, 0.0, 0.0, 0, 0, 0, 0])
     config.randomize_high = np.array([0.0, 0.0, 0.0, 0, 0, 0, 0])
 
-    # REPLACE with your own ZED camera serials (see README "DROID Setup").
-    config.side_camera_id = "27904255_left"
-    config.wrist_camera_id = "12841040_left"
-    
     # Observation image resize and control loop frequency.
     config.image_size = (180, 320)
     config.control_hz = 10
 
-    # No depth, left view only for faster camera read.
+    # The robot profile selects the physical cameras and eyes.
     config.camera_kwargs = {
-        "hand_camera": {"image": True, "depth": False, "left_only": True},
-        "static_camera": {"image": True, "depth": False, "left_only": True},
+        "hand_camera": dict(image=True, depth=False, capture_resolution="720p", camera_fps=30),
+        "varied_camera": dict(image=True, depth=False, capture_resolution="720p", camera_fps=30),
     }
+    config.record_fps = None  # Dedicated HQ camera disabled for this task.
 
     # Action-shaped zero used for env/replay-buffer initialization.
     config.example_action = np.array([[ 0., 0., 0., 0., 0., 0., 0.]])

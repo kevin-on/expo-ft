@@ -16,29 +16,22 @@ from typing import Dict, Tuple, Any
 
 import numpy as np
 import websockets.sync.server
-import websockets.exceptions
 from openpi_client import msgpack_numpy
 from expo_ft.env.contract import EpisodeStartCancelled
-
-# Errors during an operation that just mean the connection dropped: close it and
-# wait for the rollout client to redial, then retry.
-_RETRY_EXC: tuple = (OSError, websockets.exceptions.ConnectionClosed)
 
 
 class EnvClient:
     """Environment operations over a single persistent WebSocket.
 
-    Listens on host:port; the rollout client dials in. Re-accepts automatically
-    if the connection drops.
+    Listens on host:port; the rollout client dials in. A failed operation closes
+    the session without reconnecting or replaying actions.
     """
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 8102, *, recover=True, timeout=None):
-        self.recover = recover
+    def __init__(self, host: str = "0.0.0.0", port: int = 8102, *, timeout=None):
         self.timeout = timeout
         self._closed = False
         self.host = host
         self.port = port
-        self.robot_id = None
         self._packer = msgpack_numpy.Packer()
         # Termination/detection piggybacked on the last get_observation() response,
         # consumed by get_info_for_step() so it needs no separate round-trip.
@@ -85,7 +78,7 @@ class EnvClient:
                 self.port,
                 compression=None,
                 max_size=None,
-                close_timeout=100 if self.recover else 1,
+                close_timeout=1,
             )
             threading.Thread(target=self._server.serve_forever, daemon=True).start()
         logging.info("EnvClient listening for rollout client on %s:%s", self.host, self.port)
@@ -146,55 +139,27 @@ class EnvClient:
                 logging.debug("Error stopping rollout listener", exc_info=True)
 
     def _call_operation(self, operation: str, request: dict) -> dict:
-        last_exc = None
-        attempts = 3 if self.recover else 1
-        for attempt in range(attempts):
-            try:
-                conn = self._get_connection()
-                conn.send(self._packer.pack({"operation": operation, **request}))
-                recv_start = time.time()
-                raw = conn.recv(timeout=self.timeout)
-                self.network_ms += (time.time() - recv_start) * 1000.0
-                response = msgpack_numpy.unpackb(raw)
-                if response.get("status", response.get("stats")) == "error":
-                    raise RuntimeError(
-                        f"Environment operation {operation} failed: {response.get('message')}"
-                    )
-                return response
-            except _RETRY_EXC as e:
-                last_exc = e
-                if not self.recover or self._closed:
-                    self.close()
-                    raise RuntimeError(f"EnvClient {operation} failed: {e}") from e
-                self._close_connection()
-                if attempt < attempts - 1:
-                    logging.debug(
-                        "EnvClient %s connection dropped (attempt %s), re-accepting...",
-                        operation, attempt + 1,
-                    )
-                    time.sleep(2)
-            except Exception as e:
-                if self.recover:
-                    self._close_connection()
-                else:
-                    self.close()
-                raise RuntimeError(f"EnvClient {operation} failed: {e}") from e
-        raise RuntimeError(f"EnvClient {operation} failed after retries: {last_exc}") from last_exc
-
-    def _prepare_request(self, request: dict) -> dict:
-        """Convert numpy arrays to lists for serialization."""
-        prepared = {}
-        for k, v in request.items():
-            prepared[k] = v.tolist() if isinstance(v, np.ndarray) else v
-        return prepared
+        try:
+            conn = self._get_connection()
+            conn.send(self._packer.pack({"operation": operation, **request}))
+            recv_start = time.time()
+            raw = conn.recv(timeout=self.timeout)
+            self.network_ms += (time.time() - recv_start) * 1000.0
+            response = msgpack_numpy.unpackb(raw)
+            if response.get("status", response.get("stats")) == "error":
+                raise RuntimeError(
+                    f"Environment operation {operation} failed: {response.get('message')}"
+                )
+            return response
+        except Exception as e:
+            self.close()
+            raise RuntimeError(f"EnvClient {operation} failed: {e}") from e
 
     def create_env(self, request: dict) -> Tuple[str, str]:
         """Create an environment."""
-        response = self._call_operation("create_env", self._prepare_request(request))
-        self.robot_id = response.get("robot_id")
-        if "expected_robot_id" in request and request["expected_robot_id"] is None:
-            if str(self.robot_id) not in request["expected_camera_views"]:
-                raise ValueError(f"Missing or unexpected robot ID from workstation: {self.robot_id}")
+        response = self._call_operation("create_env", request)
+        if response.get("robot_id") != request["expected_robot_id"]:
+            raise ValueError(f"Unexpected robot ID from workstation: {response.get('robot_id')}")
         return response["env_id"], response["task_description"]
 
     def reset(self, env_id: str) -> Tuple[Dict[str, Any], bool]:
@@ -263,20 +228,12 @@ class EnvClientWrapper:
     """Gym-like interface around EnvClient."""
 
     def __init__(self, env_creation_request: dict, host: str = "0.0.0.0", port: int = 8102,
-                 *, recover=True, lazy=False, timeout=None):
-        """Bind immediately; lazy mode defers create_env until the first operation.
-
-        Multi-robot training uses recover=False so a failed action is never
-        replayed on a reconnected or recreated environment.
-        """
-        self.host = host
-        self.port = port
-        self.recover = recover
-        self.timeout = timeout
+                 *, lazy=False, timeout=None):
+        """Bind immediately; lazy mode defers create_env until the first operation."""
         self._closed = False
         self.env_creation_request = env_creation_request
         self.env_id = self.task_description = None
-        self.client = EnvClient(host=host, port=port, recover=recover, timeout=timeout)
+        self.client = EnvClient(host=host, port=port, timeout=timeout)
         try:
             self.client._ensure_server()
             if not lazy:
@@ -292,8 +249,8 @@ class EnvClientWrapper:
         self._closed = True
         self.client.close()
 
-    def _call(self, op_name: str, thunk):
-        """Run an op; if the server returns an error, recreate env + reset, then retry."""
+    def _call(self, thunk):
+        """Create lazily and run each operation once."""
         if self._closed:
             raise RuntimeError("Environment is closed")
         if self.env_id is None:
@@ -302,66 +259,34 @@ class EnvClientWrapper:
             except Exception:
                 self.close()
                 raise
-        if not self.recover:
-            return thunk()
-        status = "normal"
-        while not self._closed:
-            if status == "normal":
-                try:
-                    return thunk()
-                except RuntimeError as e:
-                    if self._closed:
-                        raise
-                    logging.warning(f"{op_name} failed ({e}); will recreate env and retry...")
-                    status = "recover"
-                    time.sleep(10)
-            else:
-                try:
-                    try:
-                        self.client.close()
-                    except Exception:
-                        pass
-                    self.client = EnvClient(host=self.host, port=self.port,
-                                            recover=self.recover, timeout=self.timeout)
-                    self._create_env()
-                    if op_name != "reset":
-                        self.client.reset(self.env_id)
-                    self.client.reset(self.env_id)
-                    time.sleep(60)
-                    status = "normal"
-                except RuntimeError as e:
-                    if self._closed:
-                        raise
-                    logging.warning(f"{op_name} recovery failed ({e}); retrying recovery...")
-                    time.sleep(10)
-        raise RuntimeError("Environment is closed")
+        return thunk()
 
     def reset(self):
         """Reset the environment and return observation."""
-        observation, _ = self._call("reset", lambda: self.client.reset(self.env_id))
+        observation, _ = self._call(lambda: self.client.reset(self.env_id))
         return observation
 
     def reset_only(self):
-        """Used with recover=False while learner updates overlap the robot reset."""
-        return self._call("reset_only", lambda: self.client.reset_only(self.env_id))
+        """Reset while learner updates overlap the robot reset."""
+        return self._call(lambda: self.client.reset_only(self.env_id))
 
     def start_episode(self):
-        return self._call("start_episode", lambda: self.client.start_episode(self.env_id))
+        return self._call(lambda: self.client.start_episode(self.env_id))
 
     def discard_episode(self, number):
-        self._call("discard_episode", lambda: self.client.discard_episode(self.env_id, number))
+        self._call(lambda: self.client.discard_episode(self.env_id, number))
 
     def step(self, action):
         """Step the environment. Returns (real_executed_action, action_type)."""
-        return self._call("step", lambda: self.client.step(self.env_id, action))
+        return self._call(lambda: self.client.step(self.env_id, action))
 
     def get_observation(self):
         """Get the observation of the environment."""
-        return self._call("get_observation", lambda: self.client.get_observation(self.env_id))
+        return self._call(lambda: self.client.get_observation(self.env_id))
 
     def get_info_for_step(self):
         """Evaluate termination after a step: (done, success, reward, continuation_mask)."""
-        return self._call("get_info_for_step", lambda: self.client.get_info_for_step(self.env_id))
+        return self._call(lambda: self.client.get_info_for_step(self.env_id))
 
     def pop_network_ms(self):
         """Return time (ms) spent waiting for client replies since the last call, and reset."""
@@ -370,7 +295,5 @@ class EnvClientWrapper:
         return ms
 
     def render(self):
-        """Return an (H, W, 3) uint8 RGB frame. Deliberately NOT wrapped in `_call`'s
-        env-recreation recovery — a render failure (e.g. an old server without the op) should
-        propagate so the caller can disable video, not trigger an env rebuild loop."""
-        return self.client.render(self.env_id)
+        """Return an (H, W, 3) uint8 RGB frame."""
+        return self._call(lambda: self.client.render(self.env_id))

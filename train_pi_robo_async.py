@@ -22,6 +22,7 @@ from expo_ft.agents import initialize_checkpoint_dir
 from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
 from expo_ft.data.replay_buffer import create_replay_buffer, _critic_key_to_storage
 from expo_ft.data.batch_processor import BatchProcessor
+from expo_ft.env.contract import environment_request, expected_camera_views
 from expo_ft.env.env_client import EnvClientWrapper
 from expo_ft.env.droid_utils import process_droid_dataset
 from expo_ft.utils.log_utils import EpisodeState, TrainingStats
@@ -59,7 +60,9 @@ flags.DEFINE_string("output_dir", "./logs", "Directory for logs and checkpoints.
 flags.DEFINE_integer("fsdp_devices", 1, "Number of FSDP devices for sharding.")
 
 flags.DEFINE_string("client_host", "0.0.0.0", "Bind host to listen on; the rollout client dials in.")
-flags.DEFINE_integer("client_port", 8102, "Bind port to listen on.")
+flags.DEFINE_integer("client_port", 8102, "Robot i connects to client_port + i.")
+flags.DEFINE_integer("robot_id", 0, "Physical robot for this run.", lower_bound=0, upper_bound=1)
+flags.DEFINE_float("rpc_timeout", 300.0, "Timeout for connecting or receiving a robot response.", lower_bound=0.001)
 
 flags.DEFINE_integer("replan_steps", 8, "Number of replan steps for evaluation.")
 flags.DEFINE_integer(
@@ -245,16 +248,11 @@ def main(_):
 
     # The env is created only now: EnvClientWrapper blocks until the rollout client
     # dials in, and the agent build above is the slow part.
-    train_env_creation_request = {
-        "example_action": example_action,
-        "env_usage": "train",
-        "video_dir": train_video_dir,
-    }
-    logging.info("Creating environment...")
+    robot_id = FLAGS.robot_id
     env = EnvClientWrapper(
-        env_creation_request=train_env_creation_request,
-        host=FLAGS.client_host,
-        port=FLAGS.client_port
+        environment_request(FLAGS.config_task, robot_id, expected_camera_views([robot_id]),
+                            env_usage="train", video_dir=train_video_dir),
+        host=FLAGS.client_host, port=FLAGS.client_port + robot_id, timeout=FLAGS.rpc_timeout,
     )
     env.reset()
     logging.info(f"Created training environment {env.env_id}")
@@ -530,6 +528,7 @@ def main(_):
 
     sampler.close()
     reset_executor.shutdown(wait=True)
+    env.close()
 
 
 if __name__ == "__main__":

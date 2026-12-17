@@ -145,11 +145,13 @@ def test_recording_camera_overlap_rejects_before_hardware(pick_environment, reco
     assert events == []
 
 
-def test_dedicated_hq_recording_remains_available(pick_environment):
+def test_dedicated_hq_recording_remains_available(pick_environment, tmp_path):
+    path = tmp_path / "robot-1.json"
+    path.write_text(json.dumps(profile(1) | {"record_camera": "90000000"}))
+    assert load_task_config("configs/task/pick.py", path).record_camera is None
+    task = load_task_config("configs/task/dynamic_pick.py", path)
     environment, events = pick_environment
-    env = environment(record_camera="90000000", side_camera_id="29838012_left",
-                      wrist_camera_id="12841040_right", video_dir="unused",
-                      record_resolution=(1280, 720), record_fps=30)
+    env = environment(**dict(task), video_dir="unused")
     try:
         assert events == ["hardware initialized", ("recorder", "90000000", (1280, 720), 30)]
         assert set(env.camera_reader.camera_dict) == {"29838012", "12841040"}

@@ -6,9 +6,13 @@ independently; inference calls share one lock and advance one agent RNG.
 All episodes finish before replay insertion, updates, or checkpointing. One
 robot uses the same path as two robots.
 
-The original single-robot entrypoints and learning/replay implementations remain
-available. This entrypoint supports ordinary EXPO-FT (`delay=0`) on one process,
-including multiple local GPUs. It has no remote learner, policy transfer, or
+This is the entrypoint for ordinary synchronous EXPO-FT with one or two robots.
+Async EXPO, Real-Time EXPO and BC retain their single-arm entrypoints and
+`eval_droid_policy.py`, selecting `--robot_id 0` or `--robot_id 1` (default 0).
+Their `--client_port` is also a base port: the connection uses base + robot ID.
+Learner implementations are unchanged. This entrypoint supports ordinary
+EXPO-FT (`delay=0`) on one process, including multiple local GPUs. It has no
+remote learner, policy transfer, or
 real-time chunking mode.
 
 The EXPO inference cache omits optimizer state and reuses frozen actor weights
@@ -17,8 +21,11 @@ refreshed; parameter dtypes and compute precision are unchanged.
 
 ## Responsibility and data flow
 
-- GPU and WS share `configs/robots/robot-N.json` for the RPC endpoint,
-  cameras, bounds, reset joints, SpaceMouse and coordinate transforms.
+- GPU and WS share the hardware-only `configs/robots/robot-N.json`: RPC
+  endpoint, camera serials and selected eyes, SpaceMouse, `model_frame` and
+  an optional dedicated `record_camera` serial. Task configs own camera capture
+  and recording parameters, and `robot_workspaces[str(robot_id)]` supplies
+  bounds and reset joints. `dynamic_pick` inherits the workspaces from `pick`.
   The NUC has its own hardware settings in DROID's `scripts/local/nuc.json`.
 - Each rollout worker owns one environment, action plan and episode. It returns
   complete transitions with the **executed** action and its subsequent outcome.
@@ -60,18 +67,20 @@ The client lock includes Cython for the separately installed pyzed wheel
 and ipywidgets for Open3D. Keep `--inexact` on subsequent syncs to preserve
 pyzed. Verify the printed DROID path points to the intended checkout.
 
-The robot JSONs configure side capture at 1080p and wrist at 720p, both at 15 FPS.
+The task's `camera_kwargs` configure capture: pick uses 1080p side / 720p wrist
+at 15 FPS; dynamic pick uses 720p for both at 30 FPS.
 During training/evaluation, only the eye named by each `side_camera_id` /
 `wrist_camera_id` is retrieved:
 robot0 uses side right / wrist left; robot1 uses side left / wrist right.
 No ROI cropping is enabled. Demonstration collection defaults to both eyes;
 see [data collection, teleop and conversion](data_collection.md).
-The supplied profiles set `record_camera: null` to prevent task-level HQ camera
-settings from acquiring another robot's observation camera. Optional dedicated
-HQ recording is configured separately in the robot profile, as described there.
+The supplied profiles set `record_camera: null`; serial `29838012` is robot1's
+side camera. HQ recording requires an additional camera assigned in the profile
+and a task with `record_fps` set (only dynamic pick by default). Recording
+resolution, FPS and post-roll belong to the task, as described there.
 
 The capture thread runs at up to the slowest active camera's configured FPS.
-With a robot profile, it converts each requested eye to RGB and resizes it to
+It converts each requested eye to RGB and resizes it to
 the task's image size. DROID publishes the native and prepared images together
 in one latest snapshot. DROID fixes the maximum frame age at
 250ms and the wait timeout at 10 seconds; there are no robot-profile buffer
@@ -88,14 +97,14 @@ Camera reconfiguration and closure wait for in-flight reads.
 ### Joint checks for training and evaluation
 
 Run matching WS and GPU code. With fixed resets (`reset_random=False`), WS checks
-all seven joints against the profile's `reset_joints` after reset, before the
-first observation and before the pick success drop. An error above
+all seven joints against the task workspace's `reset_joints` after reset,
+before the first observation and before the pick success drop. An error above
 `reset_joint_tolerance_rad` (default 0.1) triggers one joint-only retry.
 Recovery at start cancels that start before recording or inference. Start
 again manually, or let auto mode recheck. Invalid telemetry, a failed retry
 or immediate drift after recovery leaves that robot BLOCKED.
 
-Use `r` / `t` to reset a BLOCKED slot, including in auto mode. Peers can
+Use `r` / `t` to reset BLOCKED robot0 / robot1, including in auto mode. Peers can
 finish independently. Headless training then stops without applying the
 incomplete round. Demonstration collection keeps its ordinary reset.
 
@@ -155,6 +164,8 @@ python -m client.run_client --host GPU_HOST --port 8103 \
 
 ### Device checks
 
+Every WS client requires `--robot-config`; collection requires `--robot_config`.
+Training and evaluation use the corresponding physical robot profiles.
 WS loads the selected profile at startup. Restart after edits. Set
 `robot_server_ip` and `robot_server_port` in each profile. Keep the
 `robot-N.json` files together so collection and rollout can reject duplicate
@@ -163,7 +174,8 @@ Only the selected robot's devices need to be connected.
 
 At environment creation the GPU sends the expected robot ID, side and wrist
 IDs (serial plus eye), task language, control rate, action spaces and episode
-limit. WS checks these before opening devices. Use matching GPU and client
+limit. It also sends the selected workspace, camera capture settings, recording
+FPS and resolution. WS checks these before opening devices. Use matching GPU and client
 versions. Collection and rollout also check that the required ZEDs report
 `AVAILABLE` before connecting to the robot.
 
@@ -172,7 +184,9 @@ R0 uses `/dev/hidraw0`. R1 uses `/dev/hidraw4` with `spacemouse_model` set to
 Check the paths after reconnecting USB devices. Teleop, collection and
 intervention open the selected HID before connecting to the robot. Set
 `"enable_spacemouse": false` in a WS robot profile for policy-only training.
-Profile eval never opens a mouse. Collection always needs one.
+Evaluation never opens a mouse or permits intervention. Collection always
+needs one. In training, gripper button presses and releases both count as
+intervention, including when the mouse axes are idle.
 Collection and training check the first nonblocking read before robot setup.
 A read error or a nonzero axis held without fresh axis reports for over one
 second stops collection or the training round. Idle and button-only states
@@ -202,7 +216,7 @@ python train_multi_robot.py \
   --config=configs/model/multi_robot_pi_config.py \
   --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
   --config_task=configs/task/pick.py \
-  --num_robot=2 --client_port=8102 \
+  --robot_ids 0 1 --client_port=8102 \
   --num_updates=3 --warmup_episodes=10 \
   --batch_size=64 --utd_ratio=20 --replan_steps=8 \
   --replay_capacity=20000 --max_steps=20000 --checkpoint_interval=10000
@@ -226,27 +240,27 @@ constant `pi05_learning_rate=2.5e-5`, AdamW with b1=0.9, b2=0.95, eps=1e-8,
 weight decay=1e-10 and gradient clipping=1.0, without EMA. These are the previous
 EXPO defaults; the SFT optimizer and schedule are not inherited. The saved model
 dtype and existing frozen/trainable parameter dtype handling are preserved.
-The original `expo_ft_pi_config.py` and its
-single-robot commands still use the separate preset/weight/assets settings.
+The single-arm async, Real-Time and BC commands retain their separate
+preset/weight/assets settings.
 
-For multi-robot training and evaluation, WS checks that the profile's
-`robot_id` matches the GPU's expected ID for `client_port + robot_id` before
-opening hardware. Single-robot training accepts either ID on `client_port` and checks the camera
-views against the GPU profile for that ID.
-To train only robot1 with the WS commands above, use `--num_robot=1 --client_port=8103`
-and pass only robot1's demo path.
+Select `--robot_ids 0`, `--robot_ids 1`, or `--robot_ids 0 1` (the default).
+IDs must be unique; `--robot_ids 1 0` is also supported and preserves that order.
+WS checks the profile's ID and camera views before opening hardware. Ports,
+video paths, metric keys and dashboard controls always use the physical ID.
+To train only robot1 with the WS commands above, use `--robot_ids 1` and
+`--client_port=8102`, and pass only robot1's demo path; its connection uses 8103.
 
 ### Demonstrations and replay
 
-Pass one `--robot_dataset_path` per connection in ascending port order, with
+Pass one `--robot_dataset_path` per selected robot in `--robot_ids` order, with
 `offline_ratio=0`. Each path points to a directory of numbered, model-frame
 HDF5 episodes. `num_data` limits episodes **per path** (0 loads all). For
 example, `num_data=20` with two full datasets seeds 20 episodes per robot.
 The SFT checkpoint can still use the combined dataset.
 
 Alternatively, pass a single `--dataset_path`. With `offline_ratio=0` this seeds
-only the first robot. With a positive ratio, demos go into a separate offline
-buffer of the same capacity and supply that fraction of each batch. A ratio
+only the first selected robot. With a positive ratio, demos go into a separate
+offline buffer of the same capacity and supply that fraction of each batch. A ratio
 of 1 samples only demos. The two path options are mutually exclusive.
 
 `--replay_capacity` is required and counts transitions **per robot**, including
@@ -276,7 +290,7 @@ Scheduling is explicit:
 Logs report each robot's measured control Hz roughly once per second
 and at episode end. This rate uses action-dispatch intervals, including inference,
 observation and RPC time, excluding reset/update waits. A one-action episode has
-no measured interval. WandB receives episode Hz, round/update counts, per-slot
+no measured interval. WandB receives episode Hz, round/update counts, per-robot
 success, episode lengths and human intervention rates.
 `robotN/had_intervention` and `robotN/success_without_intervention` are episode
 0/1 indicators. Their `training/` counterparts average those indicators across
@@ -304,20 +318,20 @@ to the training command in an interactive terminal (`ssh -tt`, `srun --pty`).
 Use `--rollout_dashboard` alone for an automatic start with the same controls.
 Logs go to `<output_dir>/<run_name>/rollout.log` unless you set `--rollout_log`.
 
-- `0` / `1` start one READY slot. Space starts all READY slots. With one WS
-  connection use `0`, even if the connected profile is robot1.
-- `r` / `t` reset a READY or BLOCKED slot. A reset adds no episode.
-- `D` / `F` discard the active attempt on slot 0 / 1 and switch training to
-  manual. That slot deletes its video, resets and waits for a new start in the
-  same round with the same policy. Its peer continues or stays DONE. Discarded
+- `0` / `1` start READY robot0 / robot1. Space starts all READY robots.
+- `r` / `t` reset READY or BLOCKED robot0 / robot1. A reset adds no episode.
+- `d` / `f` (also `D` / `F`) discard the active attempt on robot0 / robot1 and
+  switch training to manual. That robot deletes its video, resets and waits for
+  a new start in the same round with the same policy. Its peer continues or stays DONE. Discarded
   attempts contribute no replay rows, metrics or checkpoint steps.
 - `m` toggles manual/auto. Auto starts waiting robots. Running episodes continue.
 - `q` or loss of terminal input stops training without requesting a checkpoint.
   An incomplete round is dropped.
   An RPC already executing on the workstation can still finish.
 
-Both dashboards accept Korean two-set keys (`ㅇ/ㄹ` discard, `ㄱ/ㅅ` reset,
-`ㅂ` quit, `ㅡ` toggle training mode). Training ignores escape sequences and
+Robot1 alone still uses `1`, `t` and `f`. Both dashboards accept Korean two-set
+keys (`ㅇ/ㄹ` discard, `ㄱ/ㅅ` reset, `ㅂ` quit, `ㅡ` toggle training mode).
+Training ignores escape sequences and
 bracketed paste.
 
 Each robot contributes one accepted episode per round. A finished robot waits in DONE for its peers.
@@ -361,10 +375,11 @@ records the resolved SFT config and the SHA-256 of the declared `norm_stats.json
 Resume and EXPO evaluation reject missing or mismatched records, including
 older runs that lack this information.
 
-Resume checks each physical robot's side and wrist serials and eyes against
-`camera_views` in `settings.json`. For a single slot, the first completed round
-records only the connected robot. Resume requires that same robot even if its
-port changes. Runs without this record cannot resume.
+At startup, `settings.json` records the ordered `robot_ids` and selected robots'
+side/wrist serials and eyes in `camera_views`. Resume requires the same ordered
+IDs and camera views, even if the base port changes. For earlier per-robot
+runs, the trainer can recover the original order from `num_robot` and
+`camera_views` (one identified arm, or robot0 then robot1).
 
 Resume also requires the same demo paths in the same order, `num_data`, and
 per-robot capacity. Older shared-buffer runs cannot resume here. The driver
@@ -378,7 +393,8 @@ A disconnect, RPC timeout or rollout exception aborts the round and closes the
 connections. It does not silently recreate an environment and splice a reset
 into an episode. Partial rounds are not inserted or checkpointed. Resume from
 the last completed checkpoint and restart the WS clients, which exit after a
-profile-based session disconnects. In-flight physical RPCs cannot be recalled.
+connected session ends. Restart both sides intentionally; there is no automatic
+connection recovery. In-flight physical RPCs cannot be recalled.
 
 ## Evaluation
 

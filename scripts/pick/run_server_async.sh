@@ -22,6 +22,7 @@ python train_pi_robo_async.py \
     --config.pi05_asset_id="expo_ft/droid_pick_cube_10" \
     --project_name=expo_ft_pick \
     --output_dir=./checkpoints/pick \
+    --robot_id="${ROBOT_ID:-0}" \
     --client_host="$CLIENT_IP" \
     --client_port=8102 \
     --fsdp_devices=1 \

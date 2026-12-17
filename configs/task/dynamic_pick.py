@@ -20,6 +20,9 @@ def get_config():
 
     # 30 Hz. `--delay` in scripts/dynamic_pick is sized off this: ceil(latency_ms * hz / 1000).
     config.control_hz = 30
+    config.camera_kwargs.hand_camera.camera_fps = 30
+    config.camera_kwargs.varied_camera.camera_fps = 30
+    config.camera_kwargs.varied_camera.capture_resolution = "720p"
     config.auto_reset_steps = 200  # ~6.7 s per episode at 30 Hz
 
     # Success = an object held between the fingers and lifted past success_height. Kept well
@@ -36,10 +39,7 @@ def get_config():
     config.success_reset_randomize_min_magnitude = 0.02
     config.success_reset_drop_height_offset = -0.08
 
-    # HQ clip camera: the one ZED the policy does not read, opened by the recorder itself at
-    # record quality. Bare serial, not an image key.
-    # REPLACE with your own ZED camera serial (see README "DROID Setup").
-    config.record_camera = "29838012"
+    # HQ recording requires a dedicated record_camera in this robot's profile.
     config.record_resolution = (1280, 720)
     config.record_fps = 30
     config.record_post_roll = 3.0         # seconds of clip after the verdict

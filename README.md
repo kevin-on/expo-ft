@@ -32,9 +32,9 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ### Clone the forks
 
-This branch uses the same companion checkouts for one or two robots. Even
-without a robot profile, `DroidEnv.reset()` calls the camera buffer's
-`require_fresh()`. Clone both forks from the repo root before `uv sync`,
+This branch uses the same companion checkouts and requires robot profiles for
+one or two robots. `DroidEnv.reset()` calls the camera buffer's `require_fresh()`.
+Clone both forks from the repo root before `uv sync`,
 or [link the matching worktrees](docs/multi_robot.md#workstation-setup).
 
 ```bash
@@ -82,10 +82,12 @@ bash client/install_pyzed.sh  # Fresh installation or SDK change only. --inexact
 The system uses a **server-client architecture**: the **server (learner)** runs RL training with the VLA policy, while the **client (actor)** runs the DROID real-robot rollout environment and communicates over WebSocket.
 
 ```
-train_pi_robo.py                # Server: synchronous RL finetuning loop
+train_multi_robot.py            # Server: ordinary synchronous EXPO, one or two robots
+train_pi_robo.py                # Server: single-arm Real-Time EXPO / BC loop
 train_pi_robo_async.py          # Server: asynchronous RL finetuning loop (sampler + updater on separate GPUs)
 train_offline_rtc.py            # Server: RTC-SFT base policy (action-prefix conditioning) for Real-Time EXPO-FT
-eval_droid_policy.py            # Server: standalone policy evaluation
+eval_multi_robot.py             # Server: ordinary EXPO / SFT evaluation, one or two robots
+eval_droid_policy.py            # Server: single-arm async / Real-Time / BC evaluation
 
 client/
   run_client.py                 # Client: environment rollout server (WebSocket)
@@ -135,15 +137,16 @@ editable at `client/droid`. See its local `docs/software-setup/host-installation
 for installation and the [upstream DROID documentation](https://droid-dataset.github.io/droid/)
 for hardware setup and calibration.
 
-Configure hardware before running the client. Multi-robot-v2 uses robot profiles; the client settings below apply when running without a profile.
-
-**Client / laptop**
-
-- `client/droid/droid/misc/parameters.py`
-  - `nuc_ip`
-- `configs/task/real_base.py` and any per-task overrides, e.g. `configs/task/dynamic_pick.py`
-  - `side_camera_id`
-  - `wrist_camera_id`
+Configure hardware before running the client. Every rollout client requires
+`--robot-config configs/robots/robot-N.json`; collection uses `--robot_config`.
+These hardware-only profiles select RPC endpoints, camera serials and eyes,
+SpaceMouse devices, model-frame transforms and an optional dedicated HQ camera.
+Task configs own `camera_kwargs`, recording parameters, and each physical
+robot's bounds/reset joints in `robot_workspaces[str(robot_id)]`. Dynamic pick
+inherits pick's workspaces. The Light2 example requires replacing `YOUR_ROBOT_ID`
+and calibrating both joint poses and bounds. Set `detector_image_key` in that
+robot's profile and include its serial in `camera_serials`.
+See the [profile setup](docs/multi_robot.md#workstation-setup).
 
 **NUC**
 
@@ -255,58 +258,65 @@ After pretraining, finetune the policy with `EXPOLearner`. The server and client
 Start the [NUC controllers and RPC server](docs/multi_robot.md#robot-servers)
 for the selected arm and wait for `Ready`.
 
-**Start the client** (on the robot machine):
+**Start one client per selected robot** (on the robot machine):
 
 ```bash
-# On the client / robot machine.
-bash scripts/pick/run_policy.sh
+SERVER_HOST=my-gpu-box ROBOT_ID=0 bash scripts/pick/run_policy.sh
+SERVER_HOST=my-gpu-box ROBOT_ID=1 bash scripts/pick/run_policy.sh
 ```
 
-Parameters to update in `run_policy.sh`:
+`ROBOT_ID` defaults to 0 and selects the hardware profile. The pick scripts use
+base port 8102: robot0 connects to 8102 and robot1 to 8103. The learner listens
+on `client_host` (default `0.0.0.0`) and `client_port + robot_id`; either side may
+start first. The robot machine needs outbound access to the selected port.
 
-- `SERVER_HOST` -- hostname or IP of the GPU training machine (required; the script exits if unset). Set it in the script or pass it inline: `SERVER_HOST=my-gpu-box bash scripts/dynamic_pick/run_policy.sh`. The client dials the learner directly, no SSH tunnel needed
-- `--port` -- learner port; keep aligned with the learner's `client_port`
-- `--config_task_path` -- task config for the rollout environment
-
-The learner listens on `client_host`/`client_port` (`0.0.0.0:8102` in the pick scripts) and waits for the client to connect, so either side can be started first. The robot machine only needs outbound access to that port; if it cannot reach the training machine directly, forward the port with `ssh -L 8102:localhost:8102 <training-machine>` on the robot machine and dial `localhost`.
-
-**Then start the server** (on the GPU training machine):
+**Start synchronous EXPO-FT** on the GPU machine with `train_multi_robot.py`.
+Use `--robot_ids 0`, `--robot_ids 1`, or `--robot_ids 0 1` (default both):
 
 ```bash
-# On the server / GPU machine.
-bash scripts/pick/run_server.sh        # synchronous
-bash scripts/pick/run_server_async.sh  # asynchronous
+python train_multi_robot.py \
+  --run_name=pick-one --output_dir=/path/to/runs \
+  --robot_ids 1 --client_port=8102 \
+  --robot_dataset_path=/path/to/robot1/model_hdf5 \
+  --offline_ratio=0 --num_data=0 \
+  --config=configs/model/multi_robot_pi_config.py \
+  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
+  --config_task=configs/task/pick.py \
+  --replay_capacity=20000 --max_steps=20000
 ```
 
-<!-- What differs: `--config=configs/model/expo_ft_pi_config.py` (`EXPOLearner`), a `--config.pi05_weight_loader_path` pointing at the SFT checkpoint from step 1, and no `--delay` -- inference blocks at each replan boundary.  -->
+IDs must be unique; `--robot_ids 1 0` preserves the supplied order. Pass demo
+paths in that order. Ports, videos, metric keys and dashboard controls use the
+physical ID even for one robot. See [training and replay](docs/multi_robot.md#training)
+for scheduling, interactive controls and resume requirements.
 
-> **Async training:** Requires ≥ 2 GPUs (1 sampler + ≥ 1 updater). Use it when one episode takes a long time; otherwise synchronous training can yield better results.
+**Async EXPO-FT** remains single-arm and requires at least two GPUs (one sampler
+and at least one updater):
 
-Key parameters to configure in `run_server.sh` and `run_server_async.sh`:
+```bash
+ROBOT_ID=1 bash scripts/pick/run_server_async.sh
+```
 
-- `dataset_path` -- path to the collected demonstration data
-- `num_data` -- max offline demo episodes to seed into the replay buffer (0 = all)
-- `config` -- config set to `configs/model/expo_ft_pi_config.py` (`EXPOLearner`)
-- `--config.pi05_weight_loader_path` -- the SFT checkpoint from step 1
-- `update_type` / `num_updates` -- for synchronous training, recommend: use episode updates with `env_steps / num_updates` close to 20-30
-- `step_interval` -- alternative to a fixed `num_updates`: one gradient update per this many collected transitions
-- `edit_scale` -- edit scale
-- `client_host` / `client_port` -- interface and port the learner listens on; `0.0.0.0` accepts the client from any machine
+The async, Real-Time and BC entrypoints use `--robot_id 0` or `--robot_id 1`
+(default 0), with `--client_port` as the base port. Configure the demonstration
+path, model/weight/assets settings and update schedule in their launch scripts.
 
-
-> **Client recovery:** If the client hits an error or the robot gets stuck during online training, you can stop and restart only the client. The server waits for the policy/environment connection to recover, then continues training once the client is restarted.
-
+A connected session ending stops the clients and driver; there is no automatic
+connection recovery. Restart intentionally, using a completed checkpoint to
+resume synchronous EXPO when available.
 
 ### 3. Evaluation
 
-Evaluate the trained policy. Start the DROID server and the client rollout server the same way as in [EXPO-FT finetuning](#2-expo-ft-finetuning), then launch evaluation from the server/GPU machine. All model parameters should match the training configuration.
+For ordinary synchronous EXPO or an SFT baseline, use
+[`eval_multi_robot.py`](docs/multi_robot.md#evaluation) with the selected
+`--robot_ids`. For async EXPO and BC, use the single-arm evaluation launcher:
 
 ```bash
-# On the server / GPU machine.
-bash scripts/pick/eval_policy.sh
+ROBOT_ID=1 bash scripts/pick/eval_policy.sh
 ```
 
-Parameters should match the corresponding `run_server.sh` or `run_server_async.sh` training settings.
+Use the same robot ID, base port and model settings as training. All evaluation
+uses robot profiles and disables SpaceMouse intervention.
 
 
 ## Running Real-Time EXPO-FT
@@ -373,23 +383,28 @@ for the selected arm and wait for `Ready`.
 
 ```bash
 # On the client / robot machine.
-bash scripts/dynamic_pick/run_policy.sh
+SERVER_HOST=my-gpu-box ROBOT_ID=0 bash scripts/dynamic_pick/run_policy.sh
 ```
 
 Parameters to update in `run_policy.sh`:
 
 - `SERVER_HOST` -- hostname or IP of the GPU training machine (required; the script exits if unset). Set it in the script or pass it inline: `SERVER_HOST=my-gpu-box bash scripts/dynamic_pick/run_policy.sh`. The client dials the learner directly, no SSH tunnel needed
-- `--port` -- learner port; keep aligned with the learner's `client_port`
-- `--config_task_path` -- task config for the rollout environment
+- `ROBOT_ID` -- physical robot 0 or 1 (default 0); selects the required hardware profile
+- `--port` -- learner port; keep aligned with `client_port + robot_id`
+- `--config-task-path` -- task config for the rollout environment
 
-The learner listens on `client_host`/`client_port` (`0.0.0.0:8103` in the dynamic pick scripts) and waits for the client to connect, so either side can be started first. The robot machine only needs outbound access to that port; if it cannot reach the training machine directly, forward the port with `ssh -L 8103:localhost:8103 <training-machine>` on the robot machine and dial `localhost`.
+Real-Time EXPO remains single-arm. The dynamic pick scripts use base port 8103:
+robot0 connects to 8103 and robot1 to 8104. The learner listens on `client_host`
+and `client_port + robot_id` and waits for the client, so either side may start
+first. The robot machine needs outbound access to that port; if needed, forward
+the selected port over SSH and dial `localhost`.
 
 **Then start the server** (on the GPU training machine):
 
 ```bash
 # On the server / GPU machine.
-bash scripts/dynamic_pick/run_server.sh        # synchronous
-bash scripts/dynamic_pick/run_server_async.sh  # asynchronous
+ROBOT_ID=0 bash scripts/dynamic_pick/run_server.sh        # synchronous
+ROBOT_ID=0 bash scripts/dynamic_pick/run_server_async.sh  # asynchronous
 ```
 
 > **Async training:** Requires ≥ 2 GPUs (1 sampler + ≥ 1 updater). Use it when one episode takes a long time; otherwise synchronous training can yield better results.
@@ -403,15 +418,16 @@ Key parameters to configure in `run_server.sh` and `run_server_async.sh`:
 - `update_type` / `num_updates` -- for synchronous training, recommend: use episode updates with `env_steps / num_updates` close to 20-30
 - `step_interval` -- alternative to a fixed `num_updates`: one gradient update per this many collected transitions
 - `edit_scale` -- edit scale
-- `client_host` / `client_port` -- interface and port the learner listens on; `0.0.0.0` accepts the client from any machine
+- `client_host` / `client_port` -- interface and base port; the listener uses `client_port + robot_id`, and `0.0.0.0` accepts clients from any machine
 
-> **Client recovery:** If the client hits an error or the robot gets stuck during online training, you can stop and restart only the client. The server waits for the policy/environment connection to recover, then continues training once the client is restarted.
+A connected session ending stops the client and driver. Restart both sides
+intentionally; there is no automatic connection recovery.
 
 ### 3. Evaluation at the deployed delay
 
 ```bash
 # On the server / GPU machine.
-bash scripts/dynamic_pick/eval_policy.sh
+ROBOT_ID=0 bash scripts/dynamic_pick/eval_policy.sh
 ```
 
 Use the same `--delay`, `--replan_steps`, model config and `filter_*` settings as training; `--checkpoint_dir` points at the run from step 2.

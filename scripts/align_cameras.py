@@ -6,7 +6,7 @@ per robot, mirror either or both independently, and adjust robot1's blend weight
 With --dataset-root, a second row compares each robot with recorded stereo
 frames. All three overlays have independent opacity controls. Choose dataset
 episodes and frames in the UI. No implicit dataset path is used.
-Defaults come from configs/robots/robot-{0,1}.json; controls never edit those files.
+Profiles select the hardware and the task sets capture resolution and FPS.
 Run from the workstation desktop with client/.venv/bin/python.
 """
 
@@ -475,7 +475,11 @@ class AlignmentWindow:
 
 
 def parse_args(argv=None):
+    from client.real_utils.config import load_task_config
+
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--task-config', default=str(REPO / 'configs/task/pick.py'),
+                        help='Task providing camera resolution and FPS')
     parser.add_argument('--dataset-root', type=Path,
                         help='Enable dataset comparisons; root containing robot0/1/success/<episode>/traj.hdf5')
     parser.add_argument('--check-reference', action='store_true',
@@ -492,7 +496,7 @@ def parse_args(argv=None):
                         default=None, help="Override config mirror defaults; UI checkboxes remain adjustable")
     parser.add_argument("--opacity", type=float, default=0.5, help="Robot1 blend weight, 0..1")
     parser.add_argument("--fps", type=int, choices=(15, 30, 60), default=None,
-                        help="Override all camera FPS; default: each robot's camera_kwargs")
+                        help="Override all camera FPS; default: task camera_kwargs")
     parser.add_argument("--width", type=int, default=1440, help="Initial width of each window (>=960)")
     args = parser.parse_args(argv)
     if args.check_reference and args.dataset_root is None:
@@ -504,6 +508,7 @@ def parse_args(argv=None):
     names = ["wrist"] if args.wrist_only else ["side"] if args.side_only else ["side", "wrist"]
     args.pairs = []
     try:
+        cameras = load_task_config(args.task_config).camera_kwargs
         configs = [json.loads(getattr(args, f"robot{i}_config").read_text()) for i in (0, 1)]
         for name in names:
             serials, eyes, resolutions, rates, mirrors, crops = [], [], [], [], [], []
@@ -515,9 +520,9 @@ def parse_args(argv=None):
                 serials.append(int(serial) if override is None else override)
                 eyes.append(eye)
                 camera_type = {'wrist': 'hand_camera', 'side': 'varied_camera'}[name]
-                settings = config.get('camera_kwargs', {}).get(camera_type, {})
-                resolution = settings.get('capture_resolution', '1080p')
-                rate = args.fps if args.fps is not None else settings.get('camera_fps', 15)
+                settings = cameras[camera_type]
+                resolution = settings['capture_resolution']
+                rate = args.fps if args.fps is not None else settings['camera_fps']
                 if resolution not in CAPTURE_MODES or rate not in CAPTURE_MODES[resolution][1]:
                     raise ValueError(f'Unsupported capture mode: robot{i} {name} {resolution} {rate}fps')
                 resolutions.append(resolution)
@@ -533,7 +538,7 @@ def parse_args(argv=None):
                 crops.append(config.get('camera_crops', {}))
             args.pairs.append(CameraPair(name.title(), tuple(serials), tuple(eyes), tuple(resolutions),
                                          tuple(rates), tuple(mirrors), tuple(crops)))
-    except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+    except (OSError, ImportError, ValueError, KeyError, AttributeError, TypeError) as exc:
         parser.error(f"Invalid robot camera configuration: {exc}")
     serials = [s for pair in args.pairs for s in pair.serials]
     if any(s <= 0 for s in serials) or len(set(serials)) != len(serials):

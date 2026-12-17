@@ -12,7 +12,7 @@ import threading
 from ml_collections import ConfigDict
 import numpy as np
 
-from expo_ft.env.contract import IMAGE_KEYS, expected_camera_views, task_settings, validate_action_space
+from expo_ft.env.contract import IMAGE_KEYS, environment_request, expected_camera_views, task_settings, validate_action_space
 from expo_ft.env.robot_eval import evaluate
 
 
@@ -213,12 +213,10 @@ def main(argv=None):
     try:
         for robot_id in args.robot_ids:
             envs[robot_id] = EnvClientWrapper(host=args.client_host, port=args.client_port + robot_id,
-                env_creation_request=dict(env_usage="eval", example_action=task.example_action,
-                    expected_robot_id=robot_id,
-                    expected_camera_views=views,
-                    expected_task_settings=task_settings(task),
-                    video_dir=str(video_root / f"robot{robot_id}") if args.save_video else ""),
-                recover=False, lazy=True, timeout=args.rpc_timeout)
+                env_creation_request=environment_request(
+                    task, robot_id, views, env_usage="eval",
+                    video_dir=video_root / f"robot{robot_id}" if args.save_video else ""),
+                lazy=True, timeout=args.rpc_timeout)
         curses.wrapper(evaluate, envs, sample, args.num_episodes, replan_steps,
                        task.control_hz, task.auto_reset_steps, args.output_dir)
     finally:

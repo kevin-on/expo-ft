@@ -2,45 +2,60 @@
 import json
 import os
 from pathlib import Path
-from typing import Optional
 
-import numpy as np
+from expo_ft.env.contract import camera_serials, camera_views, robot_workspace
 
-from expo_ft.env.contract import TASK_KEYS, camera_serials, camera_views
+
+HARDWARE_KEYS = {
+    "robot_id", "robot_server_ip", "robot_server_port", "model_frame",
+    "camera_serials", "wrist_camera_serial", "side_camera_id", "wrist_camera_id",
+    "camera_crops", "camera_intrinsics", "camera_extrinsics", "record_camera", "detector_image_key",
+    "enable_spacemouse", "spacemouse_device_path",
+    "spacemouse_device_number", "spacemouse_model",
+}
+
+
+def load_robot_profile(path):
+    with open(path) as file:
+        robot = json.load(file)
+    if not isinstance(robot, dict):
+        raise ValueError("Robot config must be a JSON object")
+    extra = robot.keys() - HARDWARE_KEYS
+    if extra:
+        raise ValueError(f"Robot config accepts only hardware settings. Move {sorted(extra)} to the task config")
+    return robot
 
 
 def apply_robot_config(task, robot_config_path):
-    if robot_config_path:
-        with open(robot_config_path) as file:
-            robot = json.load(file)
-        if set(robot) & set(TASK_KEYS):
-            raise ValueError('Robot config cannot override common task settings')
-        ip, port = robot.get("robot_server_ip"), robot.get("robot_server_port")
-        if not isinstance(ip, str) or not ip.strip():
-            raise ValueError("Robot config requires robot_server_ip")
-        if type(port) is not int or not 1 <= port <= 65535:
-            raise ValueError("robot_server_port must be an integer between 1 and 65535")
-        camera_views(robot)
-        for key, value in robot.items():
-            current = task.get(key)
-            task[key] = np.asarray(value, dtype=current.dtype) if isinstance(current, np.ndarray) else value
-        # Collection has no GPU peer to check ownership. Only compare local profiles here.
-        serials = camera_serials(task)
-        mouse = robot.get("spacemouse_device_path")
-        path = Path(robot_config_path)
-        for peer in path.parent.glob("robot-*.json"):
-            number = peer.stem.removeprefix("robot-")
-            if not number.isdecimal() or int(number) == robot["robot_id"]:
-                continue
-            other = json.loads(peer.read_text())
-            if (ip, port) == (other.get("robot_server_ip"), other.get("robot_server_port")):
-                raise ValueError(f"Duplicate robot server endpoint {ip}:{port} in {peer}")
-            if mouse and mouse == other.get("spacemouse_device_path"):
-                raise ValueError(f"Duplicate SpaceMouse path {mouse} in {peer}")
-            overlap = serials & camera_serials(other)
-            if overlap:
-                raise ValueError(f"Camera ownership overlaps with {peer}: {sorted(overlap)}")
-    return task
+    robot = load_robot_profile(robot_config_path)
+    ip, port = robot.get("robot_server_ip"), robot.get("robot_server_port")
+    if not isinstance(ip, str) or not ip.strip():
+        raise ValueError("Robot config requires robot_server_ip")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("robot_server_port must be an integer between 1 and 65535")
+    camera_views(robot)
+    # Collection has no GPU peer to check ownership. Only compare local profiles here.
+    serials = camera_serials(robot)
+    mouse = robot.get("spacemouse_device_path")
+    path = Path(robot_config_path)
+    for peer in path.parent.glob("robot-*.json"):
+        number = peer.stem.removeprefix("robot-")
+        if not number.isdecimal() or int(number) == robot["robot_id"]:
+            continue
+        other = json.loads(peer.read_text())
+        if (ip, port) == (other.get("robot_server_ip"), other.get("robot_server_port")):
+            raise ValueError(f"Duplicate robot server endpoint {ip}:{port} in {peer}")
+        if mouse and mouse == other.get("spacemouse_device_path"):
+            raise ValueError(f"Duplicate SpaceMouse path {mouse} in {peer}")
+        overlap = serials & camera_serials(other)
+        if overlap:
+            raise ValueError(f"Camera ownership overlaps with {peer}: {sorted(overlap)}")
+    workspace = robot_workspace(task, robot["robot_id"])
+    resolved = dict(task) | robot | workspace
+    del resolved["robot_workspaces"]
+    if not task.get("record_fps"):
+        resolved["record_camera"] = None
+    return type(task)(resolved)
 
 
 def check_cameras(profile):
@@ -59,16 +74,13 @@ def check_cameras(profile):
         raise RuntimeError(f"Robot {profile['robot_id']}: ZED cameras missing or busy: {sorted(missing)}")
 
 
-def load_task_config(config_path: Optional[str], robot_config_path=None):
+def load_task_config(config_path: str, robot_config_path=None):
     """Load task config from a FILE PATH (or a dotted module path), like config_flags.
 
     A .py path is loaded by location, not turned into a dotted module name: config file
     names carry speed factors ("hang0.5speed.py") and a dot in the stem is a package
     separator to __import__, so the dotted route cannot import them at all.
     """
-    if config_path is None:
-        return None
-
     if config_path.endswith('.py'):
         import importlib.util
         path = os.path.abspath(config_path)
@@ -88,4 +100,7 @@ def load_task_config(config_path: Optional[str], robot_config_path=None):
         except Exception as e:
             raise ImportError(f"Failed to load task config from '{config_path}': {e}")
 
-    return apply_robot_config(module.get_config(), robot_config_path)
+    task = module.get_config()
+    if robot_config_path is not None:
+        return apply_robot_config(task, robot_config_path)
+    return task

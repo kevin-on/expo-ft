@@ -42,7 +42,8 @@ config_flags.DEFINE_config_file(
 flags.DEFINE_string(
     "robot_config",
     None,
-    "Robot JSON overriding the task's server, camera, and SpaceMouse settings.",
+    "Hardware profile for the selected robot.",
+    required=True,
 )
 flags.DEFINE_bool(
     "save_right_images",
@@ -486,8 +487,7 @@ def main(_):
     if task_config.get("record_camera"):
         env_kwargs["video_dir"] = os.path.join(base_dir, "recordings")
     env_kwargs.setdefault("release_unused_cameras", False)
-    if FLAGS.robot_config:
-        check_cameras(env_kwargs)
+    check_cameras(env_kwargs)
     controller = spacemouse_policy(task_config)
     env = task_config.env(**env_kwargs)
     # Teleop collection ends episodes on success/detector/manual/bounds only, not the step budget.

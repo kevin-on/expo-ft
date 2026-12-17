@@ -28,6 +28,7 @@ python train_pi_robo.py \
     --config.pi05_asset_id="expo_ft/droid_dynamic_pick_25" \
     --project_name=expo_ft_dynamic_pick \
     --output_dir=./checkpoints/dynamic_pick \
+    --robot_id="${ROBOT_ID:-0}" \
     --client_host="$CLIENT_IP" \
     --client_port=8103 \
     --fsdp_devices=1 \

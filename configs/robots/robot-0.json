@@ -11,43 +11,6 @@
   "wrist_camera_id": "15577469_left",
   "record_camera": null,
   "spacemouse_device_path": "/dev/hidraw0",
-  "bounds": [
-    [
-      0.37569,
-      0.55683
-    ],
-    [
-      -0.20414,
-      -0.04981
-    ],
-    [
-      0.1,
-      0.45
-    ]
-  ],
-  "reset_joints": [
-    -0.20995794236660004,
-    0.08763495087623596,
-    -0.05272112786769867,
-    -2.4447317123413086,
-    0.015352600254118443,
-    2.5280442237854004,
-    -0.35601145029067993
-  ],
-  "camera_kwargs": {
-    "hand_camera": {
-      "image": true,
-      "depth": false,
-      "capture_resolution": "720p",
-      "camera_fps": 15
-    },
-    "varied_camera": {
-      "image": true,
-      "depth": false,
-      "capture_resolution": "1080p",
-      "camera_fps": 15
-    }
-  },
   "model_frame": {
     "mirror_images": {
       "side": false,

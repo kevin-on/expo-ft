@@ -3,7 +3,10 @@
 Run workstation commands from the EXPO repository root with `client/.venv`
 active. Start the [NUC launcher](multi_robot.md#robot-servers) for the selected
 arms and wait for `Ready`. The WS robot profiles
-select server ports, SpaceMouse paths, camera serials/eyes, bounds and reset joints.
+select server ports, SpaceMouse paths, camera serials/eyes and model-frame transforms.
+The task's `robot_workspaces[str(robot_id)]` supplies bounds and reset joints;
+`camera_kwargs` supplies capture parameters: pick uses 1080p side / 720p wrist
+at 15 FPS; dynamic pick uses 720p for both at 30 FPS. A robot profile is required.
 Only one process can own a camera; close rollout clients or camera viewers before
 starting collection on those cameras. Collection does not need a learner or GPU.
 
@@ -26,11 +29,13 @@ successful episodes; zero or a negative value runs until stopped. The
 
 Both supplied profiles explicitly set `record_camera: null`: all four configured
 cameras serve side/wrist observations, so there is no dedicated HQ recorder.
-This overrides the single-robot `dynamic_pick` task's recording camera while
-keeping normal side/wrist MP4 recording. To use the optional HQ recorder, set
-`record_camera` in that robot's profile to an additional camera's bare serial.
-Keep it outside `camera_serials` and distinct from every robot's observation and
-recording cameras; the HQ recorder opens it separately. A recording camera that
+Serial `29838012` is robot1's side camera. Normal side/wrist MP4 recording
+remains enabled. To use the optional HQ recorder, set `record_camera` in that
+robot's profile to an additional camera's bare serial and use a task with
+`record_fps` set (dynamic pick by default). Recording resolution, FPS and
+post-roll are task parameters. Keep the extra serial outside `camera_serials`
+and distinct from every robot's observation and recording cameras; the HQ
+recorder opens it separately. A recording camera that
 matches the same environment's side/wrist camera is rejected before hardware
 initialization.
 
@@ -63,7 +68,7 @@ wrist left and robot1 side left / wrist right. Selected right images are stored
 under `*_right`, not relabeled as left. Camera selection is recorded in HDF5
 attributes. `exterior_image_2_left` remains a schema alias, not a third camera.
 
-With a robot profile, the same capture thread as in rollouts prepares RGB images
+The same capture thread as in rollouts prepares RGB images
 for every requested eye. The same post-reset freshness checks apply. A single
 bounded worker writes paired HDF5 rows and MP4s in order. It waits for storage
 when the queue fills and aborts collection on write failure.
@@ -83,15 +88,19 @@ Start the NUC session before opening teleop.
 
 ```bash
 python -m client.teleop_spacemouse \
-  --robot-config configs/robots/robot-0.json --measure-bounds
+  --robot-config configs/robots/robot-0.json \
+  --task-config configs/task/pick.py --measure-bounds
 
 python -m client.teleop_two_robots \
   --robot0-config configs/robots/robot-0.json \
-  --robot1-config configs/robots/robot-1.json --keep-vertical --use-bounds
+  --robot1-config configs/robots/robot-1.json \
+  --task-config configs/task/pick.py --keep-vertical --use-bounds
 ```
 
-Single-robot `r` + Enter resets to the profile's joints. In two-robot teleop,
-`0` mirrors robot0's pose onto robot1, `1` mirrors robot1 onto robot0, `r` resets
+`--task-config` defaults to `configs/task/pick.py` in both teleop tools and
+camera alignment. Single-robot `r` + Enter resets to the task workspace's joints.
+In two-robot teleop, `0` mirrors robot0's pose onto robot1, `1` mirrors robot1
+onto robot0, `r` resets
 robot0, `t` resets robot1, and `q` exits. Release the SpaceMouse before resuming
 control after a reset/mirror move. `--measure-bounds` reports physical-base XYZ;
 `--use-bounds` limits two-robot teleop targets and rejects outside mirror targets,
@@ -102,7 +111,7 @@ On the workstation desktop, camera alignment opens independent side/wrist
 windows with physical-eye selection, mirror toggles and adjustable overlays:
 
 ```bash
-python scripts/align_cameras.py
+python scripts/align_cameras.py --task-config configs/task/pick.py
 python scripts/align_cameras.py --dataset-root /data/pick
 ```
 
@@ -111,9 +120,9 @@ The optional dataset root contains `robot0/success/ID/traj.hdf5` and
 with live frames. Both physical eyes must be present for dataset references;
 collect with the default stereo setting for this use. `--check-reference` with
 `--dataset-root` validates references without opening cameras. `--side-only` or
-`--wrist-only` limits opened cameras; `--fps` and `--flip` override profile
-preview defaults. The viewer reads capture settings and mirror defaults from the
-profiles, can apply configured crops to live previews, and never rewrites JSON.
+`--wrist-only` limits opened cameras; `--fps` and `--flip` override preview
+defaults. The viewer reads capture settings from the task and eye/mirror settings
+from the profiles, can apply configured crops to live previews, and never rewrites JSON.
 Esc or closing a window releases cameras. It does not connect to robot controllers.
 
 ## Convert to model coordinates

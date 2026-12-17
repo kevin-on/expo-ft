@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+import numpy as np
+
 IMAGE_KEYS = ('exterior_image_1_left', 'exterior_image_2_left', 'wrist_image_left')
 MODEL_KEYS = (*IMAGE_KEYS, 'cartesian_position', 'gripper_position')
 TASK_KEYS = ('auto_reset_steps', 'control_hz', 'action_space', 'gripper_action_space', 'language_instruction')
@@ -37,6 +39,8 @@ def camera_views(profile):
     if type(profile.get("robot_id")) is not int or profile["robot_id"] < 0:
         raise ValueError("Expected a non-negative integer robot_id")
     views = {key: profile[key] for key in ("side_camera_id", "wrist_camera_id")}
+    if profile.get("detector_image_key"):
+        views["detector_image_key"] = profile["detector_image_key"]
     serials = []
     for key, view in views.items():
         serial, _, eye = str(view).rpartition("_")
@@ -53,6 +57,8 @@ def camera_views(profile):
 
 def camera_serials(profile):
     serials = {profile[key].rsplit("_", 1)[0] for key in ("side_camera_id", "wrist_camera_id")}
+    if profile.get("detector_image_key"):
+        serials.add(profile["detector_image_key"].rsplit("_", 1)[0])
     if profile.get("record_camera"):
         record = str(profile["record_camera"]).strip().split("_", 1)[0]
         if record in serials:
@@ -62,7 +68,7 @@ def camera_serials(profile):
 
 
 def expected_camera_views(robot_ids):
-    """GPU-side views keyed by physical robot ID, including either choice for one-slot training."""
+    """GPU-side views keyed by the selected physical robot IDs."""
     expected = {}
     owned = set()
     for robot_id in robot_ids:
@@ -78,9 +84,45 @@ def expected_camera_views(robot_ids):
     return expected
 
 
+def robot_workspace(task, robot_id):
+    """Resolve physical XYZ limits and the home pose for this task and arm."""
+    if type(robot_id) is not int or robot_id < 0:
+        raise ValueError("Expected a non-negative integer robot_id")
+    workspace = task.get("robot_workspaces", {}).get(str(robot_id))
+    if workspace is None:
+        raise ValueError(f"Task config needs robot_workspaces['{robot_id}'] with bounds and reset_joints")
+    bounds = np.asarray(workspace.get("bounds"), dtype=np.float64)
+    joints = np.asarray(workspace.get("reset_joints"), dtype=np.float64)
+    if (bounds.shape != (3, 2) or not np.isfinite(bounds).all()
+            or not np.all(bounds[:, 0] < bounds[:, 1])):
+        raise ValueError(f"Robot {robot_id} bounds must contain three finite [min, max] pairs with min < max")
+    if joints.shape != (7,) or not np.isfinite(joints).all():
+        raise ValueError(f"Robot {robot_id} reset_joints must contain seven finite joint angles in radians")
+    result = dict(bounds=bounds, reset_joints=joints)
+    if "pre_reset_joints" in workspace:
+        result["pre_reset_joints"] = workspace["pre_reset_joints"]
+    return result
+
+
+def rollout_settings(task):
+    """Serialize the resolved task for the preflight exchange."""
+    return dict(task_settings(task), bounds=task["bounds"].tolist(),
+                reset_joints=task["reset_joints"].tolist(), pre_reset_joints=task.get("pre_reset_joints"),
+                camera_kwargs=task["camera_kwargs"].to_dict(), record_fps=task["record_fps"],
+                record_resolution=list(task.get("record_resolution") or ()))
+
+
+def environment_request(task, robot_id, views, *, env_usage, video_dir, episode_offset=0):
+    resolved = dict(task) | robot_workspace(task, robot_id)
+    return dict(env_usage=env_usage, expected_robot_id=robot_id, expected_camera_views=views,
+                expected_task_settings=rollout_settings(resolved),
+                video_dir=str(video_dir), episode_offset=episode_offset)
+
+
 def validate_task(task, expected):
-    if expected is None or set(expected) != set(TASK_KEYS):
-        raise ValueError(f'expected_task_settings must contain exactly {TASK_KEYS}')
-    for key in TASK_KEYS:
-        if task[key] != expected[key]:
-            raise ValueError(f'Task mismatch for {key}: expected {expected[key]!r}, got {task[key]!r}')
+    actual = rollout_settings(task)
+    if expected is None or set(expected) != set(actual):
+        raise ValueError(f'expected_task_settings must contain exactly {tuple(actual)}')
+    for key, value in actual.items():
+        if value != expected[key]:
+            raise ValueError(f'Task mismatch for {key}: expected {expected[key]!r}, got {value!r}')
