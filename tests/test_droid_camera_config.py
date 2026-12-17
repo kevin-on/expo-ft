@@ -45,7 +45,7 @@ def cameras(monkeypatch, droid_source):
     module("droid.misc.parameters", hand_camera_id="15577469", nuc_ip="unused")
     module("droid.misc.time", time_ms=lambda: 123)
     module("droid.misc.transformations", change_pose_frame=lambda pose, _: pose)
-    module("droid.misc.server_interface", ServerInterface=lambda **_: None)
+    module("droid.misc.server_interface", ServerInterface=lambda ip_address, port: None)
     module("droid.calibration.calibration_utils", load_calibration_info=lambda: {})
     module("droid.camera_utils.info", camera_type_dict={}, get_camera_type=lambda _: "varied_camera")
     module("gym", Env=object)
@@ -130,7 +130,7 @@ def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(came
         return process(image, **kwargs)
 
     monkeypatch.setattr(module, "process_image_for_obs", prepare)
-    env = module.DroidEnv(**profile, image_size=(4, 6), read_all_camera_eyes=both_eyes, launch_controller=False)
+    env = module.DroidEnv(**profile, image_size=(4, 6), read_all_camera_eyes=both_eyes)
     env.get_state = lambda: (dict(cartesian_position=np.zeros(6), gripper_position=0.), {})
     try:
         observations = env.get_raw_observation()

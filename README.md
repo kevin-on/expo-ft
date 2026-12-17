@@ -147,8 +147,9 @@ Configure hardware before running the client. Multi-robot-v2 uses robot profiles
 
 **NUC**
 
-- `droid/misc/parameters.py`: `sudo_password` for controller launch and `robot_serial_number` for collection metadata.
-- Use the companion DROID server with its pinned Polymetis fork. Supply `--control-config config/control/experiment.json` for EXPO. `--robot-type` selects the IK model and hardware YAML (`panda` by default, or `fr3`). For shared robot profiles see [robot servers](docs/multi_robot.md#robot-servers).
+Use the companion DROID checkout with its pinned Polymetis fork. Configure the
+hardware in DROID's `scripts/local/nuc.json`. Follow the [robot server guide](docs/multi_robot.md#robot-servers)
+to match the RPC endpoints and start the controllers with the EXPO control settings.
 
 ### Training Setup
 
@@ -251,13 +252,8 @@ The provided pick script runs about 4000 steps, which was sufficient for all tas
 
 After pretraining, finetune the policy with `EXPOLearner`. The server and client communicate over WebSocket: the client (rollout server) runs the environment, the server (learner) runs the RL training loop.
 
-**Start the DROID server on the NUC**:
-
-```bash
-# On the NUC, from the DROID install root (for example client/droid
-# in this checkout, or the NUC's standalone DROID checkout).
-python scripts/server/run_server.py --control-config config/control/experiment.json
-```
+Start the [NUC controllers and RPC server](docs/multi_robot.md#robot-servers)
+for the selected arm and wait for `Ready`.
 
 **Start the client** (on the robot machine):
 
@@ -370,13 +366,8 @@ Online, the prefix length is *not* drawn at random: it is the deployed `--delay`
 
 After RTC-SFT, finetune online with `RealTimeEXPOFTLearner`. The server and client communicate over WebSocket: the client (rollout server) runs the environment, the server (learner) runs the RL training loop.
 
-**Start the DROID server on the NUC**:
-
-```bash
-# On the NUC, from the DROID install root (for example client/droid
-# in this checkout, or the NUC's standalone DROID checkout).
-python scripts/server/run_server.py --control-config config/control/experiment.json
-```
+Start the [NUC controllers and RPC server](docs/multi_robot.md#robot-servers)
+for the selected arm and wait for `Ready`.
 
 **Start the client** (on the robot machine):
 

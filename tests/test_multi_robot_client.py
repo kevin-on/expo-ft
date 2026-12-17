@@ -214,7 +214,6 @@ def test_no_intervention_needs_no_mouse(workstation, monkeypatch, usage, enabled
     monkeypatch.setattr(run_client, "_spacemouse", lambda _: pytest.fail("unexpected mouse access"))
     with serve_workstation(dict(workstation, env_usage=usage)) as env:
         env.reset()
-        assert FakeEnv.instances[0].kwargs["launch_controller"] is False
         assert env.step(np.zeros(7))[1] == "policy"
 
 
@@ -465,13 +464,13 @@ def test_profile_loaded_once_and_workstation_does_not_redial(workstation, monkey
                            recover=False, lazy=True, timeout=2)
     port = env.client._server.socket.getsockname()[1]
     thread = threading.Thread(target=lambda: asyncio.run(run_client._run_client(
-        '127.0.0.1', port, 'task.py', 30, 'robot.json', launch_controllers=True)), daemon=True)
+        '127.0.0.1', port, 'task.py', 30, 'robot.json')), daemon=True)
     thread.start()
     try:
         env.reset()
         env.reset()
         assert loads == [('task.py', 'robot.json')]
-        assert FakeEnv.instances[0].kwargs['launch_controller'] is True
+        assert 'launch_controller' not in FakeEnv.instances[0].kwargs
         assert 'robot_profile=robot.json task=task.py' in caplog.text
         assert 'mirror_robot_coordinates' in caplog.text
         assert 'control_hz' in caplog.text

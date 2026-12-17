@@ -68,7 +68,6 @@ def test_profiles_read_once_and_cli_overrides(teleop):
         assert config.server_port == profile['robot_server_port']
         assert config.device_path == profile['spacemouse_device_path']
         np.testing.assert_array_equal(config.bounds, profile['bounds'])
-        assert not config.launch_controllers
     overridden = single.parse_args(['--robot-config', str(paths[1]), '--device-number', '1', '--server-port', '4249'])
     assert overridden.device_path is None and overridden.device_model is None
     assert overridden.device_number == 1 and overridden.server_port == 4249

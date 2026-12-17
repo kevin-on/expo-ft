@@ -44,8 +44,6 @@ flags.DEFINE_string(
     None,
     "Robot JSON overriding the task's server, camera, and SpaceMouse settings.",
 )
-flags.DEFINE_bool("launch_controllers", False, "With a robot profile, start controllers on a standalone DROID server.")
-flags.DEFINE_alias("launch-controllers", "launch_controllers")
 flags.DEFINE_bool(
     "save_right_images",
     True,
@@ -489,7 +487,6 @@ def main(_):
         env_kwargs["video_dir"] = os.path.join(base_dir, "recordings")
     env_kwargs.setdefault("release_unused_cameras", False)
     if FLAGS.robot_config:
-        env_kwargs["launch_controller"] = FLAGS.launch_controllers
         check_cameras(env_kwargs)
     controller = spacemouse_policy(task_config)
     env = task_config.env(**env_kwargs)

@@ -2,7 +2,7 @@
 
 Run workstation commands from the EXPO repository root with `client/.venv`
 active. Start the [NUC launcher](multi_robot.md#robot-servers) for the selected
-arms and wait for `Ready`. The same robot JSONs
+arms and wait for `Ready`. The WS robot profiles
 select server ports, SpaceMouse paths, camera serials/eyes, bounds and reset joints.
 Only one process can own a camera; close rollout clients or camera viewers before
 starting collection on those cameras. Collection does not need a learner or GPU.
@@ -12,7 +12,6 @@ starting collection on those cameras. Collection does not need a learner or GPU.
 Use one terminal per robot. Each collector checks its cameras and opens
 its SpaceMouse before attaching to the running controllers. Check the
 [device assignments](multi_robot.md#device-checks) after a USB change.
-Use `--launch-controllers` only for WS-triggered startup on a standalone server.
 
 ```bash
 ROBOT_ID=0 NUM_EPISODES=15 bash scripts/pick/collect_data.sh --keep-vertical
@@ -80,7 +79,7 @@ empty `images/` directory.
 
 Teleop uses no cameras and performs no initial joint reset. `--keep-vertical`
 starts active orientation correction immediately, even without mouse input.
-It attaches to running controllers unless `--launch-controllers` is specified:
+Start the NUC session before opening teleop.
 
 ```bash
 python -m client.teleop_spacemouse \

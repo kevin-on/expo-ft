@@ -39,8 +39,6 @@ class Args:
     """
 
     robot_config: Optional[str] = None
-    launch_controllers: bool = False
-    """Start controllers on a standalone DROID server instead of attaching with a robot profile."""
     host: str = "localhost"
     port: int = 8102
     config_task_path: str = "configs/task/pick.py"
@@ -329,7 +327,6 @@ async def _run_client(
     config_task_path: Optional[str],
     step_timing_threshold_ms: float,
     robot_config: Optional[str] = None,
-    launch_controllers: bool = False,
 ):
     """Dial the learner/eval host (which listens) and serve operations over that
     connection. Legacy mode redials on disconnect; robot-profile mode exits after
@@ -340,7 +337,6 @@ async def _run_client(
     logger = logging.getLogger(__name__)
     if robot_config:
         _task_config = load_task_config(config_task_path, robot_config)
-        _task_config.launch_controller = launch_controllers
         frame = ModelFrame(_task_config.get("model_frame"), require_explicit=True)
         if frame.mirror_robot_coordinates and _task_config.action_space != "cartesian_velocity":
             raise ValueError("Mirrored robots require cartesian_velocity actions")
@@ -391,7 +387,6 @@ async def main_async(args: Args) -> None:
         args.config_task_path,
         args.step_timing_threshold_ms,
         args.robot_config,
-        args.launch_controllers,
     )
 
 def main(args: Args) -> None:

@@ -2,10 +2,6 @@
   "robot_id": 1,
   "robot_server_ip": "172.16.0.1",
   "robot_server_port": 4243,
-  "robot_ip": "172.16.0.3",
-  "robot_port": 50051,
-  "gripper_port": 50052,
-  "gripper_device": "/dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DA6UJXZ9-if00-port0",
   "camera_serials": [
     "29838012",
     "12841040"

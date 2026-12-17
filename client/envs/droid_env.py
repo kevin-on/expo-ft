@@ -50,7 +50,7 @@ class DroidEnv(RobotEnv):
             raise ValueError("reset_joint_tolerance_rad must be finite and positive")
         self._home_result = {"state": "ready"}
         robot_kwargs = {key: kwargs[key] for key in (
-            "robot_server_ip", "robot_server_port", "launch_controller",
+            "robot_server_ip", "robot_server_port",
             "camera_serials", "wrist_camera_serial",
         ) if key in kwargs}
         # Preserve the original camera defaults when no robot profile is supplied.

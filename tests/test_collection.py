@@ -319,8 +319,7 @@ def test_vertical_feedback_limits_rotation_and_preserves_translation_gripper(cur
 
 
 @pytest.mark.parametrize("stereo", [False, True])
-@pytest.mark.parametrize("launch", [False, True])
-def test_main_applies_profile_devices_and_preserves_camera_options(collect, monkeypatch, tmp_path, stereo, launch):
+def test_main_applies_profile_devices_and_preserves_camera_options(collect, monkeypatch, tmp_path, stereo):
     env, controller = hardware()
     factory = Mock(return_value=env)
     task = ConfigDict(dict(env=factory, bounds=np.zeros((3, 2)),
@@ -345,14 +344,13 @@ def test_main_applies_profile_devices_and_preserves_camera_options(collect, monk
     monkeypatch.setattr(collect, "FLAGS", SimpleNamespace(
         video_encoder_threads=2, video_save_width=320, video_save_height=180,
         task_config=task, robot_config=str(profile), save_root=str(tmp_path),
-        launch_controllers=launch,
         save_right_images=stereo, num_episodes=1, test_detector=False, keep_vertical=True,
     ))
     collect.main(None)
     kwargs = factory.call_args.kwargs
     assert kwargs["robot_server_ip"] == "172.16.0.1"
     assert kwargs["robot_server_port"] == 4243
-    assert kwargs["launch_controller"] is launch
+    assert "launch_controller" not in kwargs
     assert kwargs["read_all_camera_eyes"] is stereo
     assert kwargs["video_dir"] == str(tmp_path / "recordings")
     assert kwargs["release_unused_cameras"] is False

@@ -4,7 +4,7 @@
 r: robot0 joint reset; t: robot1 joint reset; q/Ctrl+C: exit and attempt hold.
 No cameras or automatic initial reset. --use-bounds limits teleop XYZ targets
 using each JSON's bounds; joint resets and motion trajectories are not constrained.
-Controllers are reused unless --launch-controllers is explicitly passed.
+Controllers must already be running.
 --keep-vertical actively aligns tool +Z with base -Z, including at startup.
 """
 import argparse
@@ -350,8 +350,6 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--robot0-config', required=True)
     parser.add_argument('--robot1-config', required=True)
-    parser.add_argument('--launch-controllers', action='store_true',
-                        help="Start/restart both configured robots' arm and gripper controllers.")
     parser.add_argument('--keep-vertical', action='store_true',
                         help='Actively keep tool +Z toward base -Z; ignore mouse rotation. '
                              'Starts correcting immediately; reset is an exception, then alignment resumes.')
@@ -365,7 +363,7 @@ def parse_args(argv=None):
     try:
         configs = [single.resolve_config(
             robot_config=path, max_lin_vel=args.max_lin_vel, max_rot_vel=args.max_rot_vel,
-            deadzone=args.deadzone, launch_controllers=args.launch_controllers,
+            deadzone=args.deadzone,
             keep_vertical=args.keep_vertical, use_bounds=args.use_bounds)
             for path in (args.robot0_config, args.robot1_config)]
     except ValueError as exc:
@@ -388,8 +386,7 @@ def run(configs):
             raise ValueError('Both configs resolved to the same SpaceMouse')
         robots = []
         for i, (config, device) in enumerate(zip(configs, devices)):
-            command = single.ServerInterface(ip_address=config.nuc_ip, port=config.server_port,
-                                             launch=config.launch_controllers)
+            command = single.ServerInterface(ip_address=config.nuc_ip, port=config.server_port)
             cleanup.callback(command.server.close)
             # NUC may serialize state reads behind a blocking trajectory. Keep the
             # UI responsive and mark old state STALE, rather than aborting a reset.

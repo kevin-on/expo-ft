@@ -17,9 +17,9 @@ refreshed; parameter dtypes and compute precision are unchanged.
 
 ## Responsibility and data flow
 
-- WS and NUC read the same `configs/robots/robot-N.json`. The NUC uses the RPC
-  port, arm IP and port, and gripper device and port. WS uses the RPC address,
+- GPU and WS share `configs/robots/robot-N.json` for the RPC endpoint,
   cameras, bounds, reset joints, SpaceMouse and coordinate transforms.
+  The NUC has its own hardware settings in DROID's `scripts/local/nuc.json`.
 - Each rollout worker owns one environment, action plan and episode. It returns
   complete transitions with the **executed** action and its subsequent outcome.
   Human takeover discards that robot's plan. When control returns to the
@@ -43,7 +43,7 @@ normalization must use the same convention; this trainer does not convert them.
 
 Use `kevin-on/droid` and `kevin-on/openpi`, both on `multi-robot-v2`.
 The DROID branch starts at `pd-perry/droid` main `04b7551`. Its camera
-buffer, per-robot routing and NUC launcher are required. Install the ZED SDK
+buffer and per-robot routing are required. Install the ZED SDK
 and [configure HID access](../README.md#setup) first. From the EXPO root,
 link the sibling checkouts if the paths are absent.
 
@@ -101,8 +101,13 @@ incomplete round. Demonstration collection keeps its ordinary reset.
 
 ### Robot servers
 
-Keep the same `configs/robots/robot-N.json` on the GPU, WS and NUC. Verify
-the arm IP, ports, gripper device, bounds and reset joints before use.
+Use matching DROID versions on the NUC and WS. The NUC needs only the
+DROID checkout. In `scripts/local/nuc.json`, verify each arm IP, gripper
+device, controller port and CPU assignment. Match each `robot_id` and
+`zerorpc_port` to the corresponding EXPO profile's `robot_id` and
+`robot_server_port` (R0 4242, R1 4243). Set `robot_server_ip` to the NUC
+address. RPC does not check the physical arm's identity.
+
 The NUC uses the DROID branch above with Polymetis from
 [kevin-on/fairo `multi-robot` at `7258138`](https://github.com/kevin-on/fairo/tree/7258138e2460dae53d5a5ae204b4aa63f9d16f54/polymetis).
 After building Polymetis, check both the Python import and native binaries
@@ -117,27 +122,24 @@ sha256sum "$build/run_server" "$build/franka_panda_client"
 ldd "$build/run_server" | grep libtorch_server_ops
 ```
 
-For one or both arms, run **one** launcher on the eight-CPU NUC. It changes
-host CPU and IRQ assignments for the session. Review the companion DROID
-`docs/software-setup/host-installation.md` prerequisites first. Pass only the
-selected JSON for one arm. Adjust the EXPO path for your checkout.
+From the DROID root, run **one** launcher for the selected arms. It
+changes host CPU and IRQ assignments for the session. Review DROID's
+`docs/software-setup/host-installation.md` first.
 
 ```bash
-robots=../expo-ft/configs/robots
-scripts/server/launch.sh --robot-type panda --control-config config/control/experiment.json \
-  --robot-config "$robots/robot-0.json" "$robots/robot-1.json"
+scripts/local/launch.sh --config scripts/local/nuc.json \
+  --control-config config/control/experiment.json
 ```
 
-Wait for `Ready`. The launcher owns the controllers until Ctrl+C and keeps
-them running across WS reconnects. It prompts for sudo or uses
-`DROID_SUDO_PASSWORD`. The robot type selects `config/panda` or `config/fr3`.
-The EXPO control profile uses 15 Hz IK, a 4 s maximum move, gripper speed
-0.05 and force 0.1. The task sets rollout Hz.
+This starts all configured arms. Append `--robot-ids 1` for R1 alone.
+Wait for `Ready`. Teleop, collection, training and eval all connect to
+running servers. WS reconnects leave the controllers running. Ctrl+C on
+the NUC stops the session and restores CPU and IRQ settings.
 
-Profile-based teleop, collection, training and eval attach by default.
-Use `--launch-controllers` only with a standalone DROID server when the WS
-should start or restart controllers. Original collection and rollout commands
-without a robot profile keep their existing controller startup behavior.
+The launcher prompts for sudo or uses `DROID_SUDO_PASSWORD`. Each robot's
+type selects `config/panda` or `config/fr3`. The EXPO control profile uses
+15 Hz IK, a 4 s maximum move, gripper speed 0.05 and force 0.1. The task
+sets rollout Hz.
 
 From two terminals on the WS, using the client environment:
 

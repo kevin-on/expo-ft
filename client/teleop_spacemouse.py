@@ -33,9 +33,6 @@ def parse_args(argv=None):
                         help="Normalized rotation scale, not rad/s (default: 0.1).")
     parser.add_argument("--deadzone", type=float, default=0.05,
                         help="Ignore small axis inputs (default: 0.05).")
-    parser.add_argument("--launch-controllers", action="store_true",
-                        help="Explicitly start/restart this server's arm and gripper "
-                             "controllers; normally reuse the running controllers.")
     parser.add_argument("--measure-bounds", action="store_true",
                         help="Display live robot-base XYZ in meters (same coordinates as config.bounds).")
     args = parser.parse_args(argv)
@@ -47,13 +44,13 @@ def parse_args(argv=None):
 
 def resolve_config(robot_config=None, nuc_ip=None, server_port=None,
                    device_number=None, device_path=None, max_lin_vel=.5,
-                   max_rot_vel=.1, deadzone=.05, launch_controllers=False,
+                   max_rot_vel=.1, deadzone=.05,
                    measure_bounds=False, keep_vertical=False, use_bounds=False):
     """Resolve CLI overrides and one robot JSON read for either teleop entrypoint."""
     args = argparse.Namespace(
         robot_config=robot_config, nuc_ip=nuc_ip, server_port=server_port,
         device_number=device_number, device_path=device_path, max_lin_vel=max_lin_vel,
-        max_rot_vel=max_rot_vel, deadzone=deadzone, launch_controllers=launch_controllers,
+        max_rot_vel=max_rot_vel, deadzone=deadzone,
         measure_bounds=measure_bounds, keep_vertical=keep_vertical)
     config = {}
     if args.robot_config:
@@ -230,21 +227,14 @@ def run(args):
         device = open_spacemouse(args.device_number, args.device_path, args.device_model)
         cleanup.callback(device.close)
         print(f"SpaceMouse: {device.device.path} -> DROID {args.nuc_ip}:{args.server_port}", flush=True)
-        if args.launch_controllers:
-            print("Starting this NUC server's arm/gripper controllers...", flush=True)
-        else:
-            print("Attaching to running arm/gripper controllers...", flush=True)
+        print("Attaching to running arm/gripper controllers...", flush=True)
         try:
-            # In the fork, launch=False already attaches the robot interfaces.
-            # launch=True must start controllers BEFORE attempting that attachment.
-            robot = ServerInterface(ip_address=args.nuc_ip, port=args.server_port,
-                                    launch=args.launch_controllers)
+            robot = ServerInterface(ip_address=args.nuc_ip, port=args.server_port)
             cleanup.callback(robot.server.close)
             state, _ = robot.get_robot_state()
         except Exception as exc:
             raise RuntimeError(
                 "Cannot read robot state. Check the NUC server/controllers. "
-                "Use --launch-controllers only if you intend to start/restart them. "
                 f"Server error: {exc}"
             ) from exc
         print("Current joints:", np.round(state["joint_positions"], 4), flush=True)
