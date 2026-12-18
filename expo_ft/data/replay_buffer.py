@@ -1,4 +1,3 @@
-import collections
 import logging
 import os
 import pickle as std_pickle
@@ -97,6 +96,17 @@ def create_replay_buffer(pi05, data_config, example_action, capacity, task_descr
     )
     buf.seed(seed)
     return buf
+
+
+def create_streaming_replay(dataset, offline_ratio, use_dagger_hil_sampling, **buffer_args):
+    """Seed the single-arm training buffers before the first update or restore."""
+    online = create_replay_buffer(**buffer_args)
+    offline = create_replay_buffer(**buffer_args)
+    if offline_ratio == 0 or use_dagger_hil_sampling:
+        online.insert_dataset(dataset)
+    if offline_ratio > 0:
+        offline.insert_dataset(dataset)
+    return online, offline
 
 
 class PiReplayBuffer(Dataset):
@@ -380,36 +390,6 @@ class PiReplayBuffer(Dataset):
                 _transforms.compose(self._data_config.model_transforms.inputs))
     
 
-    def _clear_batch(self, batch):
-        """Recursively clear a batch dictionary to free memory."""
-        if isinstance(batch, dict):
-            for v in batch.values():
-                if isinstance(v, dict):
-                    self._clear_batch(v)
-            batch.clear()
-
-    def apply_data_sharding(self, batch, data_sharding):
-        """Apply data sharding to a batch.
-        
-        Uses jax.make_array_from_process_local_data for multi-device sharding,
-        matching OpenPI's pattern. For single-device (data_sharding=None), uses
-        default device_put.
-        """
-        if data_sharding is None:
-            # Match DataLoader default behavior: create NamedSharding for JAX
-            default_sharding = jax.sharding.NamedSharding(
-                jax.sharding.Mesh(jax.devices(), ("B",)),
-                jax.sharding.PartitionSpec("B"),
-            )
-            sharded_batch = jax.tree.map(lambda x: jax.make_array_from_process_local_data(default_sharding, x), batch)
-        else:
-            sharded_batch = jax.tree.map(lambda x: jax.make_array_from_process_local_data(data_sharding, x), batch)
-        
-        # Clear the original CPU batch to free memory immediately
-        self._clear_batch(batch)
-        
-        return sharded_batch
-
     def _find_episode_boundaries_from_dones(self, dones: np.ndarray, dataset_len: int) -> tuple[list, list]:
         episode_starts = [0]
         episode_ends = []
@@ -492,7 +472,7 @@ class PiReplayBuffer(Dataset):
         self.rng = rng
         return indices
 
-    def sample_jax(self, batch_size: int, keys=None, data_sharding=None,
+    def sample_jax(self, batch_size: int, keys=None,
                    hil_only: bool = False, success_only: bool = False, out=None):
         """Sample JAX arrays or write into a slice of a shared host batch."""
         indices = self._sample_indices(batch_size, hil_only, success_only)
@@ -599,7 +579,7 @@ class PiReplayBuffer(Dataset):
 
         return jax_dataset_dict
 
-    def _convert_to_openpi_format(self, batch):
+    def convert_to_openpi_format(self, batch):
         openpi_batch = batch.copy()
         cams = self._gather_camera_keys
         prefixes = ["", "next_", "next_delayed_"]
@@ -617,37 +597,10 @@ class PiReplayBuffer(Dataset):
                 openpi_batch[f"{img_key}_mask"][cam] = openpi_batch.pop(f"{prefix}{st}_mask")
         return openpi_batch
 
-    def get_iterator(
-        self, queue_size: int = 3, sample_args: dict = {}, data_sharding=None
-    ):
-        """Get iterator over batches from replay buffer with transforms.
-        
-        Uses prefetching for efficient data loading. See:
-        https://flax.readthedocs.io/en/latest/_modules/flax/jax_utils.html#prefetch_to_device
-        
-        Args:
-            queue_size: Number of batches to prefetch (default 3).
-            sample_args: Arguments passed to sample_jax() method.
-            data_sharding: Optional data sharding specification.
-            
-        Yields:
-            OpenPI-format batch dict (after transforms and n-step packing).
-        """
-        queue = collections.deque()
-
-        def enqueue(n):
-            for _ in range(n):
-                sample_kwargs = dict(sample_args)
-                if 'data_sharding' not in sample_kwargs:
-                    sample_kwargs['data_sharding'] = data_sharding
-                batch = self.sample_jax(**sample_kwargs)
-                openpi_batch = self._convert_to_openpi_format(batch)
-                queue.append(openpi_batch)
-
-        enqueue(queue_size)
-        while queue:
-            yield queue.popleft()
-            enqueue(1)
+    def sample(self, batch_size, **kwargs):
+        """Sample a learner batch, or None when there are no successful starts."""
+        batch = self.sample_jax(batch_size, **kwargs)
+        return self.convert_to_openpi_format(batch) if batch is not None else None
 
 
 def save_replay_buffer_transition(

@@ -341,7 +341,7 @@ def main(_):
             raise ValueError("Replay must hold more than one complete robot episode")
         buffers, offline = initialize_replay(args, paths, camera_keys, pi05, actor.data_config)
         batches = BatchProcessor(buffers, offline, data_sharding, args.batch_size, args.utd_ratio,
-                                 args.offline_ratio, args.config.get("actor_success_only", False), False)
+                                 args.offline_ratio, args.config.get("actor_success_only", False), round_based=True)
         example_buffer = buffers[0] if offline is None else offline
         example = {_critic_key_to_storage(key): example_buffer.dataset_dict[_critic_key_to_storage(key)][0][np.newaxis]
                    for key in camera_keys}

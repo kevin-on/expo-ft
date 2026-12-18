@@ -159,10 +159,11 @@ class EpisodeSink:
     episode end, so the control loop never blocks on Orbax or NFS.
     """
 
-    def __init__(self, batch_processor, buffer_lock, checkpoint_manager, checkpoint_dir_path,
+    def __init__(self, replay_buffer, buffer_lock, checkpoint_manager, checkpoint_dir_path,
                  save_checkpoint_fn, *, save_buffer, checkpoint_model, checkpoint_interval,
                  start_step):
-        self.batch_processor = batch_processor
+        self.replay_buffer = replay_buffer
+        self._episode_start = replay_buffer._insert_index
         self.buffer_lock = buffer_lock
         self.checkpoint_manager = checkpoint_manager
         self.checkpoint_dir_path = checkpoint_dir_path
@@ -185,14 +186,19 @@ class EpisodeSink:
     def record_log(self, step, metrics):
         self._logs.append((step, metrics))
 
-    def flush_transitions(self):
-        """Insert queued transitions into the replay buffer (call before any update)."""
+    def flush_transitions(self, *, episode_success=None):
+        """Commit labeled rows before an update. At episode end, include any earlier flushes."""
         # Keep the newest transition queued until it is terminal: the next step may still relabel it.
         held = self._transitions[-1:] if self._transitions and not self._transitions[-1][1].get("dones") else []
         ready = self._transitions[:len(self._transitions) - len(held)]
         with self.buffer_lock:
             for _, transition in ready:
-                self.batch_processor.insert_transition(transition)
+                self.replay_buffer.insert(transition)
+            if episode_success is not None:
+                end = self.replay_buffer._insert_index
+                if episode_success:
+                    self.replay_buffer.mark_episode_success(self._episode_start, end)
+                self._episode_start = end
         if self.save_buffer:
             self._disk_saves.extend(ready)
         self._transitions = held

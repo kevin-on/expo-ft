@@ -1032,7 +1032,7 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
            restore_checkpoint=None, save_checkpoint=None)
     module("expo_ft.agents.vla.pi05", build_pi05=lambda *a: (
         SimpleNamespace(data_config=None), None, None, {}, {"action_horizon": 2}))
-    module("expo_ft.data.batch_processor", BatchProcessor=lambda *a: batches)
+    module("expo_ft.data.batch_processor", BatchProcessor=lambda *a, round_based: batches)
     module("expo_ft.data.replay_buffer", create_replay_buffer=make_buffer, _critic_key_to_storage=lambda key: key)
     module("expo_ft.env.droid_utils", process_droid_dataset=lambda *a, **k: [dict(actions=np.zeros(2))])
     def connect(*, port, env_creation_request, **kwargs):

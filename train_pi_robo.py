@@ -19,7 +19,7 @@ import etils.epath as epath
 import wandb
 from expo_ft.agents import initialize_checkpoint_dir
 from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
-from expo_ft.data.replay_buffer import create_replay_buffer, _critic_key_to_storage
+from expo_ft.data.replay_buffer import _critic_key_to_storage, create_streaming_replay, restore_replay_buffer
 from expo_ft.data.batch_processor import BatchProcessor
 from expo_ft.env.contract import environment_request, expected_camera_views
 from expo_ft.env.env_client import EnvClientWrapper
@@ -160,7 +160,8 @@ def main(_):
     )
 
     critic_camera_keys = tuple(getattr(FLAGS.config_task, "critic_camera_keys", CRITIC_CAMERA_KEYS))
-    rb_args = dict(
+    replay_buffer, offline_replay_buffer = create_streaming_replay(
+        dataset, FLAGS.offline_ratio, use_dagger_hil_sampling,
         pi05=pi05,
         data_config=actor.data_config,
         example_action=example_action,
@@ -171,12 +172,10 @@ def main(_):
         delay=FLAGS.delay,
         critic_camera_keys=critic_camera_keys,
     )
-    replay_buffer = create_replay_buffer(**rb_args)
-    offline_replay_buffer = create_replay_buffer(**rb_args)
 
     actor_success_only = getattr(FLAGS.config, "actor_success_only", False)
     batch_processor = BatchProcessor(
-        replay_buffer=replay_buffer,
+        replay_buffers=[replay_buffer],
         offline_replay_buffer=offline_replay_buffer,
         data_sharding=data_sharding,
         batch_size=FLAGS.batch_size,
@@ -184,7 +183,7 @@ def main(_):
         offline_ratio=FLAGS.offline_ratio,
         actor_success_only=actor_success_only,
         use_dagger_hil_sampling=use_dagger_hil_sampling,
-        dataset=dataset,
+        round_based=False,
     )
 
     critic_example = {
@@ -231,7 +230,8 @@ def main(_):
         if latest_step is not None:
             start_step = latest_step
             logging.info("Resuming from step %d", start_step)
-        batch_processor.restore(checkpoint_dir_path, up_to_step=latest_step)
+        restore_replay_buffer(checkpoint_dir_path, replay_buffer, up_to_step=latest_step)
+        replay_buffer.restore_success_marks()
 
     # The env is created only now: EnvClientWrapper blocks until the rollout client
     # dials in, and the agent build above is the slow part.
@@ -254,7 +254,6 @@ def main(_):
     # Guards the replay buffer: the prefetch thread samples while the loop inserts.
     buffer_lock = threading.Lock()
 
-    batch_processor.on_episode_start()
     timer = Timer()
     # Runs main-actor inference in the background while the robot executes the last `delay` actions.
     sampler = AsyncChunkSampler(
@@ -263,7 +262,7 @@ def main(_):
     )
     # Buffer inserts, NFS buffer saves, wandb logs and checkpoints queue here and flush at episode end.
     sink = EpisodeSink(
-        batch_processor, buffer_lock, checkpoint_manager, checkpoint_dir_path, save_checkpoint,
+        replay_buffer, buffer_lock, checkpoint_manager, checkpoint_dir_path, save_checkpoint,
         save_buffer=FLAGS.checkpoint_buffer, checkpoint_model=FLAGS.checkpoint_model,
         checkpoint_interval=FLAGS.checkpoint_interval, start_step=start_step,
     )
@@ -396,9 +395,7 @@ def main(_):
         if done:
             # Reset starts now; the updates below run while the robot homes.
             pending_reset = reset_executor.submit(env.reset)
-            sink.flush_transitions()
-            with buffer_lock:
-                batch_processor.on_episode_done(success)
+            sink.flush_transitions(episode_success=success)
             last_control_start = None
             sampler.on_episode_end()
 
@@ -414,8 +411,6 @@ def main(_):
 
             training_log.on_episode_done(episode_log, success, step_metrics)
             episode_log.reset()
-            with buffer_lock:
-                batch_processor.on_episode_start()
 
             # Drain queued inserts, NFS saves and logs; interval checkpoint if due.
             sink.flush_episode(i, agent)

@@ -131,10 +131,11 @@ def main(_):
         replan_steps=FLAGS.replan_steps,
         seed=FLAGS.seed,
     )
+    replay_buffer.insert_dataset(dataset)
     # DAgger-style HIL sampling draws the actor batch from the demo chunks, so no
     # offline buffer or success-only actor batch is involved.
     batch_processor = BatchProcessor(
-        replay_buffer=replay_buffer,
+        replay_buffers=[replay_buffer],
         offline_replay_buffer=None,
         data_sharding=data_sharding,
         batch_size=FLAGS.batch_size,
@@ -142,7 +143,7 @@ def main(_):
         offline_ratio=0.0,
         actor_success_only=False,
         use_dagger_hil_sampling=True,
-        dataset=dataset,
+        round_based=False,
     )
 
     agent_example_observation, agent_example_state, agent_example_action = replay_buffer.convert_to_critic_format({

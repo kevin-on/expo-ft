@@ -1,151 +1,113 @@
-"""BatchProcessor: fetches and mixes training batches from replay buffers."""
+"""Sample and mix critic and actor batches from initialized replay buffers."""
+from collections import deque
+
 import jax
 import numpy as np
 
-from expo_ft.agents import restore_replay_buffer
 from expo_ft.data.replay_buffer import PiReplayBuffer
 from expo_ft.utils.train_utils import clear_batch, combine_batches
 
 
-class BatchProcessor:
-    """Builds critic and optional actor batches for one gradient update.
+def _batches(sample, batch_size, queue_size, **kwargs):
+    """A queue of one draws on demand, with no pending samples across updates."""
+    queue = deque()
+    while True:
+        while len(queue) < queue_size:
+            queue.append(sample(batch_size, **kwargs))
+        yield queue.popleft()
 
-    Modes:
-    - online only (offline_ratio=0): all samples from the online replay buffer
-    - mixed (0 < offline_ratio < 1): shuffled online + offline critic batches
-    - RTCLearner (use_dagger_hil_sampling): critic batch from replay; actor from HIL chunks
-    """
+
+class BatchProcessor:
     def __init__(
         self,
-        replay_buffer: PiReplayBuffer | list[PiReplayBuffer],
+        replay_buffers: list[PiReplayBuffer],
         offline_replay_buffer: PiReplayBuffer | None,
         data_sharding,
         batch_size: int,
         utd_ratio: int,
         offline_ratio: float,
         actor_success_only: bool,
-        use_dagger_hil_sampling: bool,  # True for RTCLearner: actor batch from HIL chunks only
-        dataset=None,
+        *,
+        round_based: bool,
+        use_dagger_hil_sampling: bool = False,
     ):
-        # The round driver seeds each robot before constructing the processor.
-        self.replay_buffers = replay_buffer if isinstance(replay_buffer, list) else None
-        if self.replay_buffers is not None:
-            replay_buffer = self.replay_buffers[0]
-            self.robot_rng = np.random.default_rng(replay_buffer._seed)
-            self._robot_batches = {}
-        if dataset is not None:
-            # offline_ratio=0: seed demos into the online replay buffer only.
-            if offline_ratio == 0 or use_dagger_hil_sampling:
-                replay_buffer.insert_dataset(dataset)
-            if offline_ratio != 0:
-                offline_replay_buffer.insert_dataset(dataset)
-
-        self.replay_buffer = replay_buffer
+        self.replay_buffers = replay_buffers
         self.offline_replay_buffer = offline_replay_buffer
+        if data_sharding is None:
+            data_sharding = jax.sharding.NamedSharding(
+                jax.sharding.Mesh(jax.devices(), ("B",)), jax.sharding.PartitionSpec("B"))
         self.data_sharding = data_sharding
         self.batch_size = batch_size
-        self.utd_ratio = utd_ratio
-        self.offline_ratio = offline_ratio
         self.actor_success_only = actor_success_only
-        self.use_dagger_hil_sampling = use_dagger_hil_sampling
 
-        replay_batch_multiplier = 1.0 if use_dagger_hil_sampling else (1 - offline_ratio)
-        online_size = int(batch_size * utd_ratio * replay_batch_multiplier)
-        if self.replay_buffers is not None:
-            self.replay_iterator = self._online_batches(online_size)
-        else:
-            self.replay_iterator = replay_buffer.get_iterator(
-                sample_args={"batch_size": online_size}, data_sharding=data_sharding)
-
-        self.offline_iterator = None
-        if offline_ratio > 0 and not use_dagger_hil_sampling:
-            self.offline_iterator = offline_replay_buffer.get_iterator(
-                queue_size=1 if self.replay_buffers is not None else 3,
-                sample_args={
-                    "batch_size": int(batch_size * utd_ratio * offline_ratio),
-                },
-                data_sharding=data_sharding,
-            )
-
-        self.hil_iterator = None
+        # BC and RTC draw both batches from replay, with HIL chunks for the actor.
         if use_dagger_hil_sampling:
-            self.hil_iterator = replay_buffer.get_iterator(
-                sample_args={"batch_size": batch_size, "hil_only": True},
-                data_sharding=data_sharding,
-            )
+            offline_ratio = 0
+        self.offline_ratio = offline_ratio
+        if round_based:
+            # One-robot rounds also checkpoint the allocation RNG.
+            self.robot_rng = np.random.default_rng(replay_buffers[0]._seed)
+            self._robot_batches = {}
+            self._sample_online = self._sample_robots
+            queue_size = 1
+        else:
+            buffer, = replay_buffers
+            self._sample_online = buffer.sample
+            queue_size = 3
 
-        if actor_success_only and not use_dagger_hil_sampling:
-            self._offline_actor_bs = int(batch_size * offline_ratio)
-            self._online_actor_bs = batch_size - self._offline_actor_bs
-
-        self._ep_buffer_start = replay_buffer._insert_index
-
-    def insert_transition(self, transition_dict):
-        self.replay_buffer.insert(transition_dict)
-
-    def on_episode_start(self):
-        self._ep_buffer_start = self.replay_buffer._insert_index
-
-    def on_episode_done(self, success):
-        if success:
-            self.replay_buffer.mark_episode_success(
-                self._ep_buffer_start, self.replay_buffer._insert_index
-            )
-        self._ep_buffer_start = self.replay_buffer._insert_index
-
-    def restore(self, checkpoint_dir, up_to_step=None):
-        """Restore replay buffer from disk and rebuild success marks."""
-        restore_replay_buffer(checkpoint_dir, self.replay_buffer, up_to_step=up_to_step)
-        self.replay_buffer.restore_success_marks()
+        rows = batch_size * utd_ratio
+        self.replay_iterator = self.offline_iterator = self.hil_iterator = None
+        # Streaming updates also draw and shuffle a zero-row online part at ratio 1.
+        if offline_ratio < 1 or not round_based:
+            self.replay_iterator = _batches(self._sample_online, int(rows * (1 - offline_ratio)), queue_size)
+        if offline_ratio > 0:
+            self.offline_iterator = _batches(offline_replay_buffer.sample, int(rows * offline_ratio), queue_size)
+        if use_dagger_hil_sampling:
+            self.hil_iterator = _batches(replay_buffers[0].sample, batch_size, queue_size=3, hil_only=True)
 
     def next_batch(self, combine_rng):
         """Return (critic_batch, actor_batch, new_rng) for one update step."""
-        if self.use_dagger_hil_sampling or self.offline_ratio == 0:
+        if self.offline_iterator is None:
             batch = next(self.replay_iterator)
-            new_rng = combine_rng
-        elif self.replay_buffers is not None and self.offline_ratio == 1:
+        elif self.replay_iterator is None:
             batch = next(self.offline_iterator)
-            new_rng = combine_rng
         else:
-            online_batch = next(self.replay_iterator)
-            offline_batch = next(self.offline_iterator)
-            shuffle_key, new_rng = jax.random.split(combine_rng)
-            batch = combine_batches(online_batch, offline_batch, rng=shuffle_key)
-            clear_batch(online_batch)
-            clear_batch(offline_batch)
-
-        batch = self.replay_buffer.apply_data_sharding(batch, self.data_sharding)
+            online = next(self.replay_iterator)
+            offline = next(self.offline_iterator)
+            shuffle_key, combine_rng = jax.random.split(combine_rng)
+            batch = combine_batches(online, offline, rng=shuffle_key)
+            clear_batch(online)
+            clear_batch(offline)
+        batch = self._shard(batch)
 
         actor_batch = None
-        if self.use_dagger_hil_sampling:
+        if self.hil_iterator is not None:
             actor_batch = next(self.hil_iterator)
-            actor_batch = self.replay_buffer.apply_data_sharding(actor_batch, self.data_sharding)
         elif self.actor_success_only:
-            actor_batch = self._sample_success_actor_batch(new_rng)
+            actor_batch = self._sample_success_actor_batch(combine_rng)
             if actor_batch is not None:
-                new_rng_parts = jax.random.split(new_rng)
-                new_rng = new_rng_parts[0]
-                actor_batch = self.replay_buffer.apply_data_sharding(
-                    actor_batch, self.data_sharding
-                )
+                combine_rng = jax.random.split(combine_rng)[0]
+        if actor_batch is not None:
+            actor_batch = self._shard(actor_batch)
+        return batch, actor_batch, combine_rng
 
-        return batch, actor_batch, new_rng
-
-    def _online_batches(self, batch_size):
-        # Sample on demand, after the current round has entered every buffer.
-        while True:
-            yield self._sample_robots(batch_size)
+    def _shard(self, batch):
+        sharded = jax.tree.map(lambda x: jax.make_array_from_process_local_data(self.data_sharding, x), batch)
+        clear_batch(batch)
+        return sharded
 
     def _sample_robots(self, batch_size, *, success_only=False):
         """Draw uniformly over eligible starts, but construct each window on its own robot."""
         counts = np.array([b.num_eligible(success_only=success_only) for b in self.replay_buffers])
-        if not counts.sum() or not batch_size:
+        total = counts.sum()
+        if not total or not batch_size:
             if success_only:
                 return None
             raise ValueError("No eligible robot replay samples available")
-        allocation = self.robot_rng.multinomial(batch_size, counts / counts.sum())
+        allocation = self.robot_rng.multinomial(batch_size, counts / total)
+        template = self.replay_buffers[0]
         if batch_size not in self._robot_batches:
-            self._robot_batches[batch_size] = self.replay_buffer.allocate_sample_batch(batch_size)
+            self._robot_batches[batch_size] = template.allocate_sample_batch(batch_size)
         batch = self._robot_batches[batch_size]
         start = 0
         for buffer, n in zip(self.replay_buffers, allocation):
@@ -157,32 +119,18 @@ class BatchProcessor:
 
         # Advanced indexing also detaches this batch from the reusable host storage.
         order = self.robot_rng.permutation(batch_size)
-        return self.replay_buffer._convert_to_openpi_format({k: v[order] for k, v in batch.items()})
-
-    def _sample_buffer(self, buffer, batch_size, **sample_kwargs):
-        if self.replay_buffers is not None and buffer is self.replay_buffer:
-            return self._sample_robots(batch_size, **sample_kwargs)
-        raw = buffer.sample_jax(batch_size, **sample_kwargs)
-        if raw is None:
-            return None
-        return buffer._convert_to_openpi_format(raw)
+        return template.convert_to_openpi_format({k: v[order] for k, v in batch.items()})
 
     def _sample_success_actor_batch(self, rng):
+        offline_size = int(self.batch_size * self.offline_ratio)
+        online = self._sample_online(self.batch_size - offline_size, success_only=True)
         if self.offline_ratio == 0:
-            return self._sample_buffer(self.replay_buffer, self.batch_size, success_only=True)
+            return online
 
-        online_part = self._sample_buffer(
-            self.replay_buffer, self._online_actor_bs, success_only=True
-        )
-        if online_part is not None:
-            offline_part = self._sample_buffer(
-                self.offline_replay_buffer, self._offline_actor_bs, success_only=True
-            )
-            if offline_part is not None:
+        if online is not None:
+            offline = self.offline_replay_buffer.sample(offline_size, success_only=True)
+            if offline is not None:
                 shuffle_key, _ = jax.random.split(rng)
-                return combine_batches(online_part, offline_part, rng=shuffle_key)
+                return combine_batches(online, offline, rng=shuffle_key)
 
-        return self._sample_buffer(
-            self.offline_replay_buffer, self.batch_size, success_only=True
-        )
-
+        return self.offline_replay_buffer.sample(self.batch_size, success_only=True)
