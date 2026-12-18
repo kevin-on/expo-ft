@@ -40,6 +40,12 @@ def process_droid_dataset(
     data = []
     for ep in tqdm(ep_dirs):
         with h5py.File(os.path.join(ep, "traj.hdf5"), "r") as f:
+            if f.attrs.get("image_keys_are_physical", False):
+                raise ValueError(
+                    f"{f.filename}: raw demonstration (image_keys_are_physical=True). "
+                    "Use the model-frame HDF5 output of scripts/convert_two_robot_data_to_lerobot.py."
+                )
+
             def load_recursive(group):
                 result = {}
                 for k, v in group.items():

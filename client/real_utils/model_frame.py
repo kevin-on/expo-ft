@@ -1,7 +1,7 @@
 """Physical/model frame conversion owned by the workstation."""
 import numpy as np
 
-from expo_ft.env.contract import IMAGE_KEYS, model_inputs
+from expo_ft.env.contract import IMAGE_KEYS, mirror_image, model_inputs, reflect_cartesian_inplace
 
 
 class ModelFrame:
@@ -32,12 +32,12 @@ class ModelFrame:
             self.mirror_side_image, self.mirror_side_image, self.mirror_wrist_image
         )):
             if flip and key in result:
-                result[key] = np.ascontiguousarray(np.asarray(result[key])[:, ::-1, :])
+                result[key] = mirror_image(result[key])
         if self.mirror_robot_coordinates:
             pose = np.array(result['cartesian_position'], copy=True)
             if pose.shape != (6,):
                 raise ValueError('Model frame requires six-component Cartesian pose')
-            pose[[1, 3, 5]] *= -1
+            reflect_cartesian_inplace(pose)
             result['cartesian_position'] = pose
         return result
 
@@ -47,5 +47,5 @@ class ModelFrame:
         if self.mirror_robot_coordinates:
             if result.shape != (7,):
                 raise ValueError('Model frame requires seven-component Cartesian action')
-            result[[1, 3, 5]] *= -1
+            reflect_cartesian_inplace(result)
         return result

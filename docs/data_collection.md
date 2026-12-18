@@ -141,8 +141,10 @@ physical HDF5
 
 `--mirror-robot` explicitly identifies the reflected robot. The supplied layout
 uses `1`: reference side right / wrist left, mirrored side left / wrist right.
-The mirrored robot flips both images horizontally and Cartesian Y/roll/yaw signs;
-gripper values are unchanged. Missing required physical eyes are rejected.
+The converter uses the saved selection and these eye conventions independently
+of the current robot profiles. It flips both images horizontally and reverses
+Cartesian Y/roll/yaw signs for the mirrored robot, preserving gripper values.
+Missing required physical eyes are rejected.
 
 Supply an existing selection JSON to preserve experiment ordering. For a manually
 chosen set of two episodes per robot, `selection.json` can contain:

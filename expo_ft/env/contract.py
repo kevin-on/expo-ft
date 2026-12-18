@@ -25,6 +25,15 @@ def model_inputs(observation):
     return result
 
 
+def mirror_image(image):
+    return np.ascontiguousarray(np.asarray(image)[:, ::-1, :])
+
+
+def reflect_cartesian_inplace(vector):
+    """Flip Y, roll and yaw on the caller's copy of a pose or velocity."""
+    vector[[1, 3, 5]] *= -1
+
+
 def task_settings(task):
     return {key: task[key] for key in TASK_KEYS}
 

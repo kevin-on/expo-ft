@@ -263,6 +263,10 @@ only the first selected robot. With a positive ratio, demos go into a separate
 offline buffer of the same capacity and supply that fraction of each batch. A ratio
 of 1 samples only demos. The two path options are mutually exclusive.
 
+Both dataset options reject raw episodes marked `image_keys_are_physical=True`.
+Use the [converter's HDF5 output](data_collection.md#convert-to-model-coordinates)
+for replay. Older files without this attribute are assumed to be in model coordinates.
+
 `--replay_capacity` is required and counts transitions **per robot**, including
 seeded demos. Each robot overwrites its own oldest rows when full. To retain
 all demos, allow room for that robot's demos and online transitions through

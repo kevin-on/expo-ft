@@ -15,6 +15,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from client.real_utils.config import load_task_config
+from expo_ft.env.droid_utils import process_droid_dataset
 from scripts import convert_two_robot_data_to_lerobot as conversion
 from scripts.convert_lerobot_to_hdf5 import convert, IMAGE_KEYS
 from test_two_robot_conversion import example_step
@@ -70,6 +72,7 @@ class TwoRobotHdf5RoundtripTests(unittest.TestCase):
                         step["action"]["cartesian_velocity"] = step["saved_observation"]["cartesian_position"] / 7
                         steps.append(step)
                     with h5py.File(path, "w") as file:
+                        file.attrs["image_keys_are_physical"] = True
                         for group, fields in steps[0].items():
                             for key in fields:
                                 file.create_dataset(f"{group}/{key}", data=np.stack([s[group][key] for s in steps]))
@@ -78,6 +81,10 @@ class TwoRobotHdf5RoundtripTests(unittest.TestCase):
             task.write_text('from types import SimpleNamespace\ndef get_config():\n'
                             '    return SimpleNamespace(action_space="cartesian_velocity", '
                             'gripper_action_space="velocity", control_hz=10, language_instruction="test pick")\n')
+            config = load_task_config(str(task))
+            with self.assertRaisesRegex(ValueError, "robot1/0/traj.hdf5.*image_keys_are_physical=True"):
+                process_droid_dataset(root / "robot1", config)
+
             selection = root / "selection.json"
             selection.write_text(json.dumps({"mirror_robot": 1, "shuffle_seeds": {"robot0": 3, "robot1": 4},
                 "ordered_top50": {f"robot{r}": [f"/old/robot{r}/{i}/traj.hdf5" for i in (1, 0)] for r in (0, 1)}}))
@@ -122,6 +129,11 @@ class TwoRobotHdf5RoundtripTests(unittest.TestCase):
                 with patch.dict(sys.modules, {module.__name__: module}):
                     conversion.main(root / "robot0", root / "robot1", 1, str(task), repo_id,
                                     selection, 2, robot1_count, hdf5_root=root / "direct")
+                replay = process_droid_dataset(root / "direct" / repo_id, config)
+                np.testing.assert_array_equal(
+                    [row["actions"] for row in replay],
+                    [frame["actions"] for episode in episodes for frame in episode],
+                )
                 write_parquet_fixture(dataset_root, episodes, writer_options["features"], writer_options["fps"])
                 manifest_text = (dataset_root / "meta/source_episodes.json").read_text()
                 self.assertEqual(manifest_text, (root / "direct" / repo_id / "source_episodes.json").read_text())

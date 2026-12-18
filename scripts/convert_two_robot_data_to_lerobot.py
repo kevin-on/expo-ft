@@ -35,6 +35,9 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from expo_ft.env.contract import mirror_image, reflect_cartesian_inplace
+
+
 def load_selection(selection, robot_dirs, counts, mirror_robot):
     """Use saved order, remapping episode IDs to current successful-demo roots."""
     selection = Path(selection)
@@ -114,10 +117,10 @@ def prepare_step_for_sft(step, sources):
     side = obs[sources["side"]]
     wrist = obs[sources["wrist"]]
     if sources["horizontal_flip"]:
-        pose[[1, 3, 5]] *= -1
-        velocity[[1, 3, 5]] *= -1
-        side = np.ascontiguousarray(side[:, ::-1, :])
-        wrist = np.ascontiguousarray(wrist[:, ::-1, :])
+        reflect_cartesian_inplace(pose)
+        reflect_cartesian_inplace(velocity)
+        side = mirror_image(side)
+        wrist = mirror_image(wrist)
     return {
         "saved_observation": {
             "exterior_image_1_left": side,
