@@ -51,18 +51,21 @@ def parse_flags(argv):
     return app.parse_flags_with_usage(expanded)
 
 
-def training_rounds(args, agent, batches, collection, state, replicated_sharding):
+def training_rounds(args, agent, policy, batches, collection, state, replicated_sharding):
     """Yield only at complete round boundaries; callers handle logs and persistence."""
     dashboard = collection.dashboard
     if state["steps"] < args.max_steps:
         collection.start_resets()
     while state["steps"] < args.max_steps:
-        episodes, agent = collection.collect(state["round"] + 1, agent)
+        episodes, rng = collection.collect(state["round"] + 1, policy, agent.rng)
+        agent = agent.replace(rng=rng)
         steps = state["steps"] + insert_episodes(batches, episodes)
         if steps < args.max_steps:
             collection.start_resets()
         agent, state, metrics = update_round(
             args, agent, batches, episodes, state, steps, replicated_sharding, collection.before_update)
+        if metrics["updates"]:
+            policy = policy.replace_params(agent.policy_params())
         if dashboard:
             if metrics["updates"]:
                 dashboard.policy_step = steps
@@ -73,6 +76,7 @@ def training_rounds(args, agent, batches, collection, state, replicated_sharding
 
 
 def main(_):
+    from expo_ft.agents.alg.expo import EXPOPolicy
     from expo_ft.utils.train_utils import init_logging
 
     init_logging()
@@ -86,9 +90,10 @@ def main(_):
         agent, batches, state, replicated_sharding, views, records_dir, manager = training
         if dashboard and args.resume:
             restore_dashboard(dashboard, state, agent)
+        policy = EXPOPolicy.from_learner(agent)
         with open_collection(args, dashboard, views, state["round"]) as collection:
             for agent, episodes, state, metrics in training_rounds(
-                    args, agent, batches, collection, state, replicated_sharding):
+                    args, agent, policy, batches, collection, state, replicated_sharding):
                 finish_round(args, manager, agent, batches, episodes, state, metrics, records_dir)
 
 

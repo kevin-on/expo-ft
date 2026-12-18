@@ -1,16 +1,14 @@
 """Base agent (algorithm) interface for the expo training framework."""
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 import logging
 
 import etils.epath as epath
-import jax.numpy as jnp
 import orbax.checkpoint as ocp
 
 from expo_ft.data.dataset import DatasetDict
-from expo_ft.types import PRNGKey
 
 
 def initialize_checkpoint_dir(
@@ -68,22 +66,7 @@ class AgentLearner(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def sample_actions(
-        self,
-        observations: Dict[str, Any],
-        *,
-        only_base_actions: bool = False,
-    ) -> Tuple[jnp.ndarray, "AgentLearner", Dict[str, Any]]:
-        raise NotImplementedError
-
-    @abstractmethod
-    def update(
-        self,
-        agent: "AgentLearner",
-        batch: DatasetDict,
-        utd_ratio: int,
-        actor_batch: Optional[DatasetDict] = None,
-    ) -> Tuple["AgentLearner", Dict[str, float]]:
+    def update(self, *args, **kwargs) -> Tuple["AgentLearner", Dict[str, float]]:
         raise NotImplementedError
 
     @abstractmethod

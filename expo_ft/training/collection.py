@@ -56,15 +56,15 @@ class Collection:
             if reset.done():
                 reset.result()
 
-    def collect(self, round_id, agent):
+    def collect(self, round_id, policy, rng):
         import jax
 
         infer_lock = threading.Lock()
 
         def sample(observation):
-            nonlocal agent
+            nonlocal rng
             with infer_lock:
-                actions, agent, _ = agent.sample_actions(observation)
+                actions, rng, _ = policy.sample_actions(observation, rng)
                 return np.array(jax.device_get(actions), copy=True)
 
         wait_for_workers(self.resets, self.dashboard)
@@ -72,7 +72,7 @@ class Collection:
             self.dashboard.ready(round_id, [reset.result() for reset in self.resets])
         episodes = collect_round(self.envs, sample, self.args.replan_steps, self.args.config_task.control_hz,
                                  self.dashboard, robot_ids=self.args.robot_ids)
-        return episodes, agent
+        return episodes, rng
 
 
 @contextmanager

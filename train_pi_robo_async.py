@@ -161,7 +161,7 @@ def main(_):
     if model_cls == "BCLearner":
         from expo_ft.agents.alg.bc import load_agent, restore_checkpoint, save_checkpoint
     elif model_cls == "EXPOLearner":
-        from expo_ft.agents.alg.expo_ft import load_agent, restore_checkpoint, save_checkpoint
+        from expo_ft.agents.alg.expo import EXPOPolicy, EXPOSampler, load_agent, restore_checkpoint, save_checkpoint
     elif model_cls == "RealTimeEXPOFTLearner":
         from expo_ft.agents.alg.realtime_expo_ft import load_agent, restore_checkpoint, save_checkpoint
     else:
@@ -274,7 +274,12 @@ def main(_):
     # --- Async update thread setup ---
     # Actor (main thread) samples on device[0] (the pi0.5 agent's infer_device), learner
     # (background thread) updates on device[1:]. Params published via atomic reference swap.
-    _actor_agent = agent.cache_infer_params()
+    use_expo_policy = model_cls == "EXPOLearner"
+    if use_expo_policy:
+        initial_policy = EXPOPolicy.from_learner(agent)
+        _actor_agent = EXPOSampler(initial_policy, agent.rng)
+    else:
+        _actor_agent = agent.cache_infer_params()
     _published = [None]
     _publish_lock = threading.Lock()
     _env_step = [start_step]
@@ -312,6 +317,8 @@ def main(_):
     def _update_worker():
         combine_rng = jax.random.PRNGKey(FLAGS.seed + 100)
         learner_agent = agent
+        if use_expo_policy:
+            policy = initial_policy
         last_episode_time = time.time()
         update_time = deque(maxlen=10)
 
@@ -339,12 +346,17 @@ def main(_):
                 learner_agent = learner_agent.replace(
                     rng=jax.device_put(learner_agent.rng, replicated_sharding)
                 )
-                learner_agent, update_info = learner_agent.update(
-                    learner_agent, batch, FLAGS.utd_ratio, actor_batch
-                )
+                if use_expo_policy:
+                    learner_agent, update_info = learner_agent.update(batch, FLAGS.utd_ratio, actor_batch)
+                    policy = policy.replace_params(learner_agent.policy_params())
+                    snapshot = policy
+                else:
+                    learner_agent, update_info = learner_agent.update(
+                        learner_agent, batch, FLAGS.utd_ratio, actor_batch)
+                    snapshot = learner_agent._infer_cache
 
                 with _publish_lock:
-                    _published[0] = learner_agent._infer_cache
+                    _published[0] = snapshot
 
                 update_time.append(time.time() - t0)
                 _update_count[0] += 1
@@ -408,7 +420,10 @@ def main(_):
             new_cache = _published[0]
             _published[0] = None
         if new_cache is not None:
-            _actor_agent = _actor_agent.replace(_infer_cache=new_cache)
+            if use_expo_policy:
+                _actor_agent = _actor_agent.replace(policy=new_cache)
+            else:
+                _actor_agent = _actor_agent.replace(_infer_cache=new_cache)
 
         with timer.context("obs"):
             observation = env.get_observation()

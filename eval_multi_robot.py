@@ -128,7 +128,7 @@ def load_policy(args, pi05, task, replan_steps):
     elif args.policy == "expo":
         from expo_ft.agents import initialize_checkpoint_dir
         from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS, stack_critic_cameras
-        from expo_ft.agents.alg.expo_ft import load_agent, restore_checkpoint
+        from expo_ft.agents.alg.expo import EXPOPolicy, load_agent, restore_checkpoint
 
         directory = (args.training_run / "checkpoints").expanduser().resolve()
         if not directory.is_dir():
@@ -155,13 +155,13 @@ def load_policy(args, pi05, task, replan_steps):
                                replicated, True, replan_steps, task.language_instruction,
                                task.edit_action_xyzg)
             agent = restore_checkpoint(manager, agent, step=step)
-            agent = agent.cache_infer_params()
+            policy = EXPOPolicy.from_learner(agent)
         finally:
             manager.close()
 
         def sample(rng, observation):
-            actions, sampled_agent, _ = agent.replace(rng=rng).sample_actions(observation)
-            return actions, sampled_agent.rng
+            actions, rng, _ = policy.sample_actions(observation, rng)
+            return actions, rng
 
         checkpoint = dict(path=str(directory), step=step)
     else:

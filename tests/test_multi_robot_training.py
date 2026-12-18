@@ -77,19 +77,18 @@ class Agent:
         result.__dict__.update(changes)
         return result
 
-    def sample_actions(self, observation):
+    def sample_actions(self, observation, rng):
         self.inference["active"] += 1
         self.inference["max_active"] = max(self.inference["max_active"], self.inference["active"])
-        self.events.append(("sample", self.version, tuple(np.asarray(self.rng))))
+        self.events.append(("sample", self.version, tuple(np.asarray(rng))))
         # Release the GIL so simultaneously ready robot workers contend for inference.
         time.sleep(0.005)
-        key, rng = jax.random.split(self.rng)
+        key, rng = jax.random.split(rng)
         actions = jax.random.uniform(key, (2, 1))
         self.inference["active"] -= 1
-        return actions, self.replace(rng=rng), {}
+        return actions, rng, {}
 
-    def update(self, agent, batch, utd_ratio, actor_batch):
-        assert agent is self
+    def update(self, batch, utd_ratio, actor_batch):
         assert actor_batch == batch["number"]
         self.events.append(("update", self.version, utd_ratio))
         _, rng = jax.random.split(self.rng)
@@ -99,8 +98,15 @@ class Agent:
         self.events.append(("ready", self.version))
         return self
 
-    def cache_infer_params(self):
-        return self
+    @staticmethod
+    def from_learner(agent):
+        return agent
+
+    def policy_params(self):
+        return self.version
+
+    def replace_params(self, version):
+        return self.replace(version=version)
 
 
 class Buffer(list):
@@ -220,7 +226,7 @@ def test_demo_routing_and_per_path_limit(monkeypatch, robot_ids, dataset, paths,
 
 def run_rounds(args, agent, batches, envs, state=None, dashboard=None):
     with ThreadPoolExecutor(max_workers=len(envs)) as workers:
-        return list(training_rounds(args, agent, batches, collection.Collection(args, envs, workers, dashboard),
+        return list(training_rounds(args, agent, agent, batches, collection.Collection(args, envs, workers, dashboard),
                                     state or initial_state(), None))
 
 
@@ -238,7 +244,8 @@ def test_nonfinite_update_stops_before_next_update_or_round(bad_value):
     with ThreadPoolExecutor(1) as workers:
         args = arguments(robot_ids=[0])
         robots = collection.Collection(args, [Env(0, 1, events)], workers)
-        rounds = training_rounds(args, BadAgent(events), batches, robots, initial_state(), None)
+        agent = BadAgent(events)
+        rounds = training_rounds(args, agent, agent, batches, robots, initial_state(), None)
         with pytest.raises(FloatingPointError, match="round 1, update 1"):
             next(rounds)  # No round is yielded for checkpointing.
     assert batches.calls == 1
@@ -981,7 +988,7 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
     # The real main owns executor/persistence cleanup; only expensive model setup is replaced.
     module("wandb", config=SimpleNamespace(update=lambda *a, **k: None), log=lambda *a, **k: None)
     module("expo_ft.agents", initialize_checkpoint_dir=lambda *a, **k: (manager, False))
-    module("expo_ft.agents.alg.expo_ft", load_agent=lambda *a: FaultAgent(events),
+    module("expo_ft.agents.alg.expo", EXPOPolicy=Agent, load_agent=lambda *a: FaultAgent(events),
            restore_checkpoint=None, save_checkpoint=None)
     module("expo_ft.agents.vla.pi05", build_pi05=lambda *a: (
         SimpleNamespace(data_config=None), None, None, {}, {"action_horizon": 2}))

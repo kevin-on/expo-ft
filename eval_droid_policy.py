@@ -127,7 +127,7 @@ def main(_):
     if model_cls == "BCLearner":
         from expo_ft.agents.alg.bc import load_agent, restore_checkpoint
     elif model_cls == "EXPOLearner":
-        from expo_ft.agents.alg.expo_ft import load_agent, restore_checkpoint
+        from expo_ft.agents.alg.expo import EXPOPolicy, EXPOSampler, load_agent, restore_checkpoint
     elif model_cls == "RealTimeEXPOFTLearner":
         from expo_ft.agents.alg.realtime_expo_ft import load_agent, restore_checkpoint
     elif model_cls == "RTCLearner":
@@ -195,7 +195,9 @@ def main(_):
         agent = restore_checkpoint(checkpoint_manager, agent, step=step)
         logger.info("Loaded checkpoint at step %s", step)
 
-    if hasattr(agent, 'cache_infer_params'):
+    if model_cls == "EXPOLearner":
+        agent = EXPOSampler(EXPOPolicy.from_learner(agent), agent.rng)
+    elif hasattr(agent, 'cache_infer_params'):
         agent = agent.cache_infer_params()
 
     video_dir = None

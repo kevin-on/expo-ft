@@ -1,6 +1,5 @@
 """Exercise policy warmup, RNG isolation, and concurrent inference with CPU JAX."""
 from concurrent.futures import ThreadPoolExecutor
-import copy
 from dataclasses import dataclass
 import sys
 import time
@@ -57,23 +56,17 @@ def policy_setup(monkeypatch, tmp_path):
     state = State(np.zeros(1), ())
 
     class Agent:
-        rng = jax.random.PRNGKey(999)
+        @staticmethod
+        def from_learner(agent):
+            return agent
 
-        def replace(self, **kwargs):
-            result = copy.copy(self)
-            result.__dict__.update(kwargs)
-            return result
-
-        def cache_infer_params(self):
-            return self
-
-        def sample_actions(self, observation):
+        def sample_actions(self, observation, rng):
             inputs = actor.process_raw_inputs(observation, 7, 4)
-            key, rng = jax.random.split(self.rng)
+            key, rng = jax.random.split(rng)
             actions, _ = actor.sample_actions(inputs, state, key, False, 1)
             # A second split exercises EXPO's own advancement, independent of SFT.
             rng, _ = jax.random.split(rng)
-            return actor.process_transformed_outputs(actions)[0], self.replace(rng=rng), {}
+            return actor.process_transformed_outputs(actions)[0], rng, {}
 
     def build(*args):
         return actor, state, None, {}, {}
@@ -98,7 +91,7 @@ def policy_setup(monkeypatch, tmp_path):
     module("expo_ft.agents", initialize_checkpoint_dir=lambda *a, **kw: (manager, None))
     module("expo_ft.agents.alg.batch_utils", CRITIC_CAMERA_KEYS=("base_0_rgb",),
            stack_critic_cameras=lambda images, keys: images[keys[0]])
-    module("expo_ft.agents.alg.expo_ft", load_agent=lambda *args: Agent(), restore_checkpoint=restore)
+    module("expo_ft.agents.alg.expo", EXPOPolicy=Agent, load_agent=lambda *args: Agent(), restore_checkpoint=restore)
     (tmp_path / "checkpoints").mkdir()
     args = SimpleNamespace(policy="sft", seed=23, fsdp_devices=1, robot_ids=[0, 1],
                            sft_checkpoint=tmp_path / "sft", training_run=tmp_path, checkpoint_step=None)

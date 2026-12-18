@@ -31,7 +31,7 @@ def update_round(args, agent, batches, episodes, state, steps, replicated_shardi
             before_update(update, updates)
         batch, actor_batch, combine_rng = batches.next_batch(combine_rng)
         agent = agent.replace(rng=jax.device_put(agent.rng, replicated_sharding))
-        agent, info = agent.update(agent, batch, args.utd_ratio, actor_batch)
+        agent, info = agent.update(batch, args.utd_ratio, actor_batch)
         info = jax.device_get(info)
         if not all(np.isfinite(value).all() for value in jax.tree.leaves(info)):
             raise FloatingPointError(f"Nonfinite learner metric at round {state['round'] + 1}, update {update + 1}")
@@ -108,7 +108,7 @@ def restore_round(manager, agent, batches, records_dir, restore_checkpoint, on_e
         if rng is not None:
             buffer.rng = jax.device_put(np.asarray(rng, dtype=np.uint32))
     logging.info("Resuming round %d at %d transitions; later episode records will be replaced", state["round"], saved_step)
-    return agent.cache_infer_params(), state
+    return agent, state
 
 
 def demo_paths(args):
@@ -191,7 +191,7 @@ def open_learner(args, on_episode=None):
     import jax
     import wandb
     from expo_ft.agents import initialize_checkpoint_dir
-    from expo_ft.agents.alg.expo_ft import load_agent, restore_checkpoint
+    from expo_ft.agents.alg.expo import load_agent, restore_checkpoint
     from expo_ft.agents.vla.pi05 import build_pi05
     from expo_ft.data.batch_processor import BatchProcessor
     from expo_ft.data.replay_buffer import _critic_key_to_storage
@@ -263,7 +263,7 @@ def open_learner(args, on_episode=None):
 
 def finish_round(args, manager, agent, batches, episodes, state, metrics, records_dir):
     import wandb
-    from expo_ft.agents.alg.expo_ft import save_checkpoint
+    from expo_ft.agents.alg.expo import save_checkpoint
 
     save_round(args, manager, agent, batches, episodes, state, records_dir, save_checkpoint)
     wandb.log(metrics, step=state["steps"])

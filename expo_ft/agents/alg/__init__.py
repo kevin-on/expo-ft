@@ -1,6 +1,6 @@
 from expo_ft.agents.alg.agent import AgentLearner, initialize_checkpoint_dir
 from expo_ft.agents.alg.bc import BCLearner
-from expo_ft.agents.alg.expo_ft import (
+from expo_ft.agents.alg.expo import (
     EXPOLearner,
     restore_checkpoint,
     save_checkpoint,

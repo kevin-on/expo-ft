@@ -11,13 +11,13 @@ import jax
 import jax.numpy as jnp
 import optax
 import orbax.checkpoint as ocp
-from flax import nnx, struct
+from flax import struct
 from flax.training.train_state import TrainState
 
-import numpy as np
+from .ops import batch_encode, compute_q, sample_edit, scale_edit
 
-from expo_ft.agents.alg.agent import AgentLearner, initialize_checkpoint_dir
-from expo_ft.agents.alg.batch_utils import prepare_critic_batch, prepare_actor_sampling_batch, extract_critic_fields, CRITIC_CAMERA_KEYS
+from expo_ft.agents.alg.agent import AgentLearner
+from expo_ft.agents.alg.batch_utils import prepare_critic_batch, prepare_actor_sampling_batch, CRITIC_CAMERA_KEYS
 from expo_ft.networks.temperature import Temperature
 from expo_ft.data.dataset import DatasetDict
 from expo_ft.distributions import TanhNormal
@@ -45,7 +45,7 @@ def _split_params(agent: Any) -> tuple[Any, dict[str, at.Params]]:
     edit_actor_params = agent.edit_actor.params
     temp_params = agent.temp.params
     critic_params = agent.critic.params
-    
+
     with at.disable_typechecking():
         if agent.actor_train_state.ema_params is not None:
             actor_params = agent.actor_train_state.ema_params
@@ -55,18 +55,18 @@ def _split_params(agent: Any) -> tuple[Any, dict[str, at.Params]]:
             actor_train_state = dataclasses.replace(agent.actor_train_state, params={})
 
     agent = dataclasses.replace(
-        agent, 
+        agent,
         batch_encoder=dataclasses.replace(agent.batch_encoder, params={}),
-        edit_actor=dataclasses.replace(agent.edit_actor, params={}), 
-        temp=dataclasses.replace(agent.temp, params={}), 
+        edit_actor=dataclasses.replace(agent.edit_actor, params={}),
+        temp=dataclasses.replace(agent.temp, params={}),
         critic=dataclasses.replace(agent.critic, params={}),
         actor_train_state=actor_train_state
     )
 
     params = {
         "batch_encoder_params": batch_encoder_params,
-        "edit_actor_params": edit_actor_params, 
-        "temp_params": temp_params, 
+        "edit_actor_params": edit_actor_params,
+        "temp_params": temp_params,
         "critic_params": critic_params,
         "actor_params": actor_params
     }
@@ -86,7 +86,7 @@ def _merge_params(agent: Any, params: dict[str, at.Params]) -> Any:
             actor_train_state = dataclasses.replace(agent.actor_train_state, params=params["actor_params"])
 
     agent = dataclasses.replace(
-        agent, 
+        agent,
         batch_encoder=batch_encoder,
         edit_actor=edit_actor,
         temp=temp,
@@ -152,25 +152,6 @@ def decay_mask_fn(params):
     flat_mask = {path: path[-1] != "bias" for path in flat_params}
     return flax.core.FrozenDict(flax.traverse_util.unflatten_dict(flat_mask))
 
-@partial(jax.jit, static_argnames=('critic_fn', 'num_min_qs'))
-def compute_q(critic_fn, critic_params, observations, actions, states, num_min_qs=None):
-    q_values = critic_fn({'params': critic_params}, observations, actions, p=states, sample_num=num_min_qs)
-    q_values = q_values.min(axis=0)
-    return q_values
-
-
-@partial(jax.jit, static_argnames=('encoder_fn', 'stop_gradient'))
-def batch_encode(encoder_fn, encoder_params, observations, stop_gradient=False):
-    encoded = encoder_fn({'params': encoder_params}, observations, stop_gradient=stop_gradient)
-    return encoded
-
-
-@partial(jax.jit, static_argnames="apply_fn")
-def _sample_actions(rng, apply_fn, params, observations: jnp.ndarray, states, actions) -> jnp.ndarray:
-    key, rng = jax.random.split(rng)
-    dist = apply_fn({"params": params}, observations, actions=actions, p=states)
-    return dist.sample(seed=key), rng
-
 
 class EXPOLearner(AgentLearner, struct.PyTreeNode):
     rng: jax.random.PRNGKey
@@ -210,7 +191,6 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
     freeze_encoder: Optional[bool] = struct.field(pytree_node=False)
     freeze_critic_encoder: bool = struct.field(pytree_node=False)
     actor_success_only: bool = struct.field(pytree_node=False)
-    _infer_cache: Optional[dict] = struct.field(pytree_node=False, default=None)
     critic_camera_keys: Tuple[str, ...] = struct.field(pytree_node=False, default=CRITIC_CAMERA_KEYS)
 
     @classmethod
@@ -340,8 +320,8 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
 
         edit_actor_params = edit_actor_def.init(actor_key, jnp.ones((1, latent_dim_image)), actions=jnp.ones((1, full_action_dim)), p=critic_states)["params"]
         edit_actor = TrainState.create(
-            apply_fn=edit_actor_def.apply, 
-            params=edit_actor_params, 
+            apply_fn=edit_actor_def.apply,
+            params=edit_actor_params,
             tx=optax.adam(learning_rate=actor_lr),
         )
 
@@ -363,7 +343,7 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
                 MLP,
                 hidden_dims=hidden_dims,
                 activate_final=True,
-                dropout_rate=critic_dropout_rate, 
+                dropout_rate=critic_dropout_rate,
                 use_layer_norm=critic_layer_norm,
                 use_pnorm=use_pnorm,
             )
@@ -384,7 +364,7 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
             )
         else:
             tx = optax.adam(learning_rate=critic_lr)
-            
+
         critic = TrainState.create(
             apply_fn=critic_def.apply,
             params=critic_params,
@@ -462,49 +442,16 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
             actor_success_only=actor_success_only,
             critic_camera_keys=tuple(critic_camera_keys),
         )
-        if not resume:
-            agent = agent.cache_infer_params()
         return agent
 
-    def _apply_edit_xyzg_mask(self, edit: jnp.ndarray) -> jnp.ndarray:
-        """Zero out rotation dims (3,4,5) when edit_action_xyzg is True. Keeps xyz (0,1,2) and gripper (6)."""
-        if not self.edit_action_xyzg:
-            return edit
-        # mask: 1 for xyz (0,1,2) and gripper (last dim), 0 for rotation (3,4,5)
-        mask = jnp.ones(self.action_dim).at[3:6].set(0.0)
-        full_mask = jnp.tile(mask, self.replan_steps)
-        return edit * full_mask
-
-    def cache_infer_params(self, previous_cache=None):
-        """Copy params onto infer_sharding for rollout sampling.
-
-        sample_actions reads _infer_cache to avoid device_put on every env step.
-        Call again after update() so rollouts use the latest weights.
-        Reuse frozen actor weights when previous_cache is supplied.
-        """
-        s = self.actor.infer_sharding
-        params = self.actor_train_state.params
-        if previous_cache is not None:
-            params = nnx.State.merge(
-                previous_cache["actor_train_state"].params,
-                jax.device_put(params.filter(self.actor.train_config.trainable_filter), s),
-            )
-        return self.replace(_infer_cache={
-            "actor_train_state": jax.device_put(
-                dataclasses.replace(self.actor_train_state, params=params, opt_state=()), s
-            ),
-            "batch_encoder_params": jax.device_put(self.batch_encoder.params, s),
-            "edit_actor_params": jax.device_put(self.edit_actor.params, s),
-            "target_critic_params": jax.device_put(self.target_critic.params, s),
-        })
-
-    def _sample_edit(self, key, edit_params, encoded_obs, states, base_actions):
-        r_samples, rng = _sample_actions(
-            key, self.edit_actor.apply_fn, edit_params, encoded_obs, states, base_actions
-        )
-        edit_scaled = self._apply_edit_xyzg_mask(r_samples * self.edit_scale)
-        combined = edit_scaled + base_actions
-        return combined, edit_scaled, rng
+    def policy_params(self):
+        """Only weights used by inference that can change during an update."""
+        return {
+            "actor": self.actor_train_state.params.filter(self.actor.train_config.trainable_filter),
+            "batch_encoder": self.batch_encoder.params,
+            "edit_actor": self.edit_actor.params,
+            "target_critic": self.target_critic.params,
+        }
 
     def _encode_observations(self, observations, encoder_params=None, stop_gradient=True):
         params = encoder_params or self.batch_encoder.params
@@ -527,86 +474,6 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
             ]
             return jnp.concatenate(q_list)
         return compute_q(critic_fn, critic_params, obs, actions, states, self.num_min_qs)
-
-    def sample_actions(self, observations, only_base_actions=False):
-        # Keep inference-time randomness on the same single device as inference params
-        # to avoid cross-device gather/indexing mismatches.
-        infer_sharding = self.actor.infer_sharding
-        rng = jax.device_put(self.rng, infer_sharding)
-        c = self._infer_cache or {}
-        _actor_train_state = c.get("actor_train_state") or self.actor_train_state
-        _batch_encoder_params = c.get("batch_encoder_params") or jax.device_put(self.batch_encoder.params, infer_sharding)
-        _edit_actor_params = c.get("edit_actor_params") or jax.device_put(self.edit_actor.params, infer_sharding)
-        _target_critic_params = c.get("target_critic_params") or jax.device_put(self.target_critic.params, infer_sharding)
-
-        transformed_inputs = self.actor.process_raw_inputs(observations, self.action_dim, self.resize_size)
-        transformed_inputs = extract_critic_fields(transformed_inputs, self.actor.model_config.action_dim, self.state_dim, self.critic_camera_keys)
-
-        key, rng = jax.random.split(rng)
-        transformed_actions, sample_time = self.actor.sample_actions(
-            transformed_inputs,
-            train_state=_actor_train_state,
-            rng=key,
-            train=False,
-            num_samples=self.N,
-        )
-        raw_actions = self.actor.process_transformed_outputs(transformed_actions)
-        
-        if only_base_actions:
-            action = raw_actions[0].reshape(self.action_horizon, self.action_dim)
-            sample_info = {"sample_time": sample_time, "selected_action_type": "main"}
-            return jnp.array(action), self.replace(rng=rng), sample_info
-
-        transformed_full = transformed_actions  # (N, action_horizon, action_dim)
-        transformed_actions = transformed_full[:, :self.replan_steps, :].reshape(self.N, self.full_action_dim)
-
-        critic_transformed_obs = transformed_inputs["critic_obs"]
-        transformed_states = transformed_inputs["critic_states"]
-        
-        if self.freeze_encoder:
-            critic_transformed_obs = critic_transformed_obs.repeat(self.N, axis=0)
-            transformed_states = transformed_states.repeat(self.N, axis=0)
-
-        critic_encoded_obs = batch_encode(self.batch_encoder.apply_fn, _batch_encoder_params, critic_transformed_obs[:1], stop_gradient=True)
-        critic_encoded_obs = critic_encoded_obs.repeat(self.N, axis=0)
-
-        if self.N > 1:
-            key, rng = jax.random.split(rng)
-            target_params = subsample_image_ensemble(
-                key, _target_critic_params, self.num_min_qs, self.num_qs
-            )
-
-            if self.n_edit_samples > 0:
-                key, rng = jax.random.split(rng, 2)
-
-                critic_encoded_obs = jnp.concatenate([critic_encoded_obs, jnp.expand_dims(critic_encoded_obs[0], axis = 0).repeat(self.n_edit_samples, axis = 0)], axis=0)
-                transformed_states = jnp.concatenate([transformed_states, jnp.expand_dims(transformed_states[0], axis = 0).repeat(self.n_edit_samples, axis = 0)], axis=0)
-
-                r_observations = jnp.repeat(jnp.expand_dims(critic_encoded_obs[0], axis = 0), self.n_edit_samples, axis=0)
-                r_states = jnp.repeat(jnp.expand_dims(transformed_states[0], axis = 0), self.n_edit_samples, axis=0)
-                base_actions = transformed_actions.copy()[:self.n_edit_samples]
-
-                r_samples, _, rng = self._sample_edit(key, _edit_actor_params, r_observations, r_states, base_actions)
-                transformed_actions = jnp.concatenate([base_actions, r_samples], axis=0)
-
-                r_modified = r_samples.reshape(self.n_edit_samples, self.replan_steps, self.action_dim)
-                full_r_modified = transformed_full[:self.n_edit_samples].at[:, :self.replan_steps, :].set(r_modified)
-                raw_r_samples = self.actor.process_transformed_outputs(full_r_modified)
-                raw_actions = jnp.concatenate([raw_actions, raw_r_samples], axis=0)
-
-            qs = compute_q(self.target_critic.apply_fn, target_params, critic_encoded_obs, transformed_actions, transformed_states, self.num_min_qs)
-
-            idx = jnp.argmax(qs)
-
-            action = raw_actions[idx]
-        else:
-            action = raw_actions[0]
-            idx = 0
-
-        action = action.reshape(self.action_horizon, self.action_dim)
-        rng, _ = jax.random.split(rng, 2)
-        sample_info = {"sample_time": sample_time}
-        return jnp.array(action), self.replace(rng=rng), sample_info
 
     def sample_batch_actions(self, batch):
         critic_obs = jnp.squeeze(batch["next_observations"])
@@ -653,12 +520,14 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
             r_states = jax.device_put(jnp.repeat(states, self.n_edit_samples, axis=0), self.data_sharding)
             d_actions = actions.copy()[:, :self.n_edit_samples].reshape(-1, actions.shape[-1])
 
-            r_samples, edit_scaled, rng = self._sample_edit(key, self.edit_actor.params, r_observations, r_states, d_actions)
+            r_samples, edit_scaled, rng = sample_edit(
+                key, self.edit_actor.apply_fn, self.edit_actor.params, r_observations, r_states,
+                d_actions, self.edit_scale, self.edit_action_xyzg, self.action_dim, self.replan_steps)
             mean_d_actions_norm = jnp.mean(jnp.linalg.norm(d_actions, axis=1))
             mean_edit_scaled_norm = jnp.mean(jnp.linalg.norm(edit_scaled, axis=1))
 
             actions = jnp.concatenate([actions, r_samples.reshape(batch_size, self.n_edit_samples, -1)], axis=1)
-        
+
         else:
             mean_d_actions_norm = jnp.array(0.0, dtype=jnp.float32)
             mean_edit_scaled_norm = jnp.array(0.0, dtype=jnp.float32)
@@ -700,7 +569,7 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
 
         rng, _ = jax.random.split(rng, 2)
         return jnp.array(best_actions.squeeze()), sample_info_extra, rng
-         
+
     def update_edit_actor(self, batch: DatasetDict) -> Tuple[AgentLearner, Dict[str, float]]:
         key, rng = jax.random.split(self.rng)
         key2, rng = jax.random.split(rng)
@@ -709,14 +578,14 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
         def edit_actor_loss_fn(actor_params) -> Tuple[jnp.ndarray, Dict[str, float]]:
 
             observations = batch_encode(self.batch_encoder.apply_fn, self.batch_encoder.params, batch["observations"], stop_gradient=True)
-            
+
             # Apply sharding constraint to encoded observations
             observations = jax.lax.with_sharding_constraint(observations, self.data_sharding)
             dist = self.edit_actor.apply_fn({"params": actor_params}, observations, actions=batch["actions"], training=True, p=batch['states'], rngs={"dropout": dropout_key},)
             actions = dist.sample(seed=key)
 
             log_probs = dist.log_prob(actions)
-            edit_scaled = self._apply_edit_xyzg_mask(actions * self.edit_scale)
+            edit_scaled = scale_edit(actions, self.edit_scale, self.edit_action_xyzg, self.action_dim, self.replan_steps)
             # Subtract log of action scale for each action dimension
             log_probs -= actions.shape[-1] * jnp.log(self.edit_scale)
 
@@ -727,7 +596,7 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
                 observations,
                 actions,
                 True,
-                p=batch['critic_states'], 
+                p=batch['critic_states'],
                 rngs={"dropout": key2},
             )  # training=True
             q = qs.mean(axis=0)
@@ -740,10 +609,10 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
         edit_actor = self.edit_actor.apply_gradients(grads=grads)
 
         return self.replace(edit_actor=edit_actor, rng=rng), actor_info
-    
+
     def update_actor(self, batch: DatasetDict) -> Tuple[AgentLearner, Dict[str, float]]:
         actor_batch = self.actor.prepare_batch_for_actor(batch)
-        
+
         # Ensure actor_batch has correct sharding
         def ensure_sharding(x):
             if isinstance(x, jnp.ndarray):
@@ -753,7 +622,7 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
 
         rng = self.rng
         key, rng = jax.random.split(rng, 2)
-        
+
         with _sharding.set_mesh(self.actor.mesh):
             new_train_state, info = self.actor.train_step(key, self.actor_train_state, actor_batch)
 
@@ -763,7 +632,7 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
         )
 
         new_agent = self.replace(actor_train_state=new_train_state, target_actor_params=target_score_params, rng=rng)
-        
+
         return new_agent, info
 
 
@@ -794,9 +663,9 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
 
         key, rng = jax.random.split(rng)
 
-        next_observations = batch_encode(self.batch_encoder.apply_fn, self.batch_encoder.params, 
+        next_observations = batch_encode(self.batch_encoder.apply_fn, self.batch_encoder.params,
                                         batch["next_observations"], stop_gradient=True)
-        next_observations = jax.device_put(next_observations, self.data_sharding)  
+        next_observations = jax.device_put(next_observations, self.data_sharding)
 
         next_qs = self.target_critic.apply_fn(
             {"params": target_params},
@@ -838,7 +707,7 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
                 observations,
                 batch["actions"],
                 True,
-                p=batch['critic_states'], 
+                p=batch['critic_states'],
                 rngs={"dropout": key},
             )
             critic_loss = (((qs - target_q) ** 2) * batch["valids"]).mean()
@@ -859,13 +728,13 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
         if self.freeze_critic_encoder:
             batch_encoder = self.batch_encoder
         else:
-            batch_encoder = self.batch_encoder.apply_gradients(grads=grads["batch_encoder"]) 
+            batch_encoder = self.batch_encoder.apply_gradients(grads=grads["batch_encoder"])
 
         critic_grad_norm = optax.global_norm(grads["critic"])
         info["critic_grad_norm"] = critic_grad_norm
         info["critic_param_norm"] = optax.global_norm(critic.params)
         info["next_q_nan_ratio"] = next_q_nan_ratio
-        
+
         target_critic_params = optax.incremental_update(
             critic.params, self.target_critic.params, self.tau
         )
@@ -877,23 +746,15 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
         return self.replace(critic=critic, target_critic=target_critic, batch_encoder=batch_encoder, rng=rng), info
 
 
-    def update(self, agent, batch: DatasetDict, utd_ratio: int, actor_batch: DatasetDict = None):
-        # Keep cached frozen weights; refresh learned weights after JIT.
-        new_agent, info = self.replace(_infer_cache=None)._update_jit(
-            agent.replace(_infer_cache=None), batch, utd_ratio, actor_batch
-        )
-        return new_agent.cache_infer_params(self._infer_cache), info
-
-
     @partial(jax.jit, static_argnames="utd_ratio")
-    def _update_jit(self, agent, batch: DatasetDict, utd_ratio: int, actor_batch: DatasetDict = None):
+    def update(self, batch: DatasetDict, utd_ratio: int, actor_batch: DatasetDict = None):
         batch = batch.copy()
-        rng, key1 = jax.random.split(agent.rng)
+        rng, key1 = jax.random.split(self.rng)
         rng, key2 = jax.random.split(rng)
         batch["image"] = self.data_augmentation_fn(key1, batch["image"])
         batch["next_image"] = self.data_augmentation_fn(key2, batch["next_image"])
         batch = prepare_critic_batch(batch, self.actor.model_config.action_dim, self.action_dim, self.state_dim, self.action_horizon, self.replan_steps, self.critic_camera_keys)
-        new_agent = agent.replace(rng=rng)
+        new_agent = self.replace(rng=rng)
 
         total_bs = batch["actions"].shape[0]
         assert total_bs % utd_ratio == 0, (

@@ -229,7 +229,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
                     offline.insert_dataset(episode(9, 6, True)["transitions"])
                 return BatchProcessor(buffers, offline, None, 16, 2, ratio, True, round_based=True)
 
-            agent = SimpleNamespace(cache_infer_params=lambda: None)
+            agent = object()
             for count, ratio in ((1, .5), (2, 0), (2, .5), (2, 1)):
                 with self.subTest(count=count, ratio=ratio), TemporaryDirectory() as directory:
                     episodes = [episode(0, 5, False), episode(1, 6, True)][-count:]
