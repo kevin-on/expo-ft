@@ -255,7 +255,7 @@ def test_expo_uses_saved_model_replan_and_task_contract(tmp_path, monkeypatch, c
     if camera_keys is not None:
         task.critic_camera_keys = camera_keys
     saved = save_training_settings(tmp_path, task, monkeypatch)
-    args = SimpleNamespace(policy="expo", training_run=tmp_path, replan_steps=None)
+    args = SimpleNamespace(policy="expo", weights=None, training_run=tmp_path, replan_steps=None)
     config, replan_steps, pi05 = evaluator.evaluation_config(args, task)
     assert pi05.config is config
     assert config.to_dict() == saved["model"]

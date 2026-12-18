@@ -138,7 +138,7 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
                             num_updates=2, warmup_episodes=1, replay_capacity=200, batch_size=4, utd_ratio=1,
                             offline_ratio=0, num_data=0, seed=42, dataset_path=None,
                             robot_dataset_path=["r0", "r1"])
-    evaluate = SimpleNamespace(policy="expo", training_run=run, replan_steps=None)
+    evaluate = SimpleNamespace(policy="expo", weights=None, training_run=run, replan_steps=None)
 
     def settings_for(args):
         return training_settings(args, run, build_pi05_config(args.config).sft_settings)
@@ -229,3 +229,70 @@ def test_compact_sft_initializes_online_and_eval_without_original_assets(sft_che
         for name, expected in actor["llm"].items():
             assert loaded["llm"][name].dtype == expected.dtype
             np.testing.assert_array_equal(loaded["llm"][name], expected)
+
+
+@pytest.mark.parametrize("live_actor", [False, True])
+def test_expo_export_uses_rollout_actor_and_target_critic(sft_checkpoint, tmp_path, live_actor, monkeypatch):
+    from flax import struct
+    import jax
+
+    from eval_multi_robot import load_policy, parse_args
+    from expo_ft.agents.alg.expo import EXPOPolicy
+    from scripts.export_compact_checkpoint import export_expo, export_sft
+    from expo_ft.env.contract import checkpoint_task_settings
+
+    config, _, root, initial = sft_checkpoint
+    actor = jax.tree.map(lambda x: x + 1, initial)
+    task = pick.get_config()
+    run = tmp_path / "online"
+    run.mkdir()
+    if live_actor:
+        export_sft(root, tmp_path / "sft.safetensors")
+        config.initial_sft_checkpoint = str(tmp_path / "sft.safetensors")
+    sft = build_pi05_config(config).sft_settings
+    settings = dict(model=json.loads(config.to_json_best_effort()), task=checkpoint_task_settings(task),
+                    sft=sft, replan_steps=3)
+    (run / "settings.json").write_text(json.dumps(settings))
+    step = run / "checkpoints/43"
+
+    def weight(n):
+        return {"kernel": np.array([n], np.float32)}
+
+    with ocp.PyTreeCheckpointer() as writer:
+        writer.save(step / "agent", dict(actor_train_state=dict(params=actor if live_actor else {}),
+                                         target_critic=dict(params=weight(3))))
+        writer.save(step / "params", dict(actor_params=weight(-1) if live_actor else actor,
+                                          batch_encoder_params=weight(1), edit_actor_params=weight(2),
+                                          critic_params=weight(-3)))
+    path = tmp_path / "expo.safetensors"
+    export_expo(run, 43, path)
+    run.rename(tmp_path / "absent-run")
+    root.rename(tmp_path / "absent-sft")
+    (tmp_path / "sft.safetensors").unlink(missing_ok=True)
+    args = parse_args(["--policy", "expo", "--weights", str(path), "--output_dir", str(tmp_path / "eval")])
+    model, replan, pi05 = evaluation_config(args, task)
+    assert replan == 3 and model.N == config.N and pi05.sft_settings == sft
+    class TinyPolicy(struct.PyTreeNode):
+        actor: object = struct.field(pytree_node=False)
+        batch_encoder: dict
+        edit_actor: dict
+        target_critic: dict
+
+        def sample_actions(self, observation, rng):
+            values = [self.actor.kernel[0], self.batch_encoder["kernel"][0],
+                      self.edit_actor["kernel"][0], self.target_critic["kernel"][0]]
+            return np.tile(values + [0] * 3, (3, 1)), rng, {}
+
+    def create(pi05, task, seed, replan_steps, *, mesh):
+        loaded = pi05.train_config.weight_loader.load(initial)
+        stub = SimpleNamespace(kernel=loaded["dense"]["kernel"],
+                               infer_sharding=jax.sharding.SingleDeviceSharding(jax.devices()[0]))
+        return TinyPolicy(stub, weight(0), weight(0), weight(0))
+
+    monkeypatch.setattr(EXPOPolicy, "create", create)
+    sample, identity = load_policy(args, pi05, task, replan)
+    assert identity["step"] == 43
+    np.testing.assert_array_equal(sample(0, {})[0, :4], [actor["dense"]["kernel"][0], 1, 2, 3])
+    args.replan_steps = 4
+    with pytest.raises(ValueError, match="saved replan_steps"):
+        evaluation_config(args, task)

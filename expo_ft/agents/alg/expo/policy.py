@@ -34,7 +34,7 @@ class EXPOPolicy(struct.PyTreeNode):
     critic_camera_keys: tuple = struct.field(pytree_node=False)
 
     @classmethod
-    def create(cls, pi05, task, seed, replan_steps):
+    def create(cls, pi05, task, seed, replan_steps, *, mesh=None):
         """Initialize a rollout worker from the same SFT base, without constructing a learner."""
         from expo_ft.agents.vla.pi05 import Pi05Agent
         from openpi.training import sharding
@@ -42,7 +42,8 @@ class EXPOPolicy(struct.PyTreeNode):
         config, options = pi05.train_config, pi05.agent_kwargs
         if not 0 < replan_steps <= config.model.action_horizon:
             raise ValueError("Require 0 < replan_steps <= model action horizon")
-        mesh = jax.make_mesh((1, 1), (sharding.BATCH_AXIS, sharding.FSDP_AXIS), devices=jax.devices()[:1])
+        if mesh is None:
+            mesh = jax.make_mesh((1, 1), (sharding.BATCH_AXIS, sharding.FSDP_AXIS), devices=jax.devices()[:1])
         freeze_encoder = options.get("freeze_pi05_encoder", False)
         init_rng, _ = jax.random.split(jax.random.PRNGKey(seed))
         actor, state, _ = Pi05Agent.initialize(

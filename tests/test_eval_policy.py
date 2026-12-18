@@ -68,6 +68,8 @@ def policy_setup(monkeypatch, tmp_path):
             rng, _ = jax.random.split(rng)
             return actor.process_transformed_outputs(actions)[0], rng, {}
 
+    Agent.actor = actor
+
     def build(*args):
         return actor, state, None, {}, {}
 
@@ -94,7 +96,7 @@ def policy_setup(monkeypatch, tmp_path):
     module("expo_ft.agents.alg.expo", EXPOPolicy=Agent, load_agent=lambda *args: Agent(), restore_checkpoint=restore)
     (tmp_path / "checkpoints").mkdir()
     args = SimpleNamespace(policy="sft", seed=23, fsdp_devices=1, robot_ids=[0, 1],
-                           sft_checkpoint=tmp_path / "sft", training_run=tmp_path, checkpoint_step=None)
+                           sft_checkpoint=tmp_path / "sft", weights=None, training_run=tmp_path, checkpoint_step=None)
     task = ConfigDict(dict(language_instruction="pick cube", edit_action_xyzg=True, image_size=(6, 8)))
     observation = {key: np.full((6, 8, 3), 128, np.uint8) for key in IMAGE_KEYS}
     observation.update(cartesian_position=np.zeros(6), gripper_position=np.zeros(1), prompt="pick cube")

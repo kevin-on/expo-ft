@@ -22,6 +22,7 @@ def parse_args(argv=None):
     parser.add_argument("--policy", choices=("sft", "expo"), required=True)
     parser.add_argument("--sft_checkpoint", type=Path, help="Full SFT step directory or compact SFT weights.")
     parser.add_argument("--base_params", type=Path, help="Local Pi0.5 base params/ for compact weights.")
+    parser.add_argument("--weights", type=Path, help="Compact EXPO .safetensors file.")
     parser.add_argument("--training_run", type=Path, help="EXPO run containing settings.json and checkpoints/.")
     parser.add_argument("--checkpoint_step", type=int, help="EXPO transition count; defaults to latest.")
     parser.add_argument("--config_task", default="configs/task/pick.py")
@@ -44,11 +45,14 @@ def parse_args(argv=None):
     if min(args.num_episodes, args.fsdp_devices, args.rpc_timeout) <= 0:
         parser.error("num_episodes, fsdp_devices and rpc_timeout must be positive")
     if args.policy == "sft":
-        if args.sft_checkpoint is None or args.training_run is not None or args.checkpoint_step is not None:
+        if (args.sft_checkpoint is None or args.training_run is not None or args.weights is not None
+                or args.checkpoint_step is not None):
             parser.error("SFT requires --sft_checkpoint and does not use EXPO checkpoint options")
     elif args.policy == "expo":
-        if args.training_run is None or args.sft_checkpoint is not None:
-            parser.error("EXPO requires --training_run and its saved SFT configuration")
+        if (args.training_run is None) == (args.weights is None) or args.sft_checkpoint is not None:
+            parser.error("EXPO requires exactly one of --training_run or --weights and no --sft_checkpoint")
+        if args.weights is not None and args.checkpoint_step is not None:
+            parser.error("--checkpoint_step applies only to --training_run")
     else:
         parser.error(f"Unsupported policy: {args.policy}")
     return args
@@ -69,7 +73,13 @@ def evaluation_config(args, task):
         pi05 = Pi05Config(sft, sft.data.model_image_resize,
                           dict(freeze_pi05_encoder=config.freeze_pi05_encoder), settings)
     elif args.policy == "expo":
-        saved = json.loads((args.training_run / "settings.json").read_text())
+        if args.weights is not None:
+            from expo_ft.utils.compact_checkpoint import CompactCheckpoint
+
+            weights = CompactCheckpoint(args.weights.expanduser(), "expo")
+            saved = weights.metadata
+        else:
+            saved = json.loads((args.training_run / "settings.json").read_text())
         if saved["task"] != checkpoint_task_settings(task):
             raise ValueError("Evaluation task must match the saved EXPO task settings")
         config = ConfigDict(saved["model"])
@@ -78,9 +88,17 @@ def evaluation_config(args, task):
             raise ValueError("EXPO evaluation must use the saved replan_steps")
         if config.model_cls != "EXPOLearner":
             raise ValueError("Expected EXPO configuration")
-        pi05 = build_pi05_config(config, resume=True)
-        if pi05.sft_settings is not None and saved.get("sft") != pi05.sft_settings:
-            raise ValueError("Missing or mismatched SFT config or normalization in settings.json")
+        if args.weights is not None:
+            from expo_ft.utils.train_utils import compact_model_config
+
+            sft, settings = compact_model_config(weights, args.base_params)
+            if settings["norm_sha256"] != saved["norm_sha256"]:
+                raise ValueError("EXPO normalization hash mismatch")
+            pi05 = Pi05Config(sft, sft.data.model_image_resize, dict(config), settings)
+        else:
+            pi05 = build_pi05_config(config, resume=True)
+            if pi05.sft_settings is not None and saved.get("sft") != pi05.sft_settings:
+                raise ValueError("Missing or mismatched SFT config or normalization in settings.json")
     else:
         raise ValueError(f"Unsupported policy: {args.policy}")
     if replan_steps <= 0:
@@ -88,10 +106,49 @@ def evaluation_config(args, task):
     return config, replan_steps, pi05
 
 
+def _full_expo_policy(args, pi05, task, replan_steps, dummy, mesh, data_sharding, replicated):
+    from expo_ft.agents import initialize_checkpoint_dir
+    from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS, stack_critic_cameras
+    from expo_ft.agents.alg.expo import EXPOPolicy, load_agent, restore_checkpoint
+    from expo_ft.agents.vla.pi05 import build_pi05
+
+    resize = pi05.resize_size
+    action_dim = pi05.train_config.data.output_action_dim
+    directory = (args.training_run / "checkpoints").expanduser().resolve()
+    if not directory.is_dir():
+        raise FileNotFoundError(directory)
+    manager, _ = initialize_checkpoint_dir(directory, keep_period=None, overwrite=False, resume=True)
+    try:
+        steps = tuple(manager.all_steps())
+        if not steps:
+            raise ValueError("No completed EXPO checkpoint")
+        step = max(steps) if args.checkpoint_step is None else args.checkpoint_step
+        if step not in steps:
+            raise ValueError(f"Checkpoint step {step} is not available")
+        actor, state, target, kwargs, metadata = build_pi05(
+            pi05, args.seed, mesh, data_sharding, replicated, True, task.language_instruction)
+        # Match training's padded state and critic image shapes using the saved transforms.
+        inputs = actor.process_raw_inputs(dummy.copy(), action_dim, resize)
+        cameras = tuple(task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
+        observation = stack_critic_cameras(inputs["image"], cameras)[0]
+        robot_state = inputs["state"][0]
+        actor.action_dim, actor.state_dim = action_dim, robot_state.shape[-1]
+        kwargs["critic_camera_keys"] = cameras
+        agent = load_agent(args.seed, observation, np.zeros(action_dim), robot_state,
+                           actor, state, target, kwargs, metadata, mesh, data_sharding,
+                           replicated, True, replan_steps, task.language_instruction,
+                           task.edit_action_xyzg)
+        agent = restore_checkpoint(manager, agent, step=step)
+        policy = EXPOPolicy.from_learner(agent)
+    finally:
+        manager.close()
+    return policy, dict(path=str(directory), step=step)
+
+
 def load_policy(args, pi05, task, replan_steps):
     """Return a sampler and checkpoint identity; no dataset or replay is needed."""
     import jax
-    from expo_ft.agents.vla.pi05 import Pi05Agent, build_pi05
+    from expo_ft.agents.vla.pi05 import Pi05Agent
     from openpi.training import sharding
 
     if jax.process_count() != 1:
@@ -126,44 +183,25 @@ def load_policy(args, pi05, task, replan_steps):
 
         checkpoint = dict(path=str(args.sft_checkpoint.expanduser().resolve()))
     elif args.policy == "expo":
-        from expo_ft.agents import initialize_checkpoint_dir
-        from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS, stack_critic_cameras
-        from expo_ft.agents.alg.expo import EXPOPolicy, load_agent, restore_checkpoint
+        if args.weights is not None:
+            from expo_ft.agents.alg.expo import EXPOPolicy
 
-        directory = (args.training_run / "checkpoints").expanduser().resolve()
-        if not directory.is_dir():
-            raise FileNotFoundError(directory)
-        manager, _ = initialize_checkpoint_dir(directory, keep_period=None, overwrite=False, resume=True)
-        try:
-            steps = tuple(manager.all_steps())
-            if not steps:
-                raise ValueError("No completed EXPO checkpoint")
-            step = max(steps) if args.checkpoint_step is None else args.checkpoint_step
-            if step not in steps:
-                raise ValueError(f"Checkpoint step {step} is not available")
-            actor, state, target, kwargs, metadata = build_pi05(
-                pi05, args.seed, mesh, data_sharding, replicated, True, task.language_instruction)
-            # Match training's padded state and critic image shapes using the saved transforms.
-            inputs = actor.process_raw_inputs(dummy.copy(), action_dim, resize)
-            cameras = tuple(task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
-            observation = stack_critic_cameras(inputs["image"], cameras)[0]
-            robot_state = inputs["state"][0]
-            actor.action_dim, actor.state_dim = action_dim, robot_state.shape[-1]
-            kwargs["critic_camera_keys"] = cameras
-            agent = load_agent(args.seed, observation, np.zeros(action_dim), robot_state,
-                               actor, state, target, kwargs, metadata, mesh, data_sharding,
-                               replicated, True, replan_steps, task.language_instruction,
-                               task.edit_action_xyzg)
-            agent = restore_checkpoint(manager, agent, step=step)
-            policy = EXPOPolicy.from_learner(agent)
-        finally:
-            manager.close()
+            weights = sft_config.weight_loader.checkpoint
+            policy = EXPOPolicy.create(pi05, task, args.seed, replan_steps, mesh=mesh)
+            # create() already loaded the complete actor through the OpenPI loader.
+            networks = weights.restore_networks(dict(batch_encoder=policy.batch_encoder,
+                                                     edit_actor=policy.edit_actor,
+                                                     target_critic=policy.target_critic))
+            policy = policy.replace(**jax.device_put(networks, policy.actor.infer_sharding))
+            checkpoint = dict(path=str(args.weights.expanduser().resolve()), step=weights.metadata["step"])
+        else:
+            policy, checkpoint = _full_expo_policy(args, pi05, task, replan_steps, dummy,
+                                                   mesh, data_sharding, replicated)
+        actor = policy.actor
 
         def sample(rng, observation):
             actions, rng, _ = policy.sample_actions(observation, rng)
             return actions, rng
-
-        checkpoint = dict(path=str(directory), step=step)
     else:
         raise ValueError(f"Unsupported policy: {args.policy}")
 

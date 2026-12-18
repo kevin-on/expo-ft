@@ -46,6 +46,10 @@ def _restore_pi05_params(params_path: str) -> Any:
                 ),
             ),
         )[top]
+    return pure_actor_params(restored)
+
+
+def pure_actor_params(restored):
     # nnx.State leaves end with a "value" key; strip it to match the pure dict
     # the reference params use (same convention as openpi's restore_params).
     flat = traverse_util.flatten_dict(restored)
