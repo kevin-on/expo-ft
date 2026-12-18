@@ -214,7 +214,7 @@ def open_learner(args, stack, on_episode=None):
         raise ValueError("This entrypoint supports the DROID task format")
     paths = demo_paths(args)
     run_dir = Path(args.output_dir).resolve() / args.run_name
-    pi05 = build_pi05_config(args.config)
+    pi05 = build_pi05_config(args.config, args.base_params, resume=args.resume)
     settings = training_settings(args, run_dir, pi05.sft_settings)
     camera_keys = tuple(settings["task"]["critic_camera_keys"])
     views = settings["camera_views"]

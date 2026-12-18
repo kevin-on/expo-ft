@@ -85,9 +85,9 @@ def task_config():
 def fake_pi05(monkeypatch):
     sft = dict(resolved={"model": "test"}, norm_sha256="test")
     monkeypatch.setitem(sys.modules, "expo_ft.utils.train_utils", SimpleNamespace(
-        load_sft_checkpoint=lambda _: (SimpleNamespace(data=SimpleNamespace(model_image_resize=4)), sft),
+        load_sft_checkpoint=lambda _, base: (SimpleNamespace(data=SimpleNamespace(model_image_resize=4)), sft),
         Pi05Config=lambda *args: SimpleNamespace(),
-        build_pi05_config=lambda config: SimpleNamespace(config=config, sft_settings=sft),
+        build_pi05_config=lambda config, resume: SimpleNamespace(config=config, sft_settings=sft),
     ))
     return sft
 

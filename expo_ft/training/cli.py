@@ -6,6 +6,7 @@ from ml_collections import config_flags
 def define_common_flags():
     config_flags.DEFINE_config_file("config", "configs/model/multi_robot_pi_config.py", "EXPO-FT model config.", lock_config=False)
     config_flags.DEFINE_config_file("config_task", "configs/task/pick.py", "Shared task config.", lock_config=False)
+    flags.DEFINE_string("base_params", None, "Local Pi0.5 base params/ for a compact SFT checkpoint.")
     flags.DEFINE_string("run_name", None, "Run directory name.", required=True)
     flags.DEFINE_string("output_dir", "logs", "Run directory parent.")
     flags.DEFINE_multi_integer("robot_ids", [0, 1], "Ordered physical robot IDs: --robot_ids 0, 1, or 0 1.",

@@ -12,6 +12,14 @@ from safetensors import safe_open
 from safetensors.numpy import save_file
 
 
+def actor_filter(config):
+    # OpenPI averages even frozen BF16 weights into the SFT EMA. Rounding can
+    # change them, so a local base cannot reproduce an EMA actor exactly.
+    if config.ema_decay is not None:
+        return nnx.Param
+    return config.trainable_filter
+
+
 def _split_actor(actor, trainable_filter):
     trainable = nnx.filterlib.to_predicate(trainable_filter)
     trained, frozen = {}, {}
@@ -25,6 +33,8 @@ def _split_actor(actor, trainable_filter):
 
 def _base_hash(frozen):
     # Match the frozen dtype in pi05_init_train_state, even for FP32 source weights.
+    if not frozen:
+        return None
     digest = hashlib.sha256()
     for key, value in sorted(frozen.items()):
         digest.update(json.dumps([key, value.shape]).encode())

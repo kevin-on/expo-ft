@@ -74,7 +74,7 @@ def run_split(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "open_collection", open_collection)
     monkeypatch.setattr(runner, "finish_round", finish)
     monkeypatch.setattr(train_utils, "set_compilation_cache_dir", lambda tag: None)
-    monkeypatch.setattr(train_utils, "build_pi05_config", lambda cfg: SimpleNamespace(sft_settings={"id": 42}))
+    monkeypatch.setattr(train_utils, "build_pi05_config", lambda cfg, base: SimpleNamespace(sft_settings={"id": 42}))
     monkeypatch.setattr(EXPOPolicy, "create", lambda *args: Model(events))
 
     def run():

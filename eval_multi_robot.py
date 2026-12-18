@@ -20,7 +20,8 @@ from expo_ft.env.robot_eval import evaluate
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", choices=("sft", "expo"), required=True)
-    parser.add_argument("--sft_checkpoint", type=Path, help="Full SFT step directory (SFT evaluation).")
+    parser.add_argument("--sft_checkpoint", type=Path, help="Full SFT step directory or compact SFT weights.")
+    parser.add_argument("--base_params", type=Path, help="Local Pi0.5 base params/ for compact weights.")
     parser.add_argument("--training_run", type=Path, help="EXPO run containing settings.json and checkpoints/.")
     parser.add_argument("--checkpoint_step", type=int, help="EXPO transition count; defaults to latest.")
     parser.add_argument("--config_task", default="configs/task/pick.py")
@@ -64,7 +65,7 @@ def evaluation_config(args, task):
         config = multi_robot_pi_config.get_config()
         config.initial_sft_checkpoint = str(args.sft_checkpoint.expanduser().resolve())
         replan_steps = 8 if args.replan_steps is None else args.replan_steps
-        sft, settings = load_sft_checkpoint(config.initial_sft_checkpoint)
+        sft, settings = load_sft_checkpoint(config.initial_sft_checkpoint, args.base_params)
         pi05 = Pi05Config(sft, sft.data.model_image_resize,
                           dict(freeze_pi05_encoder=config.freeze_pi05_encoder), settings)
     elif args.policy == "expo":
@@ -77,7 +78,7 @@ def evaluation_config(args, task):
             raise ValueError("EXPO evaluation must use the saved replan_steps")
         if config.model_cls != "EXPOLearner":
             raise ValueError("Expected EXPO configuration")
-        pi05 = build_pi05_config(config)
+        pi05 = build_pi05_config(config, resume=True)
         if pi05.sft_settings is not None and saved.get("sft") != pi05.sft_settings:
             raise ValueError("Missing or mismatched SFT config or normalization in settings.json")
     else:

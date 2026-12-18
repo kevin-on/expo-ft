@@ -107,7 +107,7 @@ def test_actor_and_replays_share_one_sft_restore(sft_checkpoint, monkeypatch):
 
 def test_sft_eval_uses_saved_recipe_without_online_optimizer(sft_checkpoint):
     _, source, root, _ = sft_checkpoint
-    args = SimpleNamespace(policy="sft", sft_checkpoint=root, replan_steps=3)
+    args = SimpleNamespace(policy="sft", sft_checkpoint=root, base_params=None, replan_steps=3)
     _, _, pi05 = evaluation_config(args, pick.get_config())
     assert pi05.train_config.optimizer == source.optimizer
     assert pi05.train_config.lr_schedule == source.lr_schedule
@@ -184,3 +184,48 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
     args[args.index("--data.model-image-resize") + 1] = "128"
     recipe.write_text(json.dumps(checkpoint_config.make_record(openpi_config.cli(args), args)))
     expect_rejection()
+
+
+@pytest.mark.parametrize("ema", [False, True])
+def test_compact_sft_initializes_online_and_eval_without_original_assets(sft_checkpoint, tmp_path, ema):
+    from scripts.export_compact_checkpoint import export_sft
+
+    config, _, root, params = sft_checkpoint
+    # Use the real LoRA filter and an Orbax base with no adapter weights.
+    args = checkpoint_config.read_record(root)["config_args"]
+    args[0] = "expo_pi05_droid_lora_finetune_sft_cartesian_state"
+    if not ema:
+        args = args[:args.index("--ema-decay")]
+    (root / "assets/config.json").write_text(json.dumps(checkpoint_config.make_record(openpi_config.cli(args), args)))
+    # Even a frozen value of 7 can become 6.96875 under BF16 EMA arithmetic.
+    kernel = np.array([6.96875 if ema else 7], dtype=jnp.bfloat16)
+    actor = {"llm": {"kernel": kernel, "lora_a": params["dense"]["kernel"]}}
+    base = tmp_path / "base"
+    with ocp.PyTreeCheckpointer() as checkpointer:
+        checkpointer.save(root / "params", {"params": actor}, force=True)
+        checkpointer.save(base, {"params": {"llm": {"kernel": np.array([7], np.float32)}}})
+    full = build_pi05_config(config)
+    path = tmp_path / "sft.safetensors"
+    export_sft(root, path)
+    root.rename(tmp_path / "unavailable")
+    config.initial_sft_checkpoint = str(path)
+    if ema:
+        base = None
+    else:
+        with pytest.raises(ValueError, match="--base_params"):
+            build_pi05_config(config)
+        assert build_pi05_config(config, resume=True).sft_settings == full.sft_settings
+    compact = build_pi05_config(config, base)
+    evaluation = SimpleNamespace(policy="sft", sft_checkpoint=path, base_params=base, replan_steps=3)
+    _, _, eval_pi05 = evaluation_config(evaluation, pick.get_config())
+    assert compact.train_config.optimizer == full.train_config.optimizer
+    for pi05 in (compact, eval_pi05):
+        assert pi05.sft_settings == full.sft_settings
+        restored = pi05.train_config
+        assert restored.model == full.train_config.model
+        data = restored.data.create_base_config(tmp_path, restored.model)
+        np.testing.assert_array_equal(data.norm_stats["state"].mean, np.arange(7))
+        loaded = restored.weight_loader.load(actor)
+        for name, expected in actor["llm"].items():
+            assert loaded["llm"][name].dtype == expected.dtype
+            np.testing.assert_array_equal(loaded["llm"][name], expected)

@@ -147,28 +147,75 @@ def get_batch_info(batch: Dict[str, Any]) -> Dict[str, float]:
     }
 
 
-def load_sft_checkpoint(checkpoint):
-    """Return the checkpoint-backed model config and the original recipe for settings.json."""
+def sft_norm_path(root, config):
+    data = config.data
+    return root / "assets" / (data.assets.asset_id or data.repo_id) / "norm_stats.json"
+
+
+class CompactWeightLoader:
+    """Supply OpenPI's weight loader with a complete actor, including local frozen weights."""
+
+    def __init__(self, checkpoint, base_params, trainable_filter):
+        self.checkpoint = checkpoint
+        self.base_params = base_params
+        self.trainable_filter = trainable_filter
+
+    def load(self, params):
+        base = _restore_pi05_params(self.base_params) if self.checkpoint.metadata["frozen_sha256"] else {}
+        return self.checkpoint.restore_actor(base, params, self.trainable_filter)
+
+
+def compact_model_config(checkpoint, base_params, *, resume=False):
+    from openpi.shared import normalize
+    from openpi.training import checkpoint_config
+
+    from expo_ft.utils.compact_checkpoint import actor_filter
+
+    record = checkpoint.metadata
+    config = checkpoint_config.restore(record["recipe"])
+    norm = record["normalization"]
+    if not resume and record["frozen_sha256"]:
+        if not base_params or not pathlib.Path(base_params).expanduser().is_dir():
+            raise ValueError("Compact weights require --base_params pointing to Pi0.5 base params/")
+        base_params = pathlib.Path(base_params).expanduser().resolve()
+
+    # Keep the original DROID transform factory. Only the source of its stats changes.
+    class EmbeddedData(openpi_config.LeRobotDROIDDataConfig):
+        def _load_norm_stats(self, assets_dir, asset_id):
+            return normalize.deserialize_json(norm)
+
+    data = EmbeddedData(**{f.name: getattr(config.data, f.name) for f in dataclasses.fields(config.data)})
+    loader = CompactWeightLoader(checkpoint, base_params, actor_filter(config))
+    settings = dict(resolved=record["recipe"]["resolved"], norm_sha256=hashlib.sha256(norm.encode()).hexdigest())
+    return dataclasses.replace(config, data=data, weight_loader=loader, ema_decay=None), settings
+
+
+def load_sft_checkpoint(checkpoint, base_params=None, *, resume=False):
+    """Resolve the same SFT model and preprocessing for full and compact weights."""
     from openpi.training import checkpoint_config
 
     if not checkpoint:
-        raise ValueError("Set initial_sft_checkpoint to a full SFT step directory")
+        raise ValueError("Set initial_sft_checkpoint to an SFT step directory or .safetensors file")
     root = pathlib.Path(checkpoint).expanduser().resolve()
-    config = checkpoint_config.load(root)
-    data = config.data
-    if not data.use_cartesian_state or data.output_action_dim != 7:
+    if root.is_file():
+        from expo_ft.utils.compact_checkpoint import CompactCheckpoint
+
+        config, settings = compact_model_config(CompactCheckpoint(root, "sft"), base_params, resume=resume)
+    else:
+        config = checkpoint_config.load(root)
+        norm_path = sft_norm_path(root, config)
+        if not (root / "params").is_dir() or not norm_path.is_file():
+            raise ValueError("SFT checkpoint must contain params/ and its declared normalization asset")
+        settings = dict(resolved=checkpoint_config.describe(config),
+                        norm_sha256=hashlib.sha256(norm_path.read_bytes()).hexdigest())
+        # The step's params already contain the weights selected for inference.
+        config = dataclasses.replace(
+            checkpoint_config.with_assets(config, root),
+            weight_loader=FlexibleCheckpointWeightLoader(str(root / "params")),
+            ema_decay=None,
+        )
+    if not config.data.use_cartesian_state or config.data.output_action_dim != 7:
         raise ValueError("Multi-robot EXPO requires Cartesian state and 7D velocity actions")
-    norm_path = root / "assets" / (data.assets.asset_id or data.repo_id) / "norm_stats.json"
-    if not (root / "params").is_dir() or not norm_path.is_file():
-        raise ValueError("SFT checkpoint must contain params/ and its declared normalization asset")
-    settings = dict(resolved=checkpoint_config.describe(config),
-                    norm_sha256=hashlib.sha256(norm_path.read_bytes()).hexdigest())
-    # The step's params already contain the weights selected for inference.
-    config = dataclasses.replace(
-        checkpoint_config.with_assets(config, root),
-        weight_loader=FlexibleCheckpointWeightLoader(str(root / "params")),
-        ema_decay=None,
-    )
     return config, settings
 
 
@@ -180,14 +227,15 @@ class Pi05Config:
     sft_settings: dict | None = None
 
 
-def build_pi05_config(config):
+def build_pi05_config(config, base_params=None, *, resume=False):
     """Resolve the Pi05 train state settings once for training or EXPO restore."""
     agent_kwargs = dict(config)
     agent_kwargs.pop("model_cls")
     if "initial_sft_checkpoint" in agent_kwargs:
         from openpi.training import optimizer
 
-        sft_config, settings = load_sft_checkpoint(agent_kwargs.pop("initial_sft_checkpoint"))
+        sft_config, settings = load_sft_checkpoint(
+            agent_kwargs.pop("initial_sft_checkpoint"), base_params, resume=resume)
 
         # SFT owns the model and transforms; EXPO owns the online optimizer.
         learning_rate = agent_kwargs.pop("pi05_learning_rate")

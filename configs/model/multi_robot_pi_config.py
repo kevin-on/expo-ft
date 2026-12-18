@@ -7,7 +7,7 @@ def get_config():
     for key in ("pi05_config_name", "pi05_resize_size", "pi05_weight_loader_path",
                 "pi05_assets_dir", "pi05_asset_id"):
         del config[key]
-    config.initial_sft_checkpoint = ""  # Full SFT step directory containing params/ and assets/.
+    config.initial_sft_checkpoint = ""  # Full SFT step directory or compact SFT .safetensors file.
     config.pi05_learning_rate = 2.5e-5  # Separate from the EXPO edit actor_lr.
     config.pi05_adam_b1 = 0.9
     config.pi05_adam_b2 = 0.95

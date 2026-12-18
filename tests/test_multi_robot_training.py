@@ -145,7 +145,7 @@ class Batches:
 
 def arguments(**overrides):
     return SimpleNamespace(**dict(
-        max_steps=10, replan_steps=2, num_updates=2, warmup_episodes=0,
+        max_steps=10, replan_steps=2, num_updates=2, warmup_episodes=0, base_params=None,
         batch_size=1, utd_ratio=7, config_task=SimpleNamespace(control_hz=100000),
         rollout_dashboard=False, rollout_mode="auto", offline_ratio=0, robot_dataset_path=[], robot_ids=[0, 1],
     ) | overrides)
@@ -1000,7 +1000,7 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
 
     module("expo_ft.env.env_client", EnvClientWrapper=connect)
     module("expo_ft.utils.train_utils", init_logging=lambda: None, init_wandb=lambda *a: None,
-           build_pi05_config=lambda _: SimpleNamespace(sft_settings=None),
+           build_pi05_config=lambda _, base, resume: SimpleNamespace(sft_settings=None),
            set_compilation_cache_dir=lambda *a: None)
     module("openpi")
     module("openpi.training")

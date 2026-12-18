@@ -148,7 +148,7 @@ def run_rollout_worker(args, learner_link, session_id):
         validate_action_space(args.config_task)
         views = expected_camera_views(args.robot_ids)
         set_compilation_cache_dir("expo-rollout")
-        pi05 = build_pi05_config(args.config)
+        pi05 = build_pi05_config(args.config, args.base_params)
         policy = EXPOPolicy.create(pi05, args.config_task, args.seed, args.replan_steps)
         identity = snapshot.contract(args, views, pi05.sft_settings, policy.actor_state.params,
                                      policy.actor.train_config.trainable_filter, snapshot.policy_template(policy))
