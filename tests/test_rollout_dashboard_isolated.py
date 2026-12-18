@@ -26,6 +26,28 @@ collect_round = namespace['collect_round']
 
 
 class DashboardTests(unittest.TestCase):
+    def test_semantic_commands_match_keys_and_do_not_toggle_on_repeat(self):
+        cli, api = Dashboard(2, 80), Dashboard(2, 80)
+        for ui in (cli, api):
+            ui.ready(0, 42)
+        for key, args in [(b'0', ('start', 0)), (b'0', ('discard', 0)),
+                          (b't', ('reset', 1)), (b'm', ('auto',)), (b'm', ('manual',)),
+                          (b'q', ('stop',))]:
+            cli.handle_key(key)
+            self.assertTrue(api.command(*args))
+            self.assertEqual(cli.snapshot(), api.snapshot())
+        ui = Dashboard(1, 80)
+        ui.ready(0, 42)
+        before = ui.snapshot()
+        self.assertTrue(ui.command('start', 0))
+        self.assertFalse(ui.command('start', 0))
+        self.assertEqual(before['robots'][0]['status'], 'ready')
+        self.assertEqual(ui.snapshot()['robots'][0]['status'], 'starting')
+        for args in [('start', -1), ('reset', True), ('discard', 1), ('start',),
+                     ('stop', 0), ('invalid',)]:
+            with self.assertRaises(ValueError):
+                ui.command(*args)
+
     def test_hz_display_includes_human_control_and_resets_each_round(self):
         ui = Dashboard(2, 80)
         ui.ready(0, 0)

@@ -50,17 +50,21 @@ class FrameTests(unittest.TestCase):
                 task = Task(env=create, env_name='droid', env_type='droid', language_instruction='test')
                 config = {} if settings is None else {'model_frame': settings}
                 ws = WS()
+                dashboard = Mock()
                 with patch.dict(run_client._env_storage, {}, clear=True), \
                      patch.object(run_client, '_robot_config', config), \
                      patch.object(run_client, '_task_config', None), \
                      patch.object(run_client, 'load_task_config', return_value=task):
-                    asyncio.run(run_client._handle_environment_request(ws))
+                    asyncio.run(run_client._handle_environment_request(ws, dashboard))
+                dashboard.clear.assert_called_once_with()
                 if valid:
                     create.assert_called_once()
+                    dashboard.register.assert_called_once_with(ws.reply['env_id'], environment)
                     self.assertEqual(ws.reply['status'], 'success')
                     self.assertEqual(environment._model_frame.coordinates, settings['mirror_robot_coordinates'])
                 else:
                     create.assert_not_called()
+                    dashboard.register.assert_not_called()
                     self.assertEqual(ws.reply['status'], 'error')
                     self.assertIn('explicitly', ws.reply['message'])
 

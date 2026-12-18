@@ -1,5 +1,6 @@
 """Persistent receive/save TUI; each eval owns a separate, disposable GPU process."""
 import argparse
+from copy import deepcopy
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -216,9 +217,13 @@ class EvalProcess:
             if child is not None: child.close()
 
     def command(self, command, **kwargs):
-        if self.process.poll() is None:
-            try: send_packet(self.sock,dict(command=command,**kwargs))
-            except (BrokenPipeError,OSError): pass
+        if self.process.poll() is not None:
+            return False
+        try:
+            send_packet(self.sock, dict(command=command, **kwargs))
+        except (OSError, EOFError):
+            return False
+        return True
 
     def poll(self):
         while select.select([self.sock],[],[],0)[0]:
@@ -235,6 +240,132 @@ class EvalProcess:
         if self.log: self.log.close();self.log=None
         if self.sock: self.sock.close();self.sock=None
         self.session.end_eval()
+
+
+class EvalControls:
+    """Shared by input adapters on the receiver's main loop."""
+    def __init__(self, session, options):
+        self.session, self.options = session, options
+        self.launcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix='eval-start')
+        self.launch = self.worker = self.writer = self.episode_input = None
+
+    def poll(self):
+        if self.launch is not None and self.launch.done():
+            try: self.worker = self.launch.result()
+            except Exception as exc: self.session.notice = str(exc)
+            self.launch = None
+        if self.worker and self.worker.poll():
+            self.worker = None
+
+    def snapshot(self):
+        state = self.session.snapshot()
+        if state['meta']:
+            # The checkpoint also contains config files, which aren't display data.
+            state['meta'] = {k: state['meta'][k] for k in ('training_run_id', 'checkpoint_path', 'kind')}
+        result = dict(state, episodes=self.options['episodes'], selected_robots=self.options['robots'],
+                    launching=self.launch is not None, prompting=self.episode_input is not None,
+                    worker=self.worker.status if self.worker else None)
+        return deepcopy(result)
+
+    def _idle(self):
+        return (self.session.mode == 'receive' and self.worker is None and self.launch is None
+                and self.episode_input is None and not (self.writer and self.writer.is_alive()))
+
+    def command(self, action, robot=None, episodes=None):
+        """Return whether submitted. The worker rechecks robot state at execution."""
+        if action in ('start', 'reset', 'discard'):
+            if type(robot) is not int or robot not in (0, 1):
+                raise ValueError('Expected robot 0 or 1')
+            if robot not in self.options['robots']: return False
+        elif robot is not None:
+            raise ValueError(f'{action} does not take a robot')
+        if action == 'begin':
+            if type(episodes) is not int or episodes < 1:
+                raise ValueError('Enter a positive episode count')
+        elif episodes is not None:
+            raise ValueError(f'{action} does not take an episode count')
+
+        if action in ('arm', 'disarm', 'save', 'begin'):
+            s = self.session
+            with s.lock:
+                if not self._idle(): return False
+                if action in ('arm', 'disarm'):
+                    return s.receive_armed == (action == 'arm') or s.toggle_receive()
+                if s.payload is None or (action == 'begin' and s.saved != 'Saved'): return False
+                s.receive_armed = False
+                if action == 'save':
+                    if s.saved == 'Saved':
+                        return s.persist()
+                    self.writer = threading.Thread(target=s.persist)
+                    self.writer.start()
+                elif action == 'begin':
+                    self.options = dict(self.options, episodes=episodes)
+                    self.launch = self.launcher.submit(EvalProcess, s, dict(self.options))
+                return True
+
+        if action not in ('start', 'start_all', 'reset', 'discard', 'stop'):
+            raise ValueError(f'Unknown eval command: {action}')
+        if not self.worker: return False
+        # Only the worker sees live robot state. Its last published status
+        # may already be stale when a key or a dashboard command arrives.
+        if action == 'start':
+            return self.worker.command('start', robots=[robot])
+        elif action == 'start_all':
+            return self.worker.command('start', robots=self.options['robots'])
+        elif action in ('discard', 'reset'):
+            return self.worker.command(action, robot=robot)
+        elif action == 'stop':
+            return self.worker.command('stop')
+
+    def handle_key(self, key):
+        """Return False to exit the receiver."""
+        s = self.session
+        if self.episode_input is not None:
+            if not key or key == b'\x03': return False
+            if key == b'\x1b':
+                self.episode_input = None
+                s.notice = 'Eval cancelled'
+            elif key in (b'\r', b'\n'):
+                episodes = int(self.episode_input) if self.episode_input else self.options['episodes']
+                if episodes < 1:
+                    s.notice = 'Enter a positive episode count'
+                else:
+                    self.episode_input = None
+                    self.command('begin', episodes=episodes)
+            elif key in (b'\x7f', b'\x08'):
+                self.episode_input = self.episode_input[:-1]
+            elif b'0' <= key <= b'9' and len(self.episode_input) < 9:
+                self.episode_input += key.decode('ascii')
+        elif self.worker:
+            if key in (b'\x1b', b'q', b'\x03'): self.command('stop')
+            elif key.lower() in (b'd', b'f'): self.command('discard', {b'd': 0, b'f': 1}[key.lower()])
+            elif key in (b'r', b't'): self.command('reset', {b'r': 0, b't': 1}[key])
+            elif key == b' ': self.command('start_all')
+            elif key in (b'0', b'1'): self.command('start', int(key))
+        elif key in (b'q', b'\x03', b''): return False
+        elif key in (b'r', b'R'):
+            with s.lock:
+                self.command('disarm' if s.receive_armed else 'arm')
+        elif key in (b's', b'S'): self.command('save')
+        elif key in (b'e', b'E'):
+            with s.lock:
+                if self._idle() and s.saved == 'Saved':
+                    s.receive_armed = False
+                    s.notice = 'Choose episodes per robot'
+                    self.episode_input = ''
+                elif s.mode == 'receive':
+                    s.notice = 'Save checkpoint with S before starting eval'
+        return True
+
+    def close(self):
+        if self.launch is not None:
+            try: self.worker = self.launch.result()
+            except Exception: pass
+        self.launcher.shutdown(wait=True)
+        if self.worker:
+            self.worker.command('stop')
+            while not self.worker.poll(): time.sleep(.1)
+        if self.writer: self.writer.join()
 
 
 def lines(session, worker, episodes):
@@ -302,77 +433,23 @@ def main():
         session.load_saved(a.weights)
     channel=Channel(a.mailbox)
     stop=threading.Event();thread=threading.Thread(target=receiver,args=(channel,session,stop),daemon=True)
-    thread.start();writer=None;worker=None;launch=None;episode_input=None
-    launcher=ThreadPoolExecutor(max_workers=1,thread_name_prefix='eval-start')
+    thread.start()
+    controls = EvalControls(session, options)
     from eval_sft_robots import keyboard
     try:
         with keyboard() as fd:
             while True:
-                if launch is not None and launch.done():
-                    try: worker=launch.result()
-                    except Exception as exc: session.notice=str(exc)
-                    launch=None
-                if worker and worker.poll(): worker=None
-                display=lines(session,worker,options['episodes'])
-                if episode_input is not None:
-                    display += ['',f'Episodes per robot [{options["episodes"]}]: {episode_input}',
+                controls.poll()
+                episodes = controls.options['episodes']
+                display = lines(session, controls.worker, episodes)
+                if controls.episode_input is not None:
+                    display += ['', f'Episodes per robot [{episodes}]: {controls.episode_input}',
                                 '[Enter] Confirm  [Backspace] Edit  [Esc] Cancel']
                 sys.stdout.write('\033[H\033[J'+'\n'.join(display)+'\n');sys.stdout.flush()
-                if not select.select([fd],[],[],.1)[0]: continue
-                key=os.read(fd,1)
-                if episode_input is not None:
-                    if not key or key==b'\x03': break
-                    if key==b'\x1b':
-                        episode_input=None
-                        session.notice='Eval cancelled'
-                    elif key in (b'\r',b'\n'):
-                        episodes=int(episode_input) if episode_input else options['episodes']
-                        if episodes<1:
-                            session.notice='Enter a positive episode count'
-                        else:
-                            options=dict(options,episodes=episodes)
-                            episode_input=None
-                            launch=launcher.submit(EvalProcess,session,dict(options))
-                    elif key in (b'\x7f',b'\x08'):
-                        episode_input=episode_input[:-1]
-                    elif b'0'<=key<=b'9' and len(episode_input)<9:
-                        episode_input+=key.decode('ascii')
-                    continue
-                if worker:
-                    if b'\x1b' in key or b'q' in key or b'\x03' in key: worker.command('stop')
-                    elif key.lower() in (b'd', b'f'):
-                        worker.command('discard', robot=0 if key.lower()==b'd' else 1)
-                    elif b'r' in key or b't' in key:
-                        robot = 0 if b'r' in key else 1
-                        if robot in a.robots: worker.command('reset',robot=robot)
-                    elif b' ' in key: worker.command('start',robots=a.robots)
-                    else:
-                        for r in a.robots:
-                            if str(r).encode() in key: worker.command('start',robots=[r])
-                elif b'q' in key or b'\x03' in key or not key: break
-                elif b'r' in key or b'R' in key:
-                    session.toggle_receive()
-                elif b's' in key or b'S' in key:
-                    if writer is None or not writer.is_alive():
-                        writer=threading.Thread(target=session.persist);writer.start()
-                elif b'e' in key or b'E' in key:
-                    with session.lock:
-                        if launch is None and session.mode=='receive' and session.saved=='Saved':
-                            session.receive_armed=False
-                            session.notice='Choose episodes per robot'
-                            episode_input=''
-                        elif session.mode=='receive':
-                            session.notice='Save checkpoint with S before starting eval'
+                if select.select([fd],[],[],.1)[0] and not controls.handle_key(os.read(fd,1)): break
     finally:
-        if launch is not None:
-            try: worker=launch.result()
-            except Exception: pass
-        launcher.shutdown(wait=True)
-        if worker:
-            worker.command('stop')
-            while not worker.poll(): time.sleep(.1)
+        controls.close()
         stop.set();thread.join()
-        if writer: writer.join()
         channel.close();session.close();base.close()
 
 

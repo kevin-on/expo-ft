@@ -1,4 +1,4 @@
-"""Terminal-only rollout controls; no model, robot or network dependencies."""
+"""Shared rollout controls and terminal UI; no model, robot or network dependencies."""
 import logging
 import os
 from pathlib import Path
@@ -107,46 +107,87 @@ class RolloutDashboard:
                 rate.reset()
             self.condition.notify_all()
 
-    def handle_key(self, key):
+    def command(self, action, robot=None):
+        """Apply a single command under the same lock as the rollout start gates."""
         with self.condition:
-            if key == b"m":
-                self.mode = "manual" if self.mode == "auto" else "auto"
+            if action in ('start', 'discard', 'reset'):
+                if type(robot) is not int or not 0 <= robot < len(self.states):
+                    raise ValueError('Expected a configured robot index')
+                state = self.states[robot]
+                status = state['status']
+            elif robot is not None:
+                raise ValueError(f'{action} takes no robot index')
+
+            accepted = True
+            if action in ('manual', 'auto'):
+                self.mode = action
                 self.message = f"Mode: {self.mode}; running episodes continue"
-            elif key == b"q":
+            elif action == 'stop':
                 self.quit_requested = True
-            elif key in (b'0', b'1'):
-                robot = int(key)
-                status = self.states[robot]['status'] if robot < len(self.states) else 'unavailable'
-                if status in ('starting', 'running', 'human'):
-                    self.mode = 'manual'
-                    self.states[robot]['status'] = 'discarding'
-                    self.message = f'MANUAL; discard robot {robot}: stop actions, release stream, then reset'
-                elif status == 'ready':
-                    self.states[robot]['status'] = 'starting'
+            elif action == 'start':
+                accepted = status == 'ready'
+                if accepted:
+                    state['status'] = 'starting'
                     self.message = f'Start: {robot}'
                 else:
                     self.message = f'Robot {robot}: {status}; start/stop ignored'
-            elif key in (b"r", b"t"):
-                robot = 0 if key == b"r" else 1
-                if (robot < len(self.states) and (self.states[robot]['status'] == 'blocked'
-                        or (self.mode == 'manual' and self.states[robot]['status'] == 'ready'))):
-                    self.states[robot]["status"] = "resetting"
+            elif action == 'discard':
+                accepted = status in ('starting', 'running', 'human')
+                if accepted:
+                    self.mode = 'manual'
+                    state['status'] = 'discarding'
+                    self.message = f'MANUAL; discard robot {robot}: stop actions, release stream, then reset'
+                else:
+                    self.message = f'Robot {robot}: {status}; discard ignored'
+            elif action == 'reset':
+                accepted = status == 'blocked' or (self.mode == 'manual' and status == 'ready')
+                if accepted:
+                    state['status'] = 'resetting'
                     self.message = f"Reset robot {robot}; press start after READY"
                 else:
                     self.message = "Reset ignored: requires a BLOCKED robot or manual READY robot"
-            elif key == b" ":
-                robots = range(len(self.states))
+            elif action == 'start_all':
                 started = []
-                for robot in robots:
-                    if robot < len(self.states) and self.states[robot]["status"] == "ready":
-                        self.states[robot]["status"] = "starting"
-                        started.append(str(robot))
+                for index, state in enumerate(self.states):
+                    if state["status"] == "ready":
+                        state["status"] = "starting"
+                        started.append(str(index))
+                accepted = bool(started)
                 self.message = "Start: " + ", ".join(started) if started else "No READY robot; start ignored"
+            else:
+                raise ValueError(f'Unknown rollout command: {action}')
+            self.condition.notify_all()
+            return accepted
+
+    def handle_key(self, key):
+        with self.condition:
+            if key == b'm':
+                if self.mode == 'auto':
+                    self.command('manual')
+                elif self.mode == 'manual':
+                    self.command('auto')
+                else:
+                    raise ValueError(f'Unknown rollout mode: {self.mode}')
+            elif key == b'q':
+                self.command('stop')
+            elif key == b' ':
+                self.command('start_all')
+            elif key in (b'0', b'1', b'r', b't'):
+                robot = int(key in (b'1', b't'))
+                reset = key in (b'r', b't')
+                if robot >= len(self.states):
+                    self.message = ('Reset ignored: requires a BLOCKED robot or manual READY robot'
+                                    if reset else f'Robot {robot}: unavailable; start/stop ignored')
+                elif reset:
+                    self.command('reset', robot)
+                elif self.states[robot]['status'] in ('starting', 'running', 'human'):
+                    self.command('discard', robot)
+                else:
+                    self.command('start', robot)
             else:
                 self.message = f'Unrecognized key {key.decode("utf-8", "replace")!r}; use 0/1 to start/stop'
             logging.info('TUI key=%r mode=%s robots=%s message=%s', key, self.mode,
                          [s['status'] for s in self.states], self.message)
-            self.condition.notify_all()
 
     def wait_for_start(self, robot, stopped, reset=None):
         while not stopped.is_set() and not self.quit_requested:
@@ -222,25 +263,37 @@ class RolloutDashboard:
             self.metrics[robot].reset()
             self.condition.notify_all()
 
-    def draw(self):
+    def snapshot(self):
         with self.condition:
-            rows = [f"Online FT | {self.mode.upper()} | Round {self.round} | Policy {self.policy} | {self.phase}",
-                    f"Total transitions: {self.total_transitions:,} (online replay; excludes demos and handoff polls)",
-                    "0/1: start READY robot / stop active robot  Space: start READY robots",
-                    "Stop: discard attempt + MANUAL + reset. r/t: reset READY/BLOCKED  m: auto/manual  q: quit (Korean keys accepted)",
-                    "Robot  Status          Step     Episodes   Success       Last       Seconds  Human  Transitions"]
-            for robot, state in enumerate(self.states):
-                count = state["completed"]
-                rate = state["successes"] / count if count else 0.
-                seconds = time.monotonic() - state["started"] if state["started"] is not None else state["seconds"]
-                metrics = self.metrics[robot].snapshot(active=state['status'] in ('running', 'human'))
-                rows.append(f"  {robot}    {state['status']:<14} {state['steps']:>3}/{self.max_steps:<3}"
-                            f"  {count:>4}     {state['successes']:>3} ({rate:>4.0%})"
-                            f"  {state['last']:<9} {seconds:>6.1f}s  {state['human']:>4}  {state['transitions']:>8,}")
-                rows.append('       ' + format_rollout_metrics(metrics))
-                if state.get('notice'):
-                    rows.append('       ' + state['notice'])
-            rows.append(self.message)
+            robots = {}
+            for index, state in enumerate(self.states):
+                row = state.copy()
+                started = row.pop('started')
+                if started is not None:
+                    row['seconds'] = time.monotonic() - started
+                row.update(self.metrics[index].snapshot(active=state['status'] in ('running', 'human')))
+                robots[index] = row
+            return dict(mode=self.mode, round=self.round, policy=self.policy, phase=self.phase,
+                        max_steps=self.max_steps, total_transitions=self.total_transitions,
+                        robots=robots, message=self.message, quit_requested=self.quit_requested)
+
+    def draw(self):
+        view = self.snapshot()
+        rows = [f"Online FT | {view['mode'].upper()} | Round {view['round']} | Policy {view['policy']} | {view['phase']}",
+                f"Total transitions: {view['total_transitions']:,} (online replay; excludes demos and handoff polls)",
+                "0/1: start READY robot / stop active robot  Space: start READY robots",
+                "Stop: discard attempt + MANUAL + reset. r/t: reset READY/BLOCKED  m: auto/manual  q: quit (Korean keys accepted)",
+                "Robot  Status          Step     Episodes   Success       Last       Seconds  Human  Transitions"]
+        for robot, state in view['robots'].items():
+            count = state["completed"]
+            rate = state["successes"] / count if count else 0.
+            rows.append(f"  {robot}    {state['status']:<14} {state['steps']:>3}/{view['max_steps']:<3}"
+                        f"  {count:>4}     {state['successes']:>3} ({rate:>4.0%})"
+                        f"  {state['last']:<9} {state['seconds']:>6.1f}s  {state['human']:>4}  {state['transitions']:>8,}")
+            rows.append('       ' + format_rollout_metrics(state))
+            if state.get('notice'):
+                rows.append('       ' + state['notice'])
+        rows.append(view['message'])
         if self.lines:
             print(f"\033[{self.lines}F", end="")
         print("\033[?25l" + "\n".join("\033[2K" + row for row in rows), flush=True)

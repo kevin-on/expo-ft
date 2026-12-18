@@ -247,7 +247,7 @@ def _model_observation(env, observation):
     return getattr(env, '_model_frame', ModelFrame()).observation(observation)
 
 
-async def _handle_environment_request(websocket):
+async def _handle_environment_request(websocket, dashboard=None):
     """Serve environment operation requests over the dialed connection until it closes."""
     global _task_config, _env_create_counter
     logger = logging.getLogger(__name__)
@@ -305,6 +305,8 @@ async def _handle_environment_request(websocket):
                     _env_storage[env_id] = env
                     if _cube_snapshot_bridge is not None:
                         _cube_snapshot_bridge.register(env_id, env)
+                    if dashboard is not None:
+                        dashboard.register(env_id, env)
                     if env_usage == "eval" and task_config.env_type == "droid" and not coordinated_eval:
                         _eval_env_ids.add(env_id)
                     logger.info(f"Environment {env_id} created successfully")
@@ -530,6 +532,8 @@ async def _handle_environment_request(websocket):
     except Exception as e:
         logger.error(f"Unexpected error in request handler: {e}", exc_info=True)
     finally:
+        if dashboard is not None:
+            dashboard.clear()
         if _cube_snapshot_bridge is not None:
             _cube_snapshot_bridge.clear()
         for env in _env_storage.values():
@@ -543,6 +547,7 @@ async def _run_client(
     port: int,
     config_task_path: Optional[str],
     step_timing_threshold_ms: float,
+    dashboard=None,
 ):
     """Dial the learner/eval host (which listens) and serve operations over that
     connection; redial on disconnect. Direct app-owned socket, so TCP_NODELAY is
@@ -564,7 +569,7 @@ async def _run_client(
                 close_timeout=100,
             ) as websocket:
                 logger.info("Connected to %s; serving operations.", uri)
-                await _handle_environment_request(websocket)
+                await _handle_environment_request(websocket, dashboard)
             logger.info("Connection closed; redialing in 5s ...")
         except (OSError, websockets.exceptions.WebSocketException) as e:
             logger.info("Server not reachable (%s); retrying in 5s ...", e)
