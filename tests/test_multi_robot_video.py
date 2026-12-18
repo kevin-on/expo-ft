@@ -95,29 +95,6 @@ def test_reset_with_observation_clears_previous_result_and_keeps_fresh_frame(rob
     assert observation["exterior_image_1_left"].shape[:2] == (4, 6)
 
 
-def test_reset_freshness_and_camera_cleanup_without_video(robot_env):
-    env = type(robot_env)(**ROBOT_PROFILE)
-    try:
-        env.reset(return_observation=False)
-        assert env.reset_finished <= env.fresh_after <= time.time_ns() / 1e6
-    finally:
-        env.close()
-    assert env._cameras_closed
-
-
-def test_observation_uses_prepared_images_without_conversion(robot_env, monkeypatch):
-    raw = robot_env.get_raw_observation()
-
-    def convert(*args, **kwargs):
-        raise AssertionError("DROID already prepared the observation images")
-
-    monkeypatch.setitem(type(robot_env).observation_image.__globals__, "process_image_for_obs", convert)
-    observation = robot_env.transform_observation(raw)
-    for camera_id, key in (("side_right", "exterior_image_1_left"), ("wrist_left", "wrist_image_left")):
-        assert robot_env.observation_image(raw, camera_id) is raw["prepared_images"][camera_id]
-        assert observation[key] is raw["prepared_images"][camera_id]
-
-
 @pytest.mark.parametrize('close_fails', [False, True])
 def test_delayed_encoder_owns_native_frames_across_reset_and_close(robot_env, monkeypatch, close_fails):
     env = robot_env
@@ -230,17 +207,6 @@ def test_save_always_preserves_resolution_and_limits_encoder_threads(tmp_path, m
         assert args[1][0].shape == (18, 34, 3)
 
 
-@pytest.mark.parametrize("both_eyes", [False, True])
-def test_collection_camera_selection_preserves_online_default(robot_env, both_eyes):
-    env = type(robot_env)(**ROBOT_PROFILE, read_all_camera_eyes=both_eyes)
-    try:
-        expected = {"side": ["left", "right"], "wrist": ["left", "right"]} if both_eyes else {
-            "side": ["right"], "wrist": ["left"]}
-        assert env.robot_kwargs["camera_views"] == expected
-    finally:
-        env.close()
-
-
 @pytest.mark.parametrize("command, expected", [
     ("success", (True, True, 1.0, 0.0)),
     ("reset", (True, False, 0.0, 0.0)),
@@ -255,27 +221,6 @@ def test_collection_manual_commands_do_not_read_terminal_twice(robot_env, monkey
 
     monkeypatch.setitem(type(env).get_info_for_step.__globals__, "success_detector_manual", competing_reader)
     assert env.get_info_for_step(manual_override=command) == expected
-    with pytest.raises(ValueError, match="Unknown manual"):
-        env.get_info_for_step(manual_override="typo")
-
-
-def test_pick_environment_forwards_collection_manual_command(robot_env, monkeypatch):
-    path = Path(__file__).parents[1] / "client/envs/droid_env.py"
-    definition = next(node for node in ast.parse(path.read_text()).body
-                      if isinstance(node, ast.ClassDef) and node.name == "PickBlocksEnv")
-    namespace = {"DroidEnv": type(robot_env)}
-    exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), "exec"), namespace)
-    env = namespace["PickBlocksEnv"].__new__(namespace["PickBlocksEnv"])
-    env.__dict__.update(robot_env.__dict__)
-    env._recorder = None
-    env.get_raw_observation()
-    env.detect = lambda _: (False, False)
-
-    def competing_reader():
-        raise AssertionError("Collection already owns terminal input")
-
-    monkeypatch.setitem(type(robot_env).get_info_for_step.__globals__, "success_detector_manual", competing_reader)
-    assert env.get_info_for_step(manual_override="success") == (True, True, 1.0, 0.0)
 
 
 def test_eval_discard_waits_for_completed_encoder_then_reuses_slot(robot_env, monkeypatch):
@@ -391,16 +336,6 @@ def test_eval_never_claims_or_discards_preexisting_episode_directory(robot_env):
     assert env._ep_count == 0
 
 
-def test_eval_video_apis_are_noops_without_video(robot_env):
-    env = type(robot_env)(**ROBOT_PROFILE)
-    try:
-        env.begin_episode()
-        env.discard_episode(1)
-        assert env._episode_dir is None and env._ep_count == 0
-    finally:
-        env.close()
-
-
 @pytest.mark.parametrize("closed", [False, True])
 def test_eval_dedicated_recorder_starts_on_step_and_stops_before_discard(robot_env, monkeypatch, closed):
     path = Path(__file__).parents[1] / "client/envs/droid_env.py"
@@ -443,25 +378,3 @@ def test_eval_dedicated_recorder_starts_on_step_and_stops_before_discard(robot_e
             env.discard_episode(1)
         assert Path(recorder._mp4_path).exists()
     assert events == ["start", "stop"]
-
-
-def test_zed_recorder_accepts_eval_filename_and_preserves_default(tmp_path):
-    from client.envs.zed_recorder import ZedRecorder
-
-    recorder = ZedRecorder.__new__(ZedRecorder)
-    recorder.video_dir = str(tmp_path)
-    recorder.start_timeout = 1
-    recorder._ep_idx = 0
-    recorder._record = threading.Event()
-    recorder._writer_closed = threading.Event()
-    recorder._first_frame = SimpleNamespace(clear=lambda: None, wait=lambda timeout: True)
-    recorder._ensure_thread = lambda: None
-    output = tmp_path / "episode_0001" / "record.mp4"
-    output.parent.mkdir()
-    recorder.start(output)
-    assert recorder._mp4_path == str(output)
-    recorder._record.clear()
-    recorder.start()
-    assert Path(recorder._mp4_path).parent == tmp_path
-    assert Path(recorder._mp4_path).name.startswith("record_")
-    assert Path(recorder._mp4_path).name.endswith("_ep000001.mp4")

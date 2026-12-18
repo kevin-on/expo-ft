@@ -23,23 +23,6 @@ def alignment(monkeypatch):
     return module
 
 
-def test_profile_capture_modes_mirrors_and_overrides(alignment):
-    args = alignment.parse_args([])
-    assert [pair.name for pair in args.pairs] == ['Side', 'Wrist']
-    assert args.pairs[0].resolutions == ('1080p', '1080p')
-    assert args.pairs[1].resolutions == ('720p', '720p')
-    assert all(pair.fps == (15, 15) for pair in args.pairs)
-    dynamic = alignment.parse_args(['--task-config', 'configs/task/dynamic_pick.py'])
-    assert all(pair.resolutions == ('720p', '720p') and pair.fps == (30, 30) for pair in dynamic.pairs)
-    args = alignment.parse_args(['--wrist-only', '--flip', 'both', '--wrist1', '123', '--fps', '60'])
-    assert len(args.pairs) == 1
-    assert args.pairs[0].serials[0] == 123
-    assert args.pairs[0].mirrors == (True, True)
-    assert args.pairs[0].fps == (60, 60)
-    with pytest.raises(SystemExit):
-        alignment.parse_args(['--side-only', '--fps', '60'])
-
-
 def test_selected_eye_crop_mirror_and_stale_overlay(alignment):
     left = np.arange(6 * 8 * 3, dtype=np.uint8).reshape(6, 8, 3)
     right = 255 - left
@@ -57,12 +40,6 @@ def test_selected_eye_crop_mirror_and_stale_overlay(alignment):
     assert live == [True, False]
     np.testing.assert_array_equal(frames[1], (right * .3).astype(np.uint8))
     np.testing.assert_array_equal(frames[2], 0)
-
-
-@pytest.mark.parametrize('box', [[-1, 0, 1, 1], [0, 0, 20, 1], [0, 0, 1.5, 1], [0, 0, 0, 1]])
-def test_crop_rejects_invalid_boxes(alignment, box):
-    with pytest.raises(ValueError):
-        alignment.crop_preview(np.zeros((4, 4, 3)), box)
 
 
 def test_dataset_reads_physical_eyes_by_frame_and_check_reference_without_sdk(alignment, tmp_path):

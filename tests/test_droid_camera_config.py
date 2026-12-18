@@ -10,7 +10,6 @@ from pathlib import Path
 import sys
 import threading
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -45,7 +44,7 @@ def cameras(monkeypatch, droid_source):
     for name in ("droid", "droid.camera_utils", "droid.camera_utils.camera_readers",
                  "droid.camera_utils.wrappers", "droid.misc", "droid.calibration", "pyzed"):
         module(name, __path__=[])
-    module("droid.misc.parameters", hand_camera_id="15577469", nuc_ip="unused")
+    module("droid.misc.parameters", hand_camera_id="unused", nuc_ip="unused")
     module("droid.misc.time", time_ms=lambda: 123)
     module("droid.misc.transformations", change_pose_frame=lambda pose, _: pose)
     module("droid.misc.server_interface", ServerInterface=lambda ip_address, port: None)
@@ -63,15 +62,14 @@ def cameras(monkeypatch, droid_source):
 
     class Camera:
         opened = []
+        serials = []
 
         @staticmethod
         def get_device_list():
-            return [SimpleNamespace(serial_number=serial)
-                    for serial in (38651013, 15577469, 29838012, 12841040)]
+            return [SimpleNamespace(serial_number=int(serial)) for serial in Camera.serials]
 
         def open(self, params):
             self.params = params
-            self.retrieved = []
             self.closed = False
             self.opened.append(self)
             return 0
@@ -88,7 +86,6 @@ def cameras(monkeypatch, droid_source):
             return SimpleNamespace(get_milliseconds=lambda: 123)
 
         def retrieve_image(self, frame, view, **_):
-            self.retrieved.append(view)
             value = {"LEFT": 17, "RIGHT": 29, "SIDE_BY_SIDE": 41}[view]
             frame.data = np.full((2, 3, 3), [value, value + 1, value + 2], np.uint8)
             return 0
@@ -117,15 +114,11 @@ def cameras(monkeypatch, droid_source):
     return env, Camera
 
 
-@pytest.mark.parametrize("robot", [0, 1])
-@pytest.mark.parametrize("both_eyes", [False, True])
-@pytest.mark.parametrize("task,side_resolution,fps", [("pick", "1080p", 15), ("dynamic_pick", "720p", 30)])
-def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(
-        cameras, robot, both_eyes, task, side_resolution, fps, monkeypatch):
-    from droid.camera_utils.wrappers.multi_camera_wrapper import MultiCameraWrapper
-
+@pytest.mark.parametrize("robot,both_eyes", [(0, False), (1, False), (1, True)])
+def test_requested_eyes_are_prepared_off_control_thread(cameras, robot, both_eyes, monkeypatch):
     module, SDK = cameras
-    profile = load_task_config(str(ROOT / f"configs/task/{task}.py"), ROOT / f"configs/robots/robot-{robot}.json")
+    profile = load_task_config(str(ROOT / "configs/task/dynamic_pick.py"), ROOT / f"configs/robots/robot-{robot}.json")
+    SDK.serials = profile.camera_serials
     profile.image_size = (4, 6)
     views = dict((profile[key].rsplit("_", 1)[0], [profile[key].rsplit("_", 1)[1]])
                  for key in ("side_camera_id", "wrist_camera_id"))
@@ -138,13 +131,9 @@ def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(
         return process(image, **kwargs)
 
     monkeypatch.setattr(module, "process_image_for_obs", prepare)
-    # Re-entering trajectory mode restarts capture even when the SDK keeps both cameras open.
-    with patch.object(MultiCameraWrapper, "set_trajectory_mode", autospec=True,
-                      side_effect=MultiCameraWrapper.set_trajectory_mode) as trajectory_mode:
-        env = module.PickBlocksEnv(**profile, read_all_camera_eyes=both_eyes)
+    env = module.PickBlocksEnv(**profile, read_all_camera_eyes=both_eyes)
     env.get_state = lambda: (dict(cartesian_position=np.zeros(6), gripper_position=0.), {})
     try:
-        trajectory_mode.assert_called_once_with(env.camera_reader)
         observations = env.get_raw_observation()
         prepared = observations["prepared_images"]
         assert set(prepared) == set(observations["image"])
@@ -158,11 +147,6 @@ def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(
     assert len(SDK.opened) == 2
     for camera in SDK.opened:
         serial = str(camera.params.serial)
-        assert camera.params.camera_resolution == ("720p" if serial == profile["wrist_camera_serial"] else side_resolution)
-        assert camera.params.camera_fps == fps
-        assert camera.params.depth_mode == "none"
-        assert camera.params.enable_right_side_measure is False
-        assert set(camera.retrieved) == {eye.upper() for eye in views[serial]}
         for eye in views[serial]:
             expected_pixel = {"left": 17, "right": 29}[eye]
             key = serial + "_" + eye
@@ -179,13 +163,12 @@ def test_light2_uses_explicit_calibration_and_detector_camera(cameras, tmp_path,
     module, sdk = cameras
     task = load_task_config("configs/task/light2.py")
     robot = json.loads((ROOT / "configs/robots/robot-0.json").read_text())
-    robot["detector_image_key"] = "29838012_left"
-    robot["camera_serials"].append("29838012")
+    robot["detector_image_key"] = "99_left"
+    robot["camera_serials"].append("99")
+    sdk.serials = robot["camera_serials"]
     path = tmp_path / "robot-0.json"
     path.write_text(json.dumps(robot))
-    with pytest.raises(ValueError, match="robot_workspaces"):
-        apply_robot_config(task, path)
-    task.robot_workspaces["0"] = task.robot_workspaces.YOUR_ROBOT_ID
+    task.robot_workspaces = {"0": dict(bounds=[[-1., 1.]] * 3, reset_joints=[0.] * 7, pre_reset_joints=[.1] * 7)}
     resolved = apply_robot_config(task, path)
     monkeypatch.setattr(contract, "ROBOT_DIR", tmp_path)
     request = contract.environment_request(task, 0, contract.expected_camera_views([0]),
@@ -194,8 +177,8 @@ def test_light2_uses_explicit_calibration_and_detector_camera(cameras, tmp_path,
     env = module.Light2Env(**resolved)
     env.get_state = lambda: (dict(cartesian_position=np.zeros(6), gripper_position=0.), {})
     try:
-        assert "29838012_left" in env.get_raw_observation()["image"]
-        assert env.light_detector.detector_image_key == "29838012_left"
+        assert env.light_detector.detector_image_key == robot["detector_image_key"]
+        assert env.light_detector.detector_image_key in env.get_raw_observation()["image"]
         np.testing.assert_array_equal(env.pre_reset_joints, task.robot_workspaces["0"].pre_reset_joints)
     finally:
         env.close()

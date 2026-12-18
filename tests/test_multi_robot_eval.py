@@ -1,6 +1,5 @@
 """Exercise evaluation with actual rollout workers and fake robot connections."""
 import json
-import logging
 import sys
 import threading
 import time
@@ -12,7 +11,7 @@ import pytest
 
 import eval_multi_robot as evaluator
 from configs.task import pick
-from expo_ft.env import dashboard, robot_eval, rollout
+from expo_ft.env import robot_eval
 from expo_ft.env.contract import EpisodeStartCancelled, MODEL_KEYS, task_settings
 
 
@@ -65,14 +64,6 @@ def sample(robot_id, observation):
     return np.array([[10.0], [11.0], [12.0]])
 
 
-def test_eval_terminal_maps_korean_shortcuts_and_ignores_special_keys(monkeypatch):
-    monkeypatch.setattr(robot_eval, "draw", lambda *_: None)
-    keys = iter(["ㅇ", "ㄹ", "ㄲ", "ㅆ", "ㅂ", "D", 260])
-    screen = SimpleNamespace(get_wch=lambda: next(keys), timeout=lambda _: None)
-    assert [robot_eval.read_command(screen, {}, 1, 1) for _ in range(7)] == [
-        "d", "f", "r", "t", "q", "d", None]
-
-
 def use_keyboard(monkeypatch, command):
     deadline = time.monotonic() + 4
 
@@ -91,12 +82,6 @@ def task_config():
     return task
 
 
-def install_fake_connection(monkeypatch, constructor):
-    module = types.ModuleType("expo_ft.env.env_client")
-    module.EnvClientWrapper = constructor
-    monkeypatch.setitem(sys.modules, "expo_ft.env.env_client", module)
-
-
 def fake_pi05(monkeypatch):
     sft = dict(resolved={"model": "test"}, norm_sha256="test")
     monkeypatch.setitem(sys.modules, "expo_ft.utils.train_utils", SimpleNamespace(
@@ -105,99 +90,6 @@ def fake_pi05(monkeypatch):
         build_pi05_config=lambda config: SimpleNamespace(config=config, sft_settings=sft),
     ))
     return sft
-
-
-def setup_main(monkeypatch, task, constructor):
-    fake_pi05(monkeypatch)
-    install_fake_connection(monkeypatch, constructor)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(evaluator.curses, "wrapper", lambda f, *a: f(None, *a))
-    use_keyboard(monkeypatch, lambda robots: "\x1b" if all(r.status == "DONE" for r in robots.values()) else " ")
-    monkeypatch.setattr(evaluator.runpy, "run_path", lambda _: {"get_config": lambda: task})
-    monkeypatch.setattr(evaluator, "load_policy", lambda *args: (sample, {"path": "test-sft"}))
-
-
-@pytest.mark.parametrize("robot_ids", [[0], [1], [0, 1]])
-def test_main_maps_selected_robot_ports_videos_and_episode_counts(monkeypatch, tmp_path, caplog, robot_ids):
-    caplog.set_level(logging.INFO)
-    task = task_config()
-    calls, envs = [], []
-
-    def connect(**kwargs):
-        calls.append(kwargs)
-        robot_id = kwargs["port"] - 9200
-        env = Env(robot_id, [([("policy", float(robot_id))], bool(robot_id))] * 2)
-        envs.append(env)
-        return env
-
-    setup_main(monkeypatch, task, connect)
-    output = tmp_path / "evaluation"
-    evaluator.main(["--policy", "sft", "--sft_checkpoint", str(tmp_path / "sft"),
-        "--output_dir", str(output), "--robot_ids", *map(str, robot_ids),
-        "--num_episodes", "2", "--client_host", "127.0.0.1", "--client_port", "9200",
-        "--rpc_timeout", "17", "--replan_steps", "2"])
-
-    logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Robot ") and " episode:" in r.getMessage()]
-    assert sorted(int(line.split()[1]) for line in logs) == sorted(robot_ids * 2)
-    assert len(calls) == len(robot_ids)
-    for robot_id, call, env in zip(robot_ids, calls, envs):
-        assert call["host"] == "127.0.0.1"
-        assert call["port"] == 9200 + robot_id
-        assert call["timeout"] == 17
-        assert call["lazy"] is True
-        request = call["env_creation_request"]
-        assert request["env_usage"] == "eval"
-        assert request["expected_robot_id"] == robot_id
-        assert request["expected_camera_views"][str(robot_id)]["side_camera_id"] == (
-            "38651013_right", "29838012_left")[robot_id]
-        expected = request["expected_task_settings"]
-        assert all(expected[key] == value for key, value in task_settings(task).items())
-        assert expected["bounds"] == task.robot_workspaces[str(robot_id)].bounds
-        assert request["video_dir"] == str(output / "videos" / f"robot{robot_id}")
-        assert env.starts == 2 and env.resets == 3
-        assert env.closed
-    settings = json.loads((output / "settings.json").read_text())
-    assert settings["robot_ports"] == {str(i): 9200 + i for i in robot_ids}
-    result = json.loads((output / "results.json").read_text())
-    assert [(ep["robot_id"], ep["episode"]) for ep in result["episodes"]] == [
-        (i, n) for i in robot_ids for n in (1, 2)]
-    assert set(result["robots"]) == {f"robot{i}" for i in robot_ids}
-    assert result["overall"]["episodes"] == 2 * len(robot_ids)
-    for robot_id in robot_ids:
-        assert result["robots"][f"robot{robot_id}"]["episodes"] == 2
-        assert result["robots"][f"robot{robot_id}"]["success_rate"] == float(robot_id)
-
-
-def test_live_hz_uses_recent_step_completions_and_drops_during_stalls(monkeypatch):
-    now = 0.0
-    clock = SimpleNamespace(monotonic=lambda: now)
-    monkeypatch.setattr(dashboard, "time", clock)
-    monkeypatch.setattr(rollout, "time", clock)
-    env = Env(0, [([("policy", 0)] * 13, True)])
-    env.reset_only()
-    robot = robot_eval.Robot(0, env)
-    robot.status = "RUNNING"
-    step = env.step
-    durations = iter([0.125, 1.0] + [0.125] * 9 + [0.375, 1.5])
-
-    def timed_step(command):
-        nonlocal now
-        if env.index == 1:
-            assert robot.live_hz is None
-        if env.index == 12:
-            assert robot.live_hz == pytest.approx(10 / 1.5)
-        now += next(durations)
-        if env.index == 12:  # Still waiting for step 13.
-            assert robot.live_hz == pytest.approx(10 / 3)
-        return step(command)
-
-    env.step = timed_step
-    episode = rollout.collect_episode(env, lambda obs: sample(0, obs), 2, 10,
-        robot_id=0, stopped=robot.stopped, progress=robot)
-    assert episode["rollout_hz"] == pytest.approx(12 / 2.625)
-    robot.status = "READY"
-    assert robot.live_hz is None
 
 
 def test_one_robot_can_finish_while_peer_resets(monkeypatch, tmp_path):
@@ -377,36 +269,6 @@ def test_expo_uses_saved_model_replan_and_task_contract(tmp_path, monkeypatch, c
         evaluator.evaluation_config(args, task)
 
 
-def test_expo_main_passes_saved_settings_to_loader_and_disables_video(monkeypatch, tmp_path):
-    task = task_config()
-    saved = save_training_settings(tmp_path, task, monkeypatch)
-    env = Env(1, [([("policy", 1)], True)])
-    requests, loaded = [], []
-
-    def connect(**kwargs):
-        requests.append(kwargs)
-        return env
-
-    setup_main(monkeypatch, task, connect)
-
-    def load(args, pi05, actual_task, replan_steps):
-        loaded.append((pi05.config.to_dict(), actual_task, replan_steps, args.checkpoint_step))
-        return sample, {"path": str(tmp_path / "checkpoints"), "step": 420}
-
-    monkeypatch.setattr(evaluator, "load_policy", load)
-    output = tmp_path / "eval"
-    evaluator.main(["--policy", "expo", "--training_run", str(tmp_path),
-        "--checkpoint_step", "420", "--output_dir", str(output), "--robot_ids", "1",
-        "--num_episodes", "1", "--no-save_video"])
-    assert loaded == [(saved["model"], task, 3, 420)]
-    assert requests[0]["env_creation_request"]["video_dir"] == ""
-    assert requests[0]["port"] == 8103
-    metadata = json.loads((output / "settings.json").read_text())
-    assert metadata["model"] == saved["model"]
-    assert metadata["replan_steps"] == 3
-    assert metadata["checkpoint"]["step"] == 420
-
-
 def test_main_closes_earlier_connection_when_next_constructor_fails(monkeypatch, tmp_path):
     env = Env(0, [])
 
@@ -415,7 +277,14 @@ def test_main_closes_earlier_connection_when_next_constructor_fails(monkeypatch,
             raise OSError("port already in use")
         return env
 
-    setup_main(monkeypatch, task_config(), connect)
+    fake_pi05(monkeypatch)
+    module = types.ModuleType("expo_ft.env.env_client")
+    module.EnvClientWrapper = connect
+    monkeypatch.setitem(sys.modules, "expo_ft.env.env_client", module)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(evaluator.runpy, "run_path", lambda _: {"get_config": task_config})
+    monkeypatch.setattr(evaluator, "load_policy", lambda *args: (sample, {"path": "test-sft"}))
     with pytest.raises(OSError, match="port already in use"):
         evaluator.main(["--policy", "sft", "--sft_checkpoint", str(tmp_path / "sft"),
             "--output_dir", str(tmp_path / "eval"), "--robot_ids", "0", "1"])

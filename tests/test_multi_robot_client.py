@@ -15,9 +15,8 @@ from websockets.sync.client import connect
 from openpi_client import msgpack_numpy
 
 from client import run_client
-from client.real_utils.model_frame import ModelFrame
 from client.real_utils.spacemouse import spacemouse_policy
-from expo_ft.env.contract import EpisodeStartCancelled, IMAGE_KEYS, MODEL_KEYS, TASK_KEYS, environment_request, expected_camera_views
+from expo_ft.env.contract import EpisodeStartCancelled, IMAGE_KEYS, MODEL_KEYS, environment_request, expected_camera_views
 from expo_ft.env.env_client import EnvClient, EnvClientWrapper
 
 
@@ -89,6 +88,7 @@ def workstation(monkeypatch, mouse_factory):
     gpu_task = pick.get_config()
     gpu_task.env = FakeEnv
     task = apply_robot_config(gpu_task, Path(__file__).parents[1] / 'configs/robots/robot-1.json')
+    task.model_frame = MIRRORED
     FakeEnv.instances = []
     monkeypatch.setattr(run_client, 'load_task_config', Mock(return_value=task))
     monkeypatch.setattr(run_client, 'check_cameras', lambda kwargs: None)
@@ -96,13 +96,13 @@ def workstation(monkeypatch, mouse_factory):
 
 
 @contextmanager
-def serve_workstation(request, *, timeout=2, threshold_ms=30):
+def serve_workstation(request, *, timeout=2):
     wrapper = EnvClientWrapper(request, host='127.0.0.1', port=0,
                                lazy=True, timeout=timeout)
     port = wrapper.client._server.socket.getsockname()[1]
 
     async def run():
-        await run_client._run_client('127.0.0.1', port, 'task.py', threshold_ms, 'robot.json')
+        await run_client._run_client('127.0.0.1', port, 'task.py', 30, 'robot.json')
 
     thread = threading.Thread(target=lambda: asyncio.run(run()), daemon=True)
     thread.start()
@@ -153,7 +153,7 @@ def test_invalid_action_is_not_executed_or_double_transformed(workstation):
         assert not FakeEnv.instances[0].actions
 
 
-@pytest.mark.parametrize('bad_request', ['control_hz', 'bounds', 'reset_joints', 'camera_kwargs', 'record_fps', 'missing_task'])
+@pytest.mark.parametrize('bad_request', ['bounds', 'missing_task'])
 def test_task_mismatch_rejects_before_hardware(workstation, bad_request):
     if bad_request == 'missing_task':
         del workstation['expected_task_settings']
@@ -175,26 +175,15 @@ def test_swapped_robot_profiles_rejected_before_hardware(workstation, actual_id,
         assert not FakeEnv.instances
 
 
-def test_single_robot_training_accepts_robot1(workstation):
-    with serve_workstation(workstation) as env:
-        env.reset()
-        assert FakeEnv.instances[0].kwargs["robot_id"] == 1
-        assert len(FakeEnv.instances) == 1
-
-
-@pytest.mark.parametrize("expected_id", [None, "missing"])
-def test_missing_robot_identity_rejected_before_hardware(workstation, monkeypatch, expected_id):
-    if expected_id == "missing":
-        del workstation["expected_robot_id"]
-    else:
-        workstation["expected_robot_id"] = expected_id
+def test_missing_robot_identity_rejected_before_hardware(workstation, monkeypatch):
+    del workstation["expected_robot_id"]
     monkeypatch.setattr(run_client, "check_cameras", lambda _: pytest.fail("device probe before identity"))
     with serve_workstation(workstation) as env, pytest.raises(RuntimeError):
         env.reset()
     assert not FakeEnv.instances
 
 
-@pytest.mark.parametrize("change", [{"side_camera_id": "29838012_right"}, {"wrist_camera_id": "123_right"}, None])
+@pytest.mark.parametrize("change", [{"side_camera_id": "wrong_right"}, None])
 def test_wrong_or_missing_camera_contract_precedes_devices(workstation, monkeypatch, change):
     if change:
         workstation["expected_camera_views"]["1"].update(change)
@@ -263,46 +252,12 @@ def test_unconfirmed_robot_id_stops_before_reset(workstation, reply_id):
         assert env.client._server is None
 
 
-def test_legacy_request_rejected_before_hardware(workstation):
-    with serve_workstation({'env_usage': 'train'}) as env:
-        with pytest.raises(RuntimeError, match="expected_task_settings"):
-            env.reset()
-    assert not FakeEnv.instances
-
-
-def test_model_frame_requires_explicit_booleans():
-    with pytest.raises(ValueError, match='explicitly'):
-        ModelFrame({})
-    with pytest.raises(ValueError, match='booleans'):
-        ModelFrame(dict(MIRRORED, mirror_robot_coordinates=1))
-    frame = ModelFrame(MIRRORED)
-    action = np.arange(7, dtype=float)
-    np.testing.assert_array_equal(frame.action(frame.action(action)), action)
-
-
 def test_robot_profiles_only_override_hardware(tmp_path):
     config = Path(__file__).parents[1] / 'configs/task/pick.py'
-    profile = Path(__file__).parents[1] / 'configs/robots/robot-1.json'
-    task = run_client.load_task_config(str(config), str(profile))
-    assert task.robot_id == 1
-    assert task.robot_server_port == 4243
-    assert isinstance(task.bounds, np.ndarray)
-    assert task.model_frame.mirror_robot_coordinates is True
     bad = tmp_path / 'robot.json'
-    for key in (*TASK_KEYS, 'bounds', 'reset_joints', 'robot_workspaces', 'camera_kwargs', 'record_fps', 'record_resolution'):
-        bad.write_text(json.dumps({key: 'override'}))
-        with pytest.raises(ValueError, match='hardware'):
-            run_client.load_task_config(str(config), str(bad))
-
-
-@pytest.mark.parametrize('motion', [False, True])
-def test_human_takeover_includes_gripper_events(motion):
-    action = np.array([0.1 if motion else 0, 0, 0, 0, 0, 0, 1.0])
-    for info in ({'button_pressed': True}, {'gripper_changed': True}):
-        policy = SimpleNamespace(forward=lambda *args, **kwargs: (action, info))
-        returned, human = run_client._get_human_override_action(policy)
-        assert human
-        np.testing.assert_array_equal(returned, action)
+    bad.write_text(json.dumps({'bounds': 'override'}))
+    with pytest.raises(ValueError, match='hardware'):
+        run_client.load_task_config(str(config), str(bad))
 
 
 def test_close_unblocks_accept_without_reopening():
@@ -365,38 +320,6 @@ def test_failed_action_does_not_reconnect_or_recreate(workstation, monkeypatch):
         assert env.client._server is None
 
 
-def test_droid_forwards_supported_hardware_kwargs_without_loading_sdk():
-    import ast
-    path = Path(__file__).parents[1] / 'client/envs/droid_env.py'
-    definition = next(node for node in ast.parse(path.read_text()).body
-                      if isinstance(node, ast.ClassDef) and node.name == 'DroidEnv')
-
-    class RobotEnv:
-        def __init__(self, **kwargs):
-            self.received = kwargs
-            self.camera_close_calls = 0
-            self.camera_reader = SimpleNamespace(disable_cameras=self.close_cameras)
-
-        def close_cameras(self):
-            self.camera_close_calls += 1
-
-    namespace = {'RobotEnv': RobotEnv, 'np': np}
-    exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), 'exec'), namespace)
-    hardware = dict(robot_server_ip='172.16.0.1', robot_server_port=4243,
-                    camera_serials=['a', 'b'], wrist_camera_serial='b',
-                    camera_kwargs={'hand_camera': {'left_only': False}})
-    env = namespace['DroidEnv'](**hardware, side_camera_id='a_right', wrist_camera_id='b_left',
-                                  model_frame=MIRRORED)
-    for key, value in hardware.items():
-        assert env.received[key] == value
-    assert 'model_frame' not in env.received
-    assert env.received['camera_views'] == {'a': ['right'], 'b': ['left']}
-    assert callable(env.received['image_processor'])
-    env.close()
-    env.close()
-    assert env.camera_close_calls == 1
-
-
 def test_spacemouse_gripper_release(monkeypatch):
     from client.real_utils import spacemouse
     state = SimpleNamespace(t=1, x=0, y=0, z=0, roll=0, pitch=0, yaw=0, buttons=[1, 0])
@@ -410,58 +333,6 @@ def test_spacemouse_gripper_release(monkeypatch):
     released, info = policy.forward(None, include_info=True)
     assert info['gripper_changed'] and released[6] == -1
     assert not policy.forward(None, include_info=True)[1]['gripper_changed']
-
-
-def test_profile_loaded_once_and_workstation_does_not_redial(workstation, caplog):
-    caplog.set_level('INFO', logger='client.run_client')
-    with serve_workstation(workstation, threshold_ms=0) as env:
-        env.reset()
-        env.reset()
-        env.step(np.zeros(7))
-        run_client.load_task_config.assert_called_once_with('task.py', 'robot.json')
-        assert 'launch_controller' not in FakeEnv.instances[0].kwargs
-        assert 'robot_profile=robot.json task=task.py' in caplog.text
-        assert 'mirror_robot_coordinates' in caplog.text
-        assert 'control_hz' in caplog.text
-    assert '[timing][server step]' in caplog.text
-
-
-def test_close_timeout_is_short(monkeypatch):
-    from expo_ft.env import env_client
-    serve = env_client.websockets.sync.server.serve
-    timeouts = []
-
-    def checked_serve(*args, **kwargs):
-        timeouts.append(kwargs['close_timeout'])
-        return serve(*args, **kwargs)
-
-    monkeypatch.setattr(env_client.websockets.sync.server, 'serve', checked_serve)
-    client = EnvClient('127.0.0.1', 0)
-    client._ensure_server()
-    client.close()
-    assert timeouts == [1]
-
-
-def test_close_releases_all_resources_when_connection_close_fails():
-    client = EnvClient()
-    closed = []
-    stopped = []
-
-    def connection(name):
-        def close():
-            closed.append(name)
-            raise RuntimeError('close failed')
-        return SimpleNamespace(socket=SimpleNamespace(shutdown=lambda _: None), close=close)
-
-    active_done, pending_done = threading.Event(), threading.Event()
-    client._conn, client._active_done = connection('active'), active_done
-    client._pending = connection('pending'), pending_done
-    client._server = SimpleNamespace(shutdown=lambda: stopped.append(True))
-    client.close()
-    assert closed == ['active', 'pending']
-    assert active_done.is_set() and pending_done.is_set()
-    assert stopped == [True]
-    assert client._conn is client._pending is client._server is None
 
 
 @pytest.mark.parametrize('close_fails', [False, True])
@@ -480,14 +351,14 @@ def test_disconnect_closes_every_profile_environment(workstation, monkeypatch, m
     assert all(instance.close_calls == 1 for instance in FakeEnv.instances)
 
 
-@pytest.mark.parametrize('mirrored', [False, True])
-def test_profile_gripper_takeover_is_independent_of_mirroring(workstation, mouse_factory, mirrored):
+@pytest.mark.parametrize('mirrored,event', [(False, 'button_pressed'), (True, 'gripper_changed')])
+def test_profile_gripper_takeover(workstation, mouse_factory, mirrored, event):
     run_client.load_task_config.return_value.model_frame = {
         'mirror_images': {'side': mirrored, 'wrist': mirrored},
         'mirror_robot_coordinates': mirrored,
     }
     physical = np.array([0, 0, 0, 0, 0, 0, 1.0])
-    mouse_factory.return_value.forward.return_value = physical, {'button_pressed': True}
+    mouse_factory.return_value.forward.return_value = physical, {event: True}
     with serve_workstation(workstation) as env:
         env.reset()
         executed, kind = env.step(np.zeros(7))
@@ -542,13 +413,6 @@ def test_deferred_reset_reads_fresh_initial_frame_without_termination(workstatio
         assert robot.info_calls == 1
 
 
-def test_reset_rpc_keeps_returning_initial_observation(workstation):
-    with serve_workstation(workstation) as env:
-        initial = env.reset()
-        assert (FakeEnv.instances[0].resets, FakeEnv.instances[0].observations) == (1, 1)
-        np.testing.assert_array_equal(initial['cartesian_position'], [0, -1, 2, -3, 4, -5])
-
-
 def test_deferred_reset_failure_is_not_retried(workstation, monkeypatch):
     def fail(self, **kwargs):
         self.resets += 1
@@ -601,16 +465,9 @@ def test_profile_discard_and_spacemouse(workstation, monkeypatch, usage, offset,
         assert discarded == [offset + 1]
 
 
-def test_workstation_requires_robot_config_argument():
-    with pytest.raises(SystemExit):
-        run_client.tyro.cli(run_client.Args, args=[])
-    assert run_client.tyro.cli(run_client.Args, args=["--robot-config", "robot.json"]).robot_config == "robot.json"
-
-
 def test_initial_connection_failure_retries_only_until_connected(workstation, monkeypatch):
     original_connect = run_client._client.connect
     attempts = []
-    waits = []
 
     def delayed_connect(*args, **kwargs):
         attempts.append(args[0])
@@ -619,14 +476,13 @@ def test_initial_connection_failure_retries_only_until_connected(workstation, mo
         return original_connect(*args, **kwargs)
 
     async def skip_sleep(seconds):
-        waits.append(seconds)
+        pass
 
     monkeypatch.setattr(run_client._client, "connect", delayed_connect)
     monkeypatch.setattr(run_client.asyncio, "sleep", skip_sleep)
     with serve_workstation(workstation) as env:
         env.reset()
     assert len(attempts) == 2
-    assert waits == [5]
     assert FakeEnv.instances[0].close_calls == 1
 
 

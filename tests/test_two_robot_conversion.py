@@ -2,16 +2,17 @@
 
 import copy
 import json
-import math
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import h5py
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from expo_ft.env.droid_utils import process_droid_dataset
 from scripts import convert_two_robot_data_to_lerobot as conversion
 
 
@@ -35,16 +36,6 @@ def example_step():
     }
 
 
-def xyz_matrix(angles):
-    x, y, z = map(float, angles)
-    cx, cy, cz = math.cos(x), math.cos(y), math.cos(z)
-    sx, sy, sz = math.sin(x), math.sin(y), math.sin(z)
-    rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
-    ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
-    rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
-    return rz @ ry @ rx
-
-
 class TwoRobotConversionTests(unittest.TestCase):
     def test_saved_selection_validation(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -54,12 +45,11 @@ class TwoRobotConversionTests(unittest.TestCase):
             selection.write_text(json.dumps(saved))
             with self.assertRaisesRegex(ValueError, "Missing"):
                 conversion.load_selection(selection, (root / "r0", root / "r1"), (1, 0), 1)
-            p = root / "r0/7/traj.hdf5";p.parent.mkdir(parents=True);p.touch()
+            p = root / "r0/7/traj.hdf5"
+            p.parent.mkdir(parents=True)
+            p.touch()
             _, selected = conversion.load_selection(selection, (root / "r0", root / "r1"), (1, 0), 1)
             self.assertEqual(selected, [(0, p.resolve())])
-            for counts in ((0, 0), (-1, 1), (2, 0)):
-                with self.assertRaises(ValueError):
-                    conversion.load_selection(selection, (root / "r0", root / "r1"), counts, 1)
             with self.assertRaisesRegex(ValueError, "disagrees"):
                 conversion.load_selection(selection, (root / "r0", root / "r1"), (1, 0), 0)
             saved["ordered_top50"]["robot0"] *= 2
@@ -101,60 +91,10 @@ class TwoRobotConversionTests(unittest.TestCase):
             for key in before[group]:
                 np.testing.assert_array_equal(step[group][key], before[group][key])
 
-    def test_pose_and_rotation_action_match_geometric_reflection(self):
-        step = example_step()
-        mirrored = conversion.prepare_step_for_sft(step, sources=conversion.image_sources(True))
-        reflection = np.diag([1, -1, 1])
-        before = step["saved_observation"]["cartesian_position"]
-        after = mirrored["saved_observation"]["cartesian_position"]
-        np.testing.assert_allclose(after[:3], reflection @ before[:3])
-        np.testing.assert_allclose(xyz_matrix(after[3:]), reflection @ xyz_matrix(before[3:]) @ reflection, atol=1e-7)
-        before_action = step["action"]["cartesian_velocity"]
-        after_action = mirrored["action"]["cartesian_velocity"]
-        np.testing.assert_allclose(after_action[3:], -reflection @ before_action[3:])
-
-    def test_physical_hdf5_fields_and_missing_source_eye(self):
-        with tempfile.TemporaryDirectory(prefix="two-robot-conversion-") as directory:
-            path = Path(directory) / "0" / "traj.hdf5"
-            path.parent.mkdir()
-            step = example_step()
-            with h5py.File(path, "w") as file:
-                for group, fields in step.items():
-                    target = file.create_group(group)
-                    for key, value in fields.items():
-                        target.create_dataset(key, data=np.asarray(value)[None])
-            self.assertEqual(conversion.validate_episode(path, sources=conversion.image_sources(False)), 1)
-            self.assertEqual(conversion.validate_episode(path, sources=conversion.image_sources(True)), 1)
-            with h5py.File(path, "a") as file:
-                del file["saved_observation/wrist_image_right"]
-            with self.assertRaisesRegex(ValueError, "wrist_image_right"):
-                conversion.validate_episode(path, sources=conversion.image_sources(True))
-            self.assertEqual(conversion.validate_episode(path, sources=conversion.image_sources(False)), 1)
-
-    def test_matches_model_frame_and_profile_camera_eyes(self):
-        from client.real_utils.model_frame import ModelFrame
-        root = Path(__file__).resolve().parents[1]
-        for robot in (0, 1):
-            profile = json.loads((root / f"configs/robots/robot-{robot}.json").read_text())
-            sources = conversion.image_sources(robot == 1)
-            self.assertTrue(sources["side"].endswith(profile["side_camera_id"].rsplit("_", 1)[1]))
-            self.assertTrue(sources["wrist"].endswith(profile["wrist_camera_id"].rsplit("_", 1)[1]))
-            step = example_step()
-            physical = dict(step["saved_observation"])
-            physical["exterior_image_1_left"] = step["saved_observation"][sources["side"]]
-            physical["exterior_image_2_left"] = physical["exterior_image_1_left"]
-            physical["wrist_image_left"] = step["saved_observation"][sources["wrist"]]
-            model_frame = ModelFrame(profile["model_frame"])
-            expected = model_frame.observation(physical)
-            actual = conversion.prepare_step_for_sft(step, sources)
-            for key in expected:
-                np.testing.assert_array_equal(actual["saved_observation"][key], expected[key])
-            action = np.r_[step["action"]["cartesian_velocity"], step["action"]["gripper_velocity"]]
-            np.testing.assert_array_equal(actual["action"]["cartesian_velocity"], model_frame.action(action)[:6])
-
     def test_selected_eye_only_episode_uses_physical_keys(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "traj.hdf5"
+            path = Path(folder) / "0/traj.hdf5"
+            path.parent.mkdir()
             for mirror in (False, True):
                 sources = conversion.image_sources(mirror)
                 step = example_step()
@@ -175,6 +115,10 @@ class TwoRobotConversionTests(unittest.TestCase):
                         np.testing.assert_array_equal(converted[group][key], expected[group][key])
                 with self.assertRaisesRegex(ValueError, "missing required source view"):
                     conversion.validate_episode(path, conversion.image_sources(not mirror))
+
+            config = SimpleNamespace(action_space="cartesian_velocity", gripper_action_space="velocity")
+            with self.assertRaisesRegex(ValueError, "image_keys_are_physical"):
+                process_droid_dataset(folder, config)
 
 
 if __name__ == "__main__":

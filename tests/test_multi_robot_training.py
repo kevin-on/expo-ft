@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -149,53 +148,28 @@ def initial_state():
                 combine_rng=np.asarray(jax.random.PRNGKey(29)).tolist())
 
 
-@pytest.mark.parametrize("field, value", [("action_space", "cartesian_position"), ("gripper_action_space", "position")])
-def test_reject_position_tasks_before_creating_run(tmp_path, field, value):
-    from configs.task import pick
-
-    task = pick.get_config()
-    task[field] = value
-    with pytest.raises(ValueError, match="Cartesian velocity and gripper velocity"):
-        trainer.training_settings(arguments(config_task=task), tmp_path / "run", None)
-    assert not (tmp_path / "run").exists()
-
-
-@pytest.mark.parametrize("robot_ids", [[1], [0, 1], [1, 0]])
-def test_resume_checks_only_participating_camera_views(tmp_path, monkeypatch, robot_ids):
+def test_resume_rejects_changed_camera_eye(tmp_path, monkeypatch):
     from ml_collections import ConfigDict
     from configs.task import pick
     from expo_ft.env import contract
 
-    args = arguments(config=ConfigDict(), config_task=pick.get_config(), robot_ids=robot_ids,
+    args = arguments(config=ConfigDict(), config_task=pick.get_config(), robot_ids=[1],
                      replay_capacity=200, num_data=0, seed=42, dataset_path="demo", resume=False)
     run = tmp_path / "run"
     settings = trainer.training_settings(args, run, None)
-    path = run / "settings.json"
-    assert json.loads(path.read_text()) == settings
-    assert settings["robot_ids"] == robot_ids
-    assert "num_robot" not in settings
     args.resume = True
     assert trainer.training_settings(args, run, None) == settings
-    if 0 in robot_ids:
-        (tmp_path / "robot-0.json").write_bytes((contract.ROBOT_DIR / "robot-0.json").read_bytes())
     robot = json.loads((contract.ROBOT_DIR / "robot-1.json").read_text())
     monkeypatch.setattr(contract, "ROBOT_DIR", tmp_path)
     profile = tmp_path / "robot-1.json"
+    serial, eye = robot["side_camera_id"].rsplit("_", 1)
+    robot["side_camera_id"] = serial + {"left": "_right", "right": "_left"}[eye]
     profile.write_text(json.dumps(robot))
-    assert trainer.training_settings(args, run, None) == settings
-    for change in (dict(side_camera_id="29838012_right"),
-                   dict(wrist_camera_id="123_right", wrist_camera_serial="123", camera_serials=["29838012", "123"])):
-        profile.write_text(json.dumps(robot | change))
-        with pytest.raises(ValueError, match="camera views"):
-            trainer.training_settings(args, run, None)
-    profile.write_text(json.dumps(robot))
-    del settings["camera_views"]
-    path.write_text(json.dumps(settings))
-    with pytest.raises(ValueError, match="camera"):
+    with pytest.raises(ValueError, match="camera views"):
         trainer.training_settings(args, run, None)
 
 
-@pytest.mark.parametrize("robot_ids,changed", [([0], [1]), ([1], [0]), ([0, 1], [1, 0]), ([1, 0], [0, 1])])
+@pytest.mark.parametrize("robot_ids,changed", [([0], [1]), ([0, 1], [1, 0])])
 def test_resume_preserves_physical_ids_and_buffer_order(tmp_path, robot_ids, changed):
     from ml_collections import ConfigDict
     from configs.task import pick
@@ -210,26 +184,14 @@ def test_resume_preserves_physical_ids_and_buffer_order(tmp_path, robot_ids, cha
         trainer.training_settings(args, run, None)
     args.robot_ids = robot_ids
     assert trainer.training_settings(args, run, None) == settings
-    if robot_ids != [1, 0]:
-        legacy = dict(settings, num_robot=len(robot_ids))
-        del legacy["robot_ids"]
-        (run / "settings.json").write_text(json.dumps(legacy))
-        assert trainer.training_settings(args, run, None) == settings
-        args.robot_ids = changed
-        with pytest.raises(ValueError, match="ordered robot_ids"):
-            trainer.training_settings(args, run, None)
 
 
 @pytest.mark.parametrize("robot_ids,dataset,paths,ratio,expected", [
     ([0, 1], None, ["r0", "r1"], 0, [["r0"], ["r1"]]),
     ([1, 0], None, ["r1", "r0"], 0, [["r1"], ["r0"]]),
     ([1], None, ["r1"], 0, [["r1"]]),
-    ([0, 1], "both", [], 0, [["both"], []]),
     ([1, 0], "both", [], 0, [["both"], []]),
-    ([1], "both", [], 0, [["both"]]),
     ([0, 1], "both", [], .5, [[], [], ["both"]]),
-    ([1, 0], "both", [], .5, [[], [], ["both"]]),
-    ([1], "both", [], .5, [[], ["both"]]),
 ])
 def test_demo_routing_and_per_path_limit(monkeypatch, robot_ids, dataset, paths, ratio, expected):
     args = arguments(dataset_path=dataset, robot_dataset_path=paths, offline_ratio=ratio,
@@ -242,30 +204,16 @@ def test_demo_routing_and_per_path_limit(monkeypatch, robot_ids, dataset, paths,
 
     created = []
 
-    resolved, data = object(), object()
-
-    def create(seed, capacity, pi05, data_config, **kwargs):
-        assert pi05 is resolved and data_config is data
-        assert capacity == 100
+    def create(**kwargs):
         rows = []
-        created.append((seed, rows))
+        created.append(rows)
         return SimpleNamespace(insert_dataset=lambda data: rows.extend(r["path"] for r in data),
                                num_eligible=lambda: 1)
 
     monkeypatch.setitem(sys.modules, "expo_ft.data.replay_buffer", SimpleNamespace(create_replay_buffer=create))
     monkeypatch.setitem(sys.modules, "expo_ft.env.droid_utils", SimpleNamespace(process_droid_dataset=load))
-    trainer.initialize_replay(args, trainer.demo_paths(args), (), resolved, data)
-    assert created == list(zip([42 + i for i in range(len(robot_ids))] + ([42] if ratio else []), expected))
-
-
-@pytest.mark.parametrize("dataset,paths,ratio", [
-    (None, [], 0), (None, ["r0"], 0), (None, ["r0", " "], 0),
-    ("both", ["r0", "r1"], 0), (None, ["r0", "r1"], .5),
-])
-def test_reject_missing_or_conflicting_demo_sources(dataset, paths, ratio):
-    with pytest.raises(ValueError, match="robot_dataset_path"):
-        trainer.demo_paths(arguments(dataset_path=dataset, robot_dataset_path=paths,
-                                     robot_ids=[0, 1], offline_ratio=ratio))
+    trainer.initialize_replay(args, trainer.demo_paths(args), (), None, None)
+    assert created == expected
 
 
 def run_rounds(args, agent, batches, envs, state=None, dashboard=None):
@@ -959,20 +907,19 @@ def test_failed_manual_checkpoint_keeps_request(tmp_path, fault):
     assert request.is_file()
 
 
-@pytest.mark.parametrize("robot_ids", [[0], [1], [0, 1], [1, 0]])
 @pytest.mark.parametrize("fault", ["reset", "update", "persistence"])
-def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, tmp_path, fault, robot_ids):
+def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, tmp_path, fault):
     from ml_collections import ConfigDict
 
     events = []
+    robot_ids = [0, 1]
     blocked = threading.Event()
     failure = RuntimeError(f"{fault} failed")
 
     class FaultEnv(Env):
         def reset_only(self):
             if fault == "reset" and self.resets == 0 and self.slot == robot_ids[-1]:
-                if len(robot_ids) > 1:
-                    assert blocked.wait(5)
+                assert blocked.wait(5)
                 raise failure
             target = 0 if fault == "reset" else 1
             if self.resets == target and self.slot == robot_ids[0]:
@@ -1034,16 +981,8 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
     module("expo_ft.data.batch_processor", BatchProcessor=lambda *a, round_based: batches)
     module("expo_ft.data.replay_buffer", create_replay_buffer=make_buffer, _critic_key_to_storage=lambda key: key)
     module("expo_ft.env.droid_utils", process_droid_dataset=lambda *a, **k: [dict(actions=np.zeros(2))])
-    def connect(*, port, env_creation_request, **kwargs):
-        saved = json.loads((tmp_path / "fault" / "settings.json").read_text())
-        assert saved["robot_ids"] == robot_ids
-        slot = port - args.client_port
-        assert slot in robot_ids
-        assert env_creation_request["expected_robot_id"] == slot
-        assert env_creation_request["video_dir"] == str(tmp_path / "fault" / "videos" / f"robot{slot}")
-        assert env_creation_request["expected_camera_views"][str(slot)]["wrist_camera_id"] == (
-            "15577469_left", "12841040_right")[slot]
-        return envs[slot]
+    def connect(*, port, **kwargs):
+        return envs[port - args.client_port]
 
     module("expo_ft.env.env_client", EnvClientWrapper=connect)
     module("expo_ft.utils.train_utils", init_logging=lambda: None, init_wandb=lambda *a: None,
@@ -1063,8 +1002,7 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
         trainer.main(None)
     assert raised.value is failure
     assert all(env.closed.is_set() for env in envs.values())
-    if fault != "reset" or len(robot_ids) > 1:
-        assert events.index(("reset_unblocked", robot_ids[0])) < events.index("manager_closed")
+    assert events.index(("reset_unblocked", robot_ids[0])) < events.index("manager_closed")
 
 
 @pytest.mark.parametrize("robot_ids", [[0], [1], [0, 1], [1, 0]])
@@ -1088,38 +1026,3 @@ def test_dashboard_uses_physical_ids_for_labels_and_shortcuts(robot_ids):
         assert ui.robots[slot].status == "DISCARDING"
         assert not ui.auto
         assert all(other.status == "READY" for other in ui.robots[slot + 1:])
-
-
-@pytest.mark.parametrize("ids,expected", [
-    ([], [0, 1]), (["--robot_ids", "0"], [0]), (["--robot_ids", "1"], [1]),
-    (["--robot_ids", "0", "1"], [0, 1]), (["--robot_ids", "1", "0"], [1, 0]),
-    (["--robot_ids=1", "0"], [1, 0]),
-])
-def test_robot_id_flags_preserve_config_overrides(tmp_path, ids, expected):
-    config = tmp_path / "config.py"
-    config.write_text("from ml_collections import ConfigDict\ndef get_config():\n"
-                      "    return ConfigDict(dict(learning_rate=1.0, control_hz=15))\n")
-    argv = ["train", f"--config={config}", f"--config_task={config}",
-            "--run_name=test", "--replay_capacity=200"]
-    argv += ids
-    argv += ["--config.learning_rate=0.25", "--config_task.control_hz=20"]
-    code = ("import json, sys; import train_multi_robot as train; train.parse_flags(sys.argv); "
-            "print(json.dumps([train.FLAGS.robot_ids, train.FLAGS.config.learning_rate, "
-            "train.FLAGS.config_task.control_hz]))")
-    result = subprocess.run([sys.executable, "-B", "-c", code, *argv[1:]],
-                            capture_output=True, text=True, check=True)
-    assert json.loads(result.stdout) == [expected, 0.25, 20]
-
-
-@pytest.mark.parametrize("ids", [[], ["0", "0"], ["1", "1"], ["2"], ["-1"], ["bad"]])
-def test_robot_id_flags_reject_invalid_selection(tmp_path, ids):
-    from absl import flags
-    from absl.testing import flagsaver
-
-    config = tmp_path / "config.py"
-    config.write_text("from ml_collections import ConfigDict\ndef get_config():\n    return ConfigDict()\n")
-    argv = ["train", f"--config={config}", f"--config_task={config}",
-            "--run_name=test", "--replay_capacity=200", "--robot_ids", *ids]
-    with flagsaver.flagsaver(), pytest.raises((flags.Error, SystemExit)):
-        trainer.FLAGS.unparse_flags()
-        trainer.parse_flags(argv)

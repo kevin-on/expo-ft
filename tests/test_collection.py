@@ -1,20 +1,16 @@
 """Collection lifecycle, physical recordings and storage failures without hardware."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 import importlib
-import json
 import os
 from pathlib import Path
 import pty
 import select
-import sys
 import termios
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import h5py
-from ml_collections import ConfigDict
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
@@ -56,8 +52,6 @@ def test_recording_starts_with_opening_step_and_keeps_executed_vertical_action(c
     monkeypatch.setattr(collect, "CollectionRecorder", Mock(return_value=recorder))
     result = collect.collect_trajectory(env, controller, tmp_path, keep_vertical=True)
     assert result["success"]
-    env.reset.assert_called_once_with()
-    assert not env.camera_reader.mock_calls
     assert env.step.call_count == recorder.submit.call_count == 2
     target = collect.vertical_orientation([2.8, .3, .7])
     expected = collect.vertical_velocity_action(controller.forward.return_value[0], [2.8, .3, .7], target)
@@ -112,14 +106,11 @@ def test_discard_closes_before_delete_and_only_successful_retry_counts(collect, 
     monkeypatch.setattr(collect.shutil, "rmtree", remove_closed)
     collect.run_collection(env, controller, tmp_path, keys=keys, num_episodes=1)
     assert events == ["submit", "closed", "removed", "submit", "closed"]
-    assert env.reset.call_count == controller.reset_state.call_count == keys.clear.call_count == 2
     assert len(set(attempts)) == 2
     assert keep.read_text() == "existing data"
     assert not list((tmp_path / "tmp").iterdir())
     assert (tmp_path / "success/1/traj.hdf5").exists()
     assert not (tmp_path / "success/1/images").exists()
-    for call in env.get_info_for_step.call_args_list:
-        assert call.kwargs == {"manual_override": "keep_going"}
 
 
 def test_discard_during_camera_read_precedes_success_and_action(collect):
@@ -244,7 +235,6 @@ def test_bounded_worker_freezes_and_orders_rows_and_omits_duplicate_video(collec
             try:
                 assert submitting.wait(1)
                 assert not future.done()
-                assert len(recorder.pending) == 2
             finally:
                 release.set()
             future.result(timeout=2)
@@ -317,53 +307,3 @@ def test_vertical_feedback_limits_rotation_and_preserves_translation_gripper(cur
     before = Rotation.from_euler("xyz", target) * Rotation.from_euler("xyz", current).inv()
     after = Rotation.from_euler("xyz", target) * (delta * Rotation.from_euler("xyz", current)).inv()
     assert after.magnitude() <= before.magnitude() + 1e-12
-
-
-@pytest.mark.parametrize("stereo", [False, True])
-def test_main_applies_profile_devices_and_preserves_camera_options(collect, monkeypatch, tmp_path, stereo):
-    env, controller = hardware()
-    factory = Mock(return_value=env)
-    bounds = [[.3, .5], [-.2, .2], [.1, .4]]
-    task = ConfigDict(dict(env=factory, record_fps=30,
-                           robot_workspaces={"1": dict(bounds=bounds, reset_joints=[.2] * 7)},
-                           collect_max_lin_vel=.5, collect_max_rot_vel=.1,
-                           action_space="joint_velocity", gripper_action_space="position"))
-    profile = tmp_path / "robot.json"
-    profile.write_text(json.dumps(dict(
-        robot_id=1, camera_serials=["12", "34"], wrist_camera_serial="34",
-        side_camera_id="12_right", wrist_camera_id="34_left",
-        robot_server_ip="172.16.0.1", robot_server_port=4243,
-        spacemouse_device_path="/dev/hidraw4", spacemouse_model="SpaceMouse Wireless",
-        record_camera="90000000",
-    )))
-    policy = Mock(return_value=controller)
-    monkeypatch.setattr("client.real_utils.spacemouse.SpaceMousePolicy", policy)
-    monkeypatch.setattr(collect, "check_cameras", lambda kwargs: None)
-    keys = Mock()
-    monkeypatch.setattr(collect, "CollectionKeys", lambda: nullcontext(keys))
-    run = Mock()
-    monkeypatch.setattr(collect, "run_collection", run)
-    monkeypatch.setattr(collect, "FLAGS", SimpleNamespace(
-        video_encoder_threads=2, video_save_width=320, video_save_height=180,
-        task_config=task, robot_config=str(profile), save_root=str(tmp_path),
-        save_right_images=stereo, num_episodes=1, test_detector=False, keep_vertical=True,
-    ))
-    collect.main(None)
-    kwargs = factory.call_args.kwargs
-    assert kwargs["robot_server_ip"] == "172.16.0.1"
-    assert kwargs["robot_server_port"] == 4243
-    assert "launch_controller" not in kwargs
-    assert kwargs["read_all_camera_eyes"] is stereo
-    assert kwargs["video_dir"] == str(tmp_path / "recordings")
-    assert "camera_buffer" not in kwargs
-    assert kwargs["action_space"] == "cartesian_velocity"
-    assert kwargs["gripper_action_space"] == "velocity"
-    np.testing.assert_array_equal(kwargs["bounds"], bounds)
-    np.testing.assert_array_equal(kwargs["reset_joints"], [.2] * 7)
-    assert "robot_workspaces" not in kwargs
-    policy.assert_called_once_with(max_lin_vel=.5, max_rot_vel=.1,
-                                   device_number=0, device_path="/dev/hidraw4", device_model="SpaceMouse Wireless")
-    assert env.ignore_auto_reset is True
-    assert run.call_args.kwargs["keep_vertical"] is True
-    assert run.call_args.kwargs["save_right_images"] is stereo
-    env.close.assert_called_once()

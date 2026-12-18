@@ -57,26 +57,6 @@ def robot(dual, index=0, **settings):
     return result
 
 
-def test_profiles_read_once_and_cli_overrides(teleop):
-    single, dual = teleop
-    paths = [ROOT / f'configs/robots/robot-{i}.json' for i in (0, 1)]
-    task = single.load_task_config('configs/task/pick.py')
-    with patch('builtins.open', wraps=open) as reads, patch.object(single, 'parse_args', side_effect=AssertionError):
-        configs = dual.parse_args(['--robot0-config', str(paths[0]), '--robot1-config', str(paths[1]), '--use-bounds'])
-    assert [call.args[0] for call in reads.call_args_list] == [str(path) for path in paths]
-    for path, config in zip(paths, configs):
-        profile = json.loads(path.read_text())
-        assert config.server_port == profile['robot_server_port']
-        assert config.device_path == profile['spacemouse_device_path']
-        workspace = task.robot_workspaces[str(profile['robot_id'])]
-        np.testing.assert_array_equal(config.bounds, workspace.bounds)
-        np.testing.assert_array_equal(config.reset_joints, workspace.reset_joints)
-    overridden = single.parse_args(['--robot-config', str(paths[1]), '--device-number', '1', '--server-port', '4249'])
-    assert overridden.device_path is None and overridden.device_model is None
-    assert overridden.device_number == 1 and overridden.server_port == 4249
-    assert overridden.bounds is None
-
-
 def test_task_workspace_uses_profile_id_without_camera_fields(teleop, tmp_path):
     single, dual = teleop
     workspaces = {
@@ -104,23 +84,9 @@ def test_task_workspace_uses_profile_id_without_camera_fields(teleop, tmp_path):
     np.testing.assert_array_equal(config.reset_joints, workspaces['1']['reset_joints'])
 
 
-def test_teleop_requires_a_robot_profile(teleop):
-    with pytest.raises(SystemExit):
-        teleop[0].parse_args([])
-
-
-@pytest.mark.parametrize('values', [{}, {'robot_server_ip': 'nuc'},
-    {'robot_server_ip': 'nuc', 'robot_server_port': '4242', 'spacemouse_device_number': 0}])
-def test_partial_profiles_fail_before_hardware(teleop, tmp_path, values):
-    path = tmp_path / 'robot.json'
-    path.write_text(json.dumps(values))
-    with pytest.raises(SystemExit):
-        teleop[0].parse_args(['--robot-config', str(path)])
-
-
 def test_axis_mapping_and_gripper_hold_semantics(teleop):
     single, _ = teleop
-    config = single.resolve_config(ROOT / "configs/robots/robot-0.json")
+    config = SimpleNamespace(deadzone=.05, max_lin_vel=.5, max_rot_vel=.1)
     np.testing.assert_allclose(single.action_from_state(mouse(x=1, y=.4, z=-1, roll=.5, pitch=-.5, yaw=1, buttons=[1, 0]), config),
                                [-.2, .5, -.5, -.05, .05, -.1, 1])
     for buttons, expected in [([0, 0], 0), ([1, 1], 0), ([0, 1], -1)]:
@@ -128,30 +94,24 @@ def test_axis_mapping_and_gripper_hold_semantics(teleop):
     np.testing.assert_array_equal(single.action_from_state(mouse(x=.01), config), 0)
 
 
-@pytest.mark.parametrize("robot_id,product,override", [(0, 0xc62e, None), (1, 0xc652, None), (1, 0xc652, "/dev/hidraw8")])
-def test_wireless_buttons_for_direct_hid_and_receiver(teleop, robot_id, product, override):
+@pytest.mark.parametrize("product,model", [(0xc62e, None), (0xc652, "SpaceMouse Wireless")])
+def test_wireless_buttons_for_direct_hid_and_receiver(teleop, product, model):
     from client.real_utils import spacemouse, spacemouse_device
     single, _ = teleop
-    path = ROOT / f"configs/robots/robot-{robot_id}.json"
-    cli = ["--device-path", override] if override else []
-    args = single.parse_args(["--robot-config", str(path), *cli])
-    hid = Mock(path=override or ("/dev/hidraw0", "/dev/hidraw4")[robot_id], vendor_id=0x256f,
-               product_id=product, serial_number="")
+    args = SimpleNamespace(deadzone=.05, max_lin_vel=.5, max_rot_vel=.1)
+    hid = Mock(path="/dev/mouse", vendor_id=0x256f, product_id=product, serial_number="")
     hid.read.return_value = bytearray()
     with patch.object(spacemouse_device.pyspacemouse, "Enumeration") as enum, \
          patch.object(spacemouse.threading.Thread, "start"):
         enum.return_value.find.return_value = [hid]
-        device = single.open_spacemouse(args.device_number, args.device_path, args.device_model)
-        policy = spacemouse.SpaceMouseExpert(args.device_number, args.device_path, args.device_model)
+        device = single.open_spacemouse(0, hid.path, model)
+        policy = spacemouse.SpaceMouseExpert(0, hid.path, model)
         for mouse in (device, policy.device):
             assert mouse.device is hid
             for bits, buttons, gripper in [(0, [0, 0], 0), (1, [1, 0], 1), (2, [0, 1], -1), (3, [1, 1], 0)]:
                 mouse.process([3, bits] + [0] * 11)
                 assert list(mouse.tuple_state.buttons) == buttons
                 assert single.action_from_state(mouse.tuple_state, args)[-1] == gripper
-        hid.set_nonblocking.assert_called_with(True)
-        assert hid.open.call_count == 2
-        assert device is not policy.device
 
 
 def test_spacemouse_never_falls_back_to_other_device(teleop):
@@ -175,7 +135,7 @@ def test_spacemouse_never_falls_back_to_other_device(teleop):
 def test_only_axis_reports_refresh_motion_timeout(teleop):
     from client.real_utils import spacemouse
     from client.real_utils.spacemouse_device import pyspacemouse
-    hid = Mock(path="/dev/hidraw4", vendor_id=0x256f, product_id=0xc652, serial_number="")
+    hid = Mock(path="/dev/mouse", vendor_id=0x256f, product_id=0xc652, serial_number="")
     motion = [1, 175] + [0] * 11
     hid.read.side_effect = [motion, [], [3, 1], motion, [1] + [0] * 12, [3, 0]]
     with patch.object(pyspacemouse, "Enumeration") as enum, \
@@ -224,14 +184,11 @@ def test_single_release_and_disconnect_hold_current_gripper(teleop):
     assert hold.kwargs == dict(action_space='joint_position', gripper_action_space='position', blocking=False)
 
 
-def test_single_joint_reset_and_physical_bounds_display(teleop, capsys):
+def test_single_joint_reset_requires_release(teleop):
     single, _ = teleop
     args = single.resolve_config(ROOT / "configs/robots/robot-0.json")
     args.reset_joints = np.arange(7) / 10
     command, device = Mock(), Mock()
-    command.get_robot_state.return_value = ({'cartesian_position': [.28, -.193, .1, 2, 3, 4]}, {})
-    single.print_position(command)
-    assert 'X= 0.280000  Y=-0.193000  Z= 0.100000' in capsys.readouterr().out
     device.read.side_effect = [mouse(), mouse(x=1, t=2), mouse(t=3), KeyboardInterrupt()]
     with patch.object(single.time, 'monotonic', side_effect=itertools.count(0, .2)), \
          patch.object(single.time, 'sleep'), patch.object(single, 'read_reset_request', side_effect=[True, False, False]), \

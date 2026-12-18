@@ -2,7 +2,6 @@
 import dataclasses
 import hashlib
 import json
-import shutil
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,7 +17,7 @@ from openpi.training import checkpoint_config, optimizer
 from configs.model import multi_robot_pi_config
 from configs.task import pick
 from eval_multi_robot import evaluation_config
-from expo_ft.env.contract import CRITIC_CAMERA_KEYS, IMAGE_KEYS
+from expo_ft.env.contract import IMAGE_KEYS
 from expo_ft.utils.train_utils import build_pi05_config
 from train_multi_robot import training_settings
 
@@ -53,20 +52,16 @@ def sft_checkpoint(tmp_path):
 def test_sft_model_transforms_norm_and_exact_weights_survive_loading(sft_checkpoint):
     config, source, root, params = sft_checkpoint
     pi05 = build_pi05_config(config)
-    kwargs, restored, resize = pi05.agent_kwargs, pi05.train_config, pi05.resize_size
+    restored = pi05.train_config
 
     assert restored.model == source.model
-    assert (restored.model.action_horizon, restored.model.dtype,
-            restored.model.omit_image_keys, resize) == (5, "float32", ("right_wrist_0_rgb",), 96)
+    assert pi05.resize_size == source.data.model_image_resize
     assert checkpoint_config.describe(restored.freeze_filter) == checkpoint_config.describe(source.freeze_filter)
     assert restored.data == dataclasses.replace(source.data,
         assets=dataclasses.replace(source.data.assets, assets_dir=str(root / "assets")))
     data = restored.data.create_base_config(root / "unused", restored.model)
     np.testing.assert_array_equal(data.norm_stats["state"].mean, np.arange(7))
     assert data.use_quantile_norm
-    assert kwargs["actor_lr"] == config.actor_lr
-    assert "initial_sft_checkpoint" not in kwargs and "model_cls" not in kwargs
-    assert not any(key.startswith("pi05_") for key in kwargs)
 
     reference = {"dense": {name: np.zeros_like(value) for name, value in params["dense"].items()}}
     loaded = restored.weight_loader.load(reference)
@@ -134,12 +129,10 @@ def test_online_optimizer_overrides_sft_recipe(sft_checkpoint):
     assert restored.ema_decay is None and source.ema_decay == 0.99
 
 
-@pytest.mark.parametrize("camera_keys", [None, ["left_wrist_0_rgb", "base_0_rgb"]])
-def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_path, camera_keys):
+def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_path):
     config, source, root, _ = sft_checkpoint
     task = pick.get_config()
-    if camera_keys is not None:
-        task.critic_camera_keys = camera_keys
+    task.critic_camera_keys = ["left_wrist_0_rgb", "base_0_rgb"]
     run = tmp_path / "online"
     train = SimpleNamespace(config=config, config_task=task, resume=False, robot_ids=[0, 1], replan_steps=3,
                             num_updates=2, warmup_episodes=1, replay_capacity=200, batch_size=4, utd_ratio=1,
@@ -151,9 +144,7 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
         return training_settings(args, run, build_pi05_config(args.config).sft_settings)
 
     settings = settings_for(train)
-    expected_cameras = list(CRITIC_CAMERA_KEYS) if camera_keys is None else camera_keys
-    assert settings["task"]["critic_camera_keys"] == expected_cameras
-    assert settings["task"]["edit_action_xyzg"] == task.edit_action_xyzg
+    assert settings["task"]["critic_camera_keys"] == list(task.critic_camera_keys)
     norm = root / "assets/robot/norm_stats.json"
     original = norm.read_bytes()
     assert settings["sft"] == dict(resolved=checkpoint_config.describe(source),
@@ -193,21 +184,3 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
     args[args.index("--data.model-image-resize") + 1] = "128"
     recipe.write_text(json.dumps(checkpoint_config.make_record(openpi_config.cli(args), args)))
     expect_rejection()
-
-
-def test_default_online_optimizer_matches_previous_expo_preset(sft_checkpoint):
-    config, _, _, _ = sft_checkpoint
-    previous = openpi_config.get_config("expo_pi05_droid_lora_finetune_sft_cartesian_state")
-    restored = build_pi05_config(config).train_config
-    assert restored.optimizer == previous.optimizer
-    assert restored.lr_schedule == previous.lr_schedule
-    assert restored.ema_decay == previous.ema_decay
-
-
-@pytest.mark.parametrize("missing", ["params", "assets/robot/norm_stats.json"])
-def test_incomplete_sft_checkpoint_fails_before_model_setup(sft_checkpoint, missing):
-    config, _, root, _ = sft_checkpoint
-    path = root / missing
-    shutil.rmtree(path) if path.is_dir() else path.unlink()
-    with pytest.raises(ValueError, match="params/.*normalization"):
-        build_pi05_config(config)

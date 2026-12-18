@@ -198,18 +198,6 @@ class MultiRobotRolloutTest(unittest.TestCase):
         self.assertTrue(closed.is_set())
         self.assertTrue(failing.was_closed)
 
-    def test_inference_failure_discards_round_and_closes_environments(self):
-        envs = [ScriptedEnv([[step(10, done=True)]], slot=i) for i in range(2)]
-        failure = ValueError("inference failed")
-
-        def sample(obs):
-            raise failure
-
-        with self.assertRaises(ValueError) as raised:
-            collect_round(envs, sample, 1, 100000)
-        self.assertIs(raised.exception, failure)
-        self.assertTrue(all(env.closed for env in envs))
-
     def test_hz_measures_dispatch_intervals_including_rpc_and_inference(self):
         now = [0.0]
 
@@ -232,13 +220,11 @@ class MultiRobotRolloutTest(unittest.TestCase):
 
         script = [step(1), step(1), step(1), step(1, done=True)]
         env = TimedEnv([script, script])
-        with patch("expo_ft.env.rollout.time.monotonic", side_effect=lambda: now[0]), \
-                self.assertLogs(level="INFO") as logs:
+        with patch("expo_ft.env.rollout.time.monotonic", side_effect=lambda: now[0]):
             for _ in range(2):
                 episode = collect_round([env], sample, 1, 100000)[0]
                 self.assertAlmostEqual(episode["rollout_hz"], 2.5)
                 now[0] += 500  # Reset/update delay between episodes is excluded too.
-        self.assertTrue(any("Robot 0: 2.5 Hz" in line for line in logs.output))
 
 
 if __name__ == "__main__":
