@@ -32,7 +32,7 @@ def robot_env(tmp_path):
         def __init__(self, **kwargs):
             self.robot_kwargs = kwargs
             self.camera_reader = SimpleNamespace(
-                set_trajectory_mode=lambda: None, disable_cameras=lambda: None,
+                disable_cameras=lambda: None,
                 require_fresh=lambda after: setattr(self, 'fresh_after', after))
             self.reads = self.resets = 0
             self.raw = {'image': {'side_right': np.full((18, 34, 4), [3, 7, 11, 255], dtype=np.uint8),
@@ -116,24 +116,6 @@ def test_observation_uses_prepared_images_without_conversion(robot_env, monkeypa
     for camera_id, key in (("side_right", "exterior_image_1_left"), ("wrist_left", "wrist_image_left")):
         assert robot_env.observation_image(raw, camera_id) is raw["prepared_images"][camera_id]
         assert observation[key] is raw["prepared_images"][camera_id]
-
-
-def test_release_stops_capture_before_removing_camera(monkeypatch):
-    from client.envs import zed_recorder
-
-    events = []
-    reader = SimpleNamespace(camera_dict={
-        '123': SimpleNamespace(disable_camera=lambda: events.append('closed'))})
-
-    def stop():
-        assert '123' in reader.camera_dict
-        events.append('stopped')
-
-    reader.stop_background_reading = stop
-    monkeypatch.setattr(zed_recorder.time, 'sleep', lambda _: None)
-    assert zed_recorder.release_zed_from_reader(reader, '123_left')
-    assert events == ['stopped', 'closed']
-    assert not reader.camera_dict
 
 
 @pytest.mark.parametrize('close_fails', [False, True])

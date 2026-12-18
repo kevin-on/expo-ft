@@ -277,7 +277,6 @@ def collect_trajectory(
     video_encoder_threads=2,
 ):
     controller.reset_state()
-    env.camera_reader.set_trajectory_mode()
 
     recorder = None
 
@@ -486,7 +485,6 @@ def main(_):
     env_kwargs["read_all_camera_eyes"] = FLAGS.save_right_images
     if task_config.get("record_camera"):
         env_kwargs["video_dir"] = os.path.join(base_dir, "recordings")
-    env_kwargs.setdefault("release_unused_cameras", False)
     check_cameras(env_kwargs)
     controller = spacemouse_policy(task_config)
     env = task_config.env(**env_kwargs)

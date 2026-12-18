@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import threading
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -121,6 +122,8 @@ def cameras(monkeypatch, droid_source):
 @pytest.mark.parametrize("task,side_resolution,fps", [("pick", "1080p", 15), ("dynamic_pick", "720p", 30)])
 def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(
         cameras, robot, both_eyes, task, side_resolution, fps, monkeypatch):
+    from droid.camera_utils.wrappers.multi_camera_wrapper import MultiCameraWrapper
+
     module, SDK = cameras
     profile = load_task_config(str(ROOT / f"configs/task/{task}.py"), ROOT / f"configs/robots/robot-{robot}.json")
     profile.image_size = (4, 6)
@@ -135,9 +138,13 @@ def test_profiles_open_requested_resolution_fps_and_retrieve_requested_eyes(
         return process(image, **kwargs)
 
     monkeypatch.setattr(module, "process_image_for_obs", prepare)
-    env = module.DroidEnv(**profile, read_all_camera_eyes=both_eyes)
+    # Re-entering trajectory mode restarts capture even when the SDK keeps both cameras open.
+    with patch.object(MultiCameraWrapper, "set_trajectory_mode", autospec=True,
+                      side_effect=MultiCameraWrapper.set_trajectory_mode) as trajectory_mode:
+        env = module.PickBlocksEnv(**profile, read_all_camera_eyes=both_eyes)
     env.get_state = lambda: (dict(cartesian_position=np.zeros(6), gripper_position=0.), {})
     try:
+        trajectory_mode.assert_called_once_with(env.camera_reader)
         observations = env.get_raw_observation()
         prepared = observations["prepared_images"]
         assert set(prepared) == set(observations["image"])

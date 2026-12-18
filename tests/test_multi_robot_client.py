@@ -369,8 +369,7 @@ def test_droid_forwards_supported_hardware_kwargs_without_loading_sdk():
         def __init__(self, **kwargs):
             self.received = kwargs
             self.camera_close_calls = 0
-            self.camera_reader = SimpleNamespace(set_trajectory_mode=lambda: None,
-                                                 disable_cameras=self.close_cameras)
+            self.camera_reader = SimpleNamespace(disable_cameras=self.close_cameras)
 
         def close_cameras(self):
             self.camera_close_calls += 1

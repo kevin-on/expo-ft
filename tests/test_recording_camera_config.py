@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from client.envs.zed_recorder import normalize_zed_serial, release_zed_from_reader
+from client.envs.zed_recorder import normalize_zed_serial
 from client.real_utils.config import apply_robot_config, check_cameras, load_task_config
 from expo_ft.env import contract
 
@@ -97,14 +97,9 @@ def pick_environment():
     class BaseEnv:
         def __init__(self, record_camera=None, side_camera_id=None, wrist_camera_id=None,
                      video_dir=None, **kwargs):
-            events.append("hardware initialized")
+            events.append(("policy", side_camera_id, wrist_camera_id))
             self.record_camera = record_camera
             self.video_dir = video_dir
-            self.camera_reader = SimpleNamespace(
-                set_trajectory_mode=lambda: None,
-                camera_dict={normalize_zed_serial(key): SimpleNamespace(disable_camera=lambda: None)
-                             for key in (side_camera_id, wrist_camera_id)},
-            )
 
         def close(self):
             pass
@@ -115,7 +110,6 @@ def pick_environment():
 
     namespace = dict(DroidEnv=BaseEnv, np=np, ZedRecorder=recorder,
                      normalize_zed_serial=normalize_zed_serial,
-                     release_zed_from_reader=release_zed_from_reader,
                      PickBlocksDetector=lambda **kwargs: None)
     exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), "exec"), namespace)
     return namespace["PickBlocksEnv"], events
@@ -129,8 +123,7 @@ def test_dynamic_pick_profiles_keep_both_observation_cameras(pick_environment, r
     assert task.record_camera is None
     env = environment(**dict(task), video_dir="unused")
     try:
-        assert events == ["hardware initialized"]
-        assert set(env.camera_reader.camera_dict) == set(task.camera_serials)
+        assert events == [("policy", task.side_camera_id, task.wrist_camera_id)]
         assert env._recorder is None
     finally:
         env.close()
@@ -153,7 +146,7 @@ def test_dedicated_hq_recording_remains_available(pick_environment, tmp_path):
     environment, events = pick_environment
     env = environment(**dict(task), video_dir="unused")
     try:
-        assert events == ["hardware initialized", ("recorder", "90000000", (1280, 720), 30)]
-        assert set(env.camera_reader.camera_dict) == {"29838012", "12841040"}
+        assert events == [("policy", "29838012_left", "12841040_right"),
+                          ("recorder", "90000000", (1280, 720), 30)]
     finally:
         env.close()

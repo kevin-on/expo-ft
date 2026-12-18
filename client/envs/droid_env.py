@@ -8,7 +8,7 @@ import numpy as np
 
 from droid.robot_env import RobotEnv
 from client.envs.utils import process_image_for_obs
-from client.envs.zed_recorder import ZedRecorder, normalize_zed_serial, release_unused_zeds, release_zed_from_reader
+from client.envs.zed_recorder import ZedRecorder, normalize_zed_serial
 from client.real_utils.async_video import EpisodeVideoWriter
 from client.real_utils.detector import PickBlocksDetector
 from client.real_utils.detector import LightPlugDetector
@@ -75,7 +75,6 @@ class DroidEnv(RobotEnv):
             **robot_kwargs,
         )
         self._cameras_closed = False
-        self.camera_reader.set_trajectory_mode()
         
         self.bounds = bounds
         self.auto_reset_steps = auto_reset_steps
@@ -378,7 +377,6 @@ class PickBlocksEnv(DroidEnv):
         record_post_roll=1.0,
         eval_post_done_sleep_s=0.0,
         env_usage="train",
-        release_unused_cameras=True,
         center_drop_after_success=False,
         **kwargs,
     ):
@@ -396,11 +394,6 @@ class PickBlocksEnv(DroidEnv):
             normalize_zed_serial(kwargs.get("wrist_camera_id")),
         }:
             raise ValueError("record_camera must be a dedicated camera, separate from side/wrist cameras")
-        # Set before super().__init__, which may read cameras.
-        self._recorder = None
-        self._recording_pending = False
-        self._release_unused_cameras = bool(release_unused_cameras)
-        self._unused_cameras_released = False
         super().__init__(env_usage=env_usage, **kwargs)
         self._move_up_steps = int(move_up_steps)
         self._move_up_velocity = float(move_up_velocity)
@@ -410,13 +403,14 @@ class PickBlocksEnv(DroidEnv):
         self.success_height = float(success_height)
         self.success_gripper_range = tuple(float(v) for v in success_gripper_range)
         self.success_consecutive_steps = int(success_consecutive_steps)
-        self.camera_reader.set_trajectory_mode()
         self.pick_detector = None
         self._init_detector()
 
         # Optional HQ clip: record_camera is a bare ZED serial the policy never reads, so the
         # recorder opens that camera itself at record quality (the SDK locks each one to a
         # single process). Tasks that leave record_camera unset keep the base frame buffer.
+        self._recorder = None
+        self._recording_pending = False
         self.record_post_roll = float(record_post_roll)   # seconds of clip kept after the verdict
         # Eval only: seconds the arm holds where the episode ended before reset() homes it.
         self.post_done_sleep_s = float(eval_post_done_sleep_s) if str(env_usage) == "eval" else 0.0
@@ -424,7 +418,6 @@ class PickBlocksEnv(DroidEnv):
         if self.record_camera:
             if not self.video_dir:
                 raise ValueError("record_camera is set but video_dir is empty; recordings are required")
-            release_zed_from_reader(self.camera_reader, self.record_camera)
             self._recorder = ZedRecorder(self.video_dir, serial=self.record_camera,
                                          resolution=record_resolution, fps=record_fps)
 
@@ -499,18 +492,6 @@ class PickBlocksEnv(DroidEnv):
         if hold > 0 and not self._held_after_done:
             time.sleep(hold)
         self._held_after_done = True
-
-    def read_cameras(self):
-        # Release the ZEDs this task never reads (the SDK locks each one to this process).
-        # Only needed when the recorder owns one of them; otherwise every camera stays open.
-        if (self._recorder is not None and self._release_unused_cameras
-                and not self._unused_cameras_released):
-            self._unused_cameras_released = True
-            release_unused_zeds(
-                self.camera_reader,
-                [self.side_camera_id, self.wrist_camera_id, self.record_camera],
-            )
-        return super().read_cameras()
 
     def detect(self, raw_obs):
         robot_state = raw_obs["robot_state"]

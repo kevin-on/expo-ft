@@ -57,6 +57,7 @@ def test_recording_starts_with_opening_step_and_keeps_executed_vertical_action(c
     result = collect.collect_trajectory(env, controller, tmp_path, keep_vertical=True)
     assert result["success"]
     env.reset.assert_called_once_with()
+    assert not env.camera_reader.mock_calls
     assert env.step.call_count == recorder.submit.call_count == 2
     target = collect.vertical_orientation([2.8, .3, .7])
     expected = collect.vertical_velocity_action(controller.forward.return_value[0], [2.8, .3, .7], target)
@@ -354,7 +355,6 @@ def test_main_applies_profile_devices_and_preserves_camera_options(collect, monk
     assert "launch_controller" not in kwargs
     assert kwargs["read_all_camera_eyes"] is stereo
     assert kwargs["video_dir"] == str(tmp_path / "recordings")
-    assert kwargs["release_unused_cameras"] is False
     assert "camera_buffer" not in kwargs
     assert kwargs["action_space"] == "cartesian_velocity"
     assert kwargs["gripper_action_space"] == "velocity"

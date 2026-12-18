@@ -40,38 +40,6 @@ def normalize_zed_serial(serial):
     return s
 
 
-def release_zed_from_reader(camera_reader, serial):
-    """Close `serial` in the DROID MultiCameraWrapper so another opener can take it
-    (the SDK allows one opener per serial)."""
-    if camera_reader is None:
-        return False
-    serial = normalize_zed_serial(serial)
-    cameras = getattr(camera_reader, "camera_dict", {})
-    if serial not in cameras:
-        return False
-    stop_bg = getattr(camera_reader, "stop_background_reading", None)
-    if stop_bg is not None:
-        stop_bg()
-    cam = cameras.pop(serial)
-    cam.disable_camera()
-    time.sleep(0.5)  # the SDK frees the USB device asynchronously
-    logger.info("ZedRecorder: released ZED %s from the policy camera reader", serial)
-    return True
-
-
-def release_unused_zeds(camera_reader, keep_ids):
-    """Close every ZED the reader holds that `keep_ids` does not name. The reader opens
-    every connected ZED, and the SDK locks each one to this process."""
-    keep = {normalize_zed_serial(cam_id) for cam_id in keep_ids if cam_id}
-    released = []
-    for serial in list(getattr(camera_reader, "camera_dict", {})):
-        if serial not in keep and release_zed_from_reader(camera_reader, serial):
-            released.append(serial)
-    if released:
-        logger.info("Released unused ZEDs %s (kept %s)", released, sorted(keep))
-    return released
-
-
 class ZedRecorder:
     """Per-episode MP4 recorder for a dedicated ZED, opened by this class alone.
 
