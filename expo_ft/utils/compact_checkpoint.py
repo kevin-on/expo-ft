@@ -60,11 +60,11 @@ def save(path, actor, trainable_filter, metadata, **networks):
     tensors = flatten_dict(dict(actor=unflatten_dict(trained), **networks), sep="/")
     _check_groups(metadata["kind"], tensors)
     record = dict(metadata, frozen_sha256=_base_hash(frozen))
-    # Publish only a complete file, without truncating a previous export on failure.
+    # Publish atomically, refusing a competing export to the same destination.
     with TemporaryDirectory(dir=path.parent) as tmp:
         output = Path(tmp) / path.name
         save_file(tensors, output, metadata={"expo_ft": json.dumps(record)})
-        output.replace(path)
+        path.hardlink_to(output)
 
 
 def _read_tensors(file, template, keys):

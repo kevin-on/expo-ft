@@ -20,7 +20,11 @@ def test_compact_expo_round_trip_and_base_identity(tmp_path):
         compact.save(path, actor, trainable, {"kind": "expo"}, **dict(networks, edit_actor={}))
     checkpoint = compact.CompactCheckpoint(path, "expo")
     assert checkpoint.metadata["step"] == 7
-    # A new publication must not change an in-progress restore.
+    with pytest.raises(FileExistsError):
+        compact.save(path, actor, trainable, {"kind": "expo", "step": 8}, **networks)
+    assert compact.CompactCheckpoint(path, "expo").metadata["step"] == 7
+    # An external file replacement must not change an in-progress restore.
+    path.unlink()
     compact.save(path, {"img": {"bias": np.zeros(1, np.float32)}}, trainable, {"kind": "sft"})
     base = {"llm": {"kernel": np.array([0.125], np.float32)}}
     restored = checkpoint.restore_actor(base, actor, trainable)

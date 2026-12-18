@@ -238,7 +238,7 @@ def test_expo_export_uses_rollout_actor_and_target_critic(sft_checkpoint, tmp_pa
 
     from eval_multi_robot import load_policy, parse_args
     from expo_ft.agents.alg.expo import EXPOPolicy
-    from scripts.export_compact_checkpoint import export_expo, export_sft
+    from scripts.export_compact_checkpoint import main as export
     from expo_ft.env.contract import checkpoint_task_settings
 
     config, _, root, initial = sft_checkpoint
@@ -247,7 +247,7 @@ def test_expo_export_uses_rollout_actor_and_target_critic(sft_checkpoint, tmp_pa
     run = tmp_path / "online"
     run.mkdir()
     if live_actor:
-        export_sft(root, tmp_path / "sft.safetensors")
+        export(["sft", "--checkpoint", str(root), "--output", str(tmp_path / "sft.safetensors")])
         config.initial_sft_checkpoint = str(tmp_path / "sft.safetensors")
     sft = build_pi05_config(config).sft_settings
     settings = dict(model=json.loads(config.to_json_best_effort()), task=checkpoint_task_settings(task),
@@ -265,10 +265,18 @@ def test_expo_export_uses_rollout_actor_and_target_critic(sft_checkpoint, tmp_pa
                                           batch_encoder_params=weight(1), edit_actor_params=weight(2),
                                           critic_params=weight(-3)))
     path = tmp_path / "expo.safetensors"
-    export_expo(run, 43, path)
+    command = ["expo", "--training_run", str(run), "--step", "43", "--output", str(path)]
+    if live_actor:
+        moved = tmp_path / "relocated.safetensors"
+        (tmp_path / "sft.safetensors").rename(moved)
+        command.extend(["--sft_checkpoint", str(moved)])
+    export(command)
+    with pytest.raises(SystemExit):
+        export(command)
     run.rename(tmp_path / "absent-run")
     root.rename(tmp_path / "absent-sft")
-    (tmp_path / "sft.safetensors").unlink(missing_ok=True)
+    if live_actor:
+        moved.unlink()
     args = parse_args(["--policy", "expo", "--weights", str(path), "--output_dir", str(tmp_path / "eval")])
     model, replan, pi05 = evaluation_config(args, task)
     assert replan == 3 and model.N == config.N and pi05.sft_settings == sft

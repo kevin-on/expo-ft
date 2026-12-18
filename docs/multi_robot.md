@@ -208,7 +208,7 @@ python train_multi_robot.py \
   --robot_dataset_path=/path/to/robot1_20/hdf5/expo_ft/robot1_dataset \
   --offline_ratio=0 --num_data=0 \
   --config=configs/model/multi_robot_pi_config.py \
-  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
+  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/19999 \
   --config_task=configs/task/pick.py \
   --robot_ids 0 1 --client_port=8102 \
   --num_updates=3 --warmup_episodes=10 \
@@ -216,8 +216,8 @@ python train_multi_robot.py \
   --replay_capacity=20000 --max_steps=20000 --checkpoint_interval=10000
 ```
 
-`initial_sft_checkpoint` is a full SFT step directory containing `params/`,
-`assets/config.json` (the SFT config recipe), and
+Set `initial_sft_checkpoint` to a [compact SFT file](#compact-checkpoints)
+or a full step directory with `params/`, `assets/config.json` and
 `assets/<asset_id>/norm_stats.json`. Actor and replay use the saved model,
 action horizon, freeze filter, image settings, preprocessing and normalization.
 The recipe must reproduce the saved settings with the installed OpenPI source.
@@ -227,7 +227,7 @@ require `action_space=cartesian_velocity` and `gripper_action_space=velocity`.
 See the companion OpenPI
 [EXPO SFT example](https://github.com/kevin-on/openpi/blob/multi-robot-v2/examples/droid/README_train.md#expo-multi-robot-sft)
 for normalization, training and optional camera omission. Bare weight
-directories and compact checkpoints are not supported by this config.
+directories lack the required config and normalization.
 
 Online Pi optimization is configured separately in `multi_robot_pi_config.py`:
 constant `pi05_learning_rate=2.5e-5`, AdamW with b1=0.9, b2=0.95, eps=1e-8,
@@ -278,7 +278,7 @@ repo root, run the following commands in separate terminals.
 python -m scripts.split.run_nodelink learner \
   --session_id=pick-two-001 --link_socket=/tmp/learner.sock \
   --run_name=pick-two --output_dir=/path/to/runs --robot_ids 0 1 \
-  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
+  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/19999 \
   --robot_dataset_path=/path/to/robot0_20/hdf5/expo_ft/robot0_dataset \
   --robot_dataset_path=/path/to/robot1_20/hdf5/expo_ft/robot1_dataset \
   --replay_capacity=20000 --max_steps=20000 --num_updates=3 --fsdp_devices=1
@@ -287,7 +287,7 @@ python -m scripts.split.run_nodelink learner \
 python -m scripts.split.run_nodelink rollout \
   --session_id=pick-two-001 --link_socket=/tmp/rollout.sock \
   --run_name=pick-two --output_dir=/path/to/rollout-logs --robot_ids 0 1 \
-  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
+  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/19999 \
   --client_port=8102 --rollout_dashboard
 ```
 
@@ -459,6 +459,40 @@ the last completed checkpoint and restart the WS clients, which exit after a
 connected session ends. Restart both sides intentionally; there is no automatic
 connection recovery. In-flight physical RPCs cannot be recalled.
 
+## Compact checkpoints
+
+Export on demand in the learner environment. Use a new output filename.
+For a 20,000-step OpenPI run, the final SFT directory is `19999`.
+
+```bash
+python scripts/export_compact_checkpoint.py sft \
+  --checkpoint /path/to/sft/checkpoints/19999 --output sft.safetensors
+python scripts/export_compact_checkpoint.py expo \
+  --training_run /path/to/runs/pick-two --step 10180 --output expo.safetensors
+```
+
+EXPO export reads the saved SFT recipe and normalization. If the original
+SFT moved, pass `--sft_checkpoint` with its new directory or compact SFT
+file. The exporter checks both against `settings.json`. The EXPO file includes
+the actor, batch encoder, edit actor, target critic and evaluation settings.
+
+Default LoRA exports omit frozen weights. On each machine, point
+`--base_params` to the matching local Pi0.5 `params/` directory. Its frozen
+weights are checked by hash. Full fine-tuning and SFT with EMA export the
+entire actor and need no base. EMA rounding can change frozen BF16 values.
+
+For a new synchronous run use these flags in the training command above.
+In split training pass them to both processes with their local paths.
+
+```bash
+--config.initial_sft_checkpoint=/path/to/sft.safetensors \
+--base_params=/models/pi05_base/params
+```
+
+Keep the original training run and its SFT input for resume. Compact files
+omit optimizer, replay and RNG state. A resumed split rollout worker still
+initializes from SFT before receiving the current policy.
+
 ## Evaluation
 
 Use an interactive GPU terminal (`ssh -tt`). Select `--robot_ids 0`, `1` or `0 1`.
@@ -469,7 +503,7 @@ is serialized. Each robot has its own RNG derived from the seed and robot ID.
 ```bash
 # SFT baseline: one base-policy sample, without EXPO critic/edit selection.
 python eval_multi_robot.py --policy sft \
-  --sft_checkpoint /path/to/sft/checkpoints/20000 \
+  --sft_checkpoint /path/to/sft/checkpoints/19999 \
   --config_task configs/task/pick.py --robot_ids 0 1 \
   --num_episodes 10 --replan_steps 8 --output_dir /path/to/evals/pick-sft
 
@@ -480,10 +514,20 @@ python eval_multi_robot.py --policy expo \
   --num_episodes 10 --output_dir /path/to/evals/pick-expo
 ```
 
-Use `--checkpoint_step 10180` to select an EXPO checkpoint by transition count.
-The training run's `settings.json` and referenced SFT recipe/normalization must
-remain accessible. The eval task must match the saved training task. Evaluation
-does not require demonstrations or replay, and performs no learning updates.
+With `--training_run`, use `--checkpoint_step 10180` to select an EXPO step
+by transition count. Keep the run's `settings.json` and referenced SFT input
+accessible. With compact weights, copy just the exported file to a machine
+with the matching base. Compact EXPO evaluation needs no SFT files or run.
+
+```bash
+python eval_multi_robot.py --policy sft --sft_checkpoint sft.safetensors \
+  --base_params /models/pi05_base/params --output_dir /path/to/evals/sft-compact
+python eval_multi_robot.py --policy expo --weights expo.safetensors \
+  --base_params /models/pi05_base/params --output_dir /path/to/evals/expo-compact
+```
+
+Both EXPO modes require the saved task settings and `replan_steps`.
+Evaluation needs no demonstrations or replay and performs no updates.
 
 On WS, run the profile clients above in separate terminals. For pick, this
 shortcut opens both in separate tmux panes. Use `0` or `1` for a single client.

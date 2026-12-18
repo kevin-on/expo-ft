@@ -286,7 +286,7 @@ python train_multi_robot.py \
   --robot_dataset_path=/path/to/robot1/model_hdf5 \
   --offline_ratio=0 --num_data=0 \
   --config=configs/model/multi_robot_pi_config.py \
-  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
+  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/19999 \
   --config_task=configs/task/pick.py \
   --replay_capacity=20000 --max_steps=20000
 ```
@@ -295,6 +295,8 @@ IDs must be unique; `--robot_ids 1 0` preserves the supplied order. Pass demo
 paths in that order. Ports, videos, metric keys and dashboard controls use the
 physical ID even for one robot. See [training and replay](docs/multi_robot.md#training)
 for scheduling, interactive controls and resume requirements.
+[Compact checkpoints](docs/multi_robot.md#compact-checkpoints) let you move
+SFT or EXPO policies between machines with a local Pi0.5 base.
 
 **Async EXPO-FT** remains single-arm and requires at least two GPUs (one sampler
 and at least one updater):
