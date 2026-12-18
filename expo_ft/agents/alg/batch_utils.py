@@ -2,14 +2,7 @@
 
 import jax.numpy as jnp
 
-# Cameras the critic encoder sees, channel-stacked in this (sorted) order. The
-# critic obs is a single tensor, so this set + order MUST be identical across
-# every site that builds it (prepare_critic_batch, extract_critic_fields, and
-# the buffer's convert_to_critic_format init example).
-#
-# Default is upstream's set (side + wrist); a task can opt into all three slots via
-# `config.critic_camera_keys`.
-CRITIC_CAMERA_KEYS = ("base_0_rgb", "left_wrist_0_rgb")
+from expo_ft.env.contract import CRITIC_CAMERA_KEYS
 
 
 def stack_critic_cameras(image_dict, camera_keys=CRITIC_CAMERA_KEYS):

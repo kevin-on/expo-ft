@@ -70,20 +70,18 @@ def test_ownership_checked_before_ws_or_gpu_setup(monkeypatch, tmp_path, record)
 
 def test_probe_requires_only_active_devices_including_hq(monkeypatch):
     robot = profile(1)
-    devices = [SimpleNamespace(serial_number=int(s), camera_state=1) for s in robot["camera_serials"]]
-    sdk = SimpleNamespace(Camera=SimpleNamespace(get_device_list=lambda: devices),
-                          CAMERA_STATE=SimpleNamespace(AVAILABLE=1))
-    monkeypatch.setitem(sys.modules, "pyzed", SimpleNamespace(sl=sdk))
-    monkeypatch.setitem(sys.modules, "pyzed.sl", sdk)
+    available = set(robot["camera_serials"])
+    monkeypatch.setitem(sys.modules, "droid.camera_utils.camera_readers.zed_camera", SimpleNamespace(
+        available_zed_serials=lambda: available))
     check_cameras(robot)
-    devices[0].camera_state = 0
+    available.remove("29838012")
     with pytest.raises(RuntimeError, match="29838012"):
         check_cameras(robot)
-    devices[0].camera_state = 1
+    available.add("29838012")
     robot["record_camera"] = "90000000"
     with pytest.raises(RuntimeError, match="90000000"):
         check_cameras(robot)
-    devices.append(SimpleNamespace(serial_number=90000000, camera_state=1))
+    available.add("90000000")
     check_cameras(robot)
 
 

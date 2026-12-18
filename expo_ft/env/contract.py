@@ -1,10 +1,12 @@
-"""Shared model inputs and the task settings checked before opening hardware."""
+"""Shared model inputs and task settings for rollouts and checkpoints."""
 import json
 from pathlib import Path
 
 import numpy as np
 
 IMAGE_KEYS = ('exterior_image_1_left', 'exterior_image_2_left', 'wrist_image_left')
+# The critic stacks image channels in this order unless the task overrides it.
+CRITIC_CAMERA_KEYS = ("base_0_rgb", "left_wrist_0_rgb")
 MODEL_KEYS = (*IMAGE_KEYS, 'cartesian_position', 'gripper_position')
 TASK_KEYS = ('auto_reset_steps', 'control_hz', 'action_space', 'gripper_action_space', 'language_instruction')
 ROBOT_DIR = Path(__file__).resolve().parents[2] / "configs/robots"
@@ -36,6 +38,12 @@ def reflect_cartesian_inplace(vector):
 
 def task_settings(task):
     return {key: task[key] for key in TASK_KEYS}
+
+
+def checkpoint_task_settings(task):
+    """Task settings saved by training and checked when restoring EXPO."""
+    return dict(task_settings(task), edit_action_xyzg=task.edit_action_xyzg,
+                critic_camera_keys=list(task.get("critic_camera_keys", CRITIC_CAMERA_KEYS)))
 
 
 def validate_action_space(task):

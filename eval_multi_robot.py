@@ -12,7 +12,9 @@ import threading
 from ml_collections import ConfigDict
 import numpy as np
 
-from expo_ft.env.contract import IMAGE_KEYS, environment_request, expected_camera_views, task_settings, validate_action_space
+from expo_ft.env.contract import (
+    IMAGE_KEYS, checkpoint_task_settings, environment_request, expected_camera_views, task_settings, validate_action_space,
+)
 from expo_ft.env.robot_eval import evaluate
 
 
@@ -68,9 +70,7 @@ def evaluation_config(args, task):
                           dict(freeze_pi05_encoder=config.freeze_pi05_encoder), settings)
     elif args.policy == "expo":
         saved = json.loads((args.training_run / "settings.json").read_text())
-        expected = dict(task_settings(task), edit_action_xyzg=task.edit_action_xyzg,
-                        critic_camera_keys=list(task.get("critic_camera_keys", ("base_0_rgb", "left_wrist_0_rgb"))))
-        if saved["task"] != expected:
+        if saved["task"] != checkpoint_task_settings(task):
             raise ValueError("Evaluation task must match the saved EXPO task settings")
         config = ConfigDict(saved["model"])
         replan_steps = saved["replan_steps"]

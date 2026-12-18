@@ -357,9 +357,11 @@ def save_training_settings(path, task, monkeypatch):
     return settings
 
 
-def test_expo_uses_saved_model_replan_and_task_contract(tmp_path, monkeypatch):
+@pytest.mark.parametrize("camera_keys", [None, ["left_wrist_0_rgb"], ["left_wrist_0_rgb", "base_0_rgb"]])
+def test_expo_uses_saved_model_replan_and_task_contract(tmp_path, monkeypatch, camera_keys):
     task = task_config()
-    task.critic_camera_keys = ["left_wrist_0_rgb"]
+    if camera_keys is not None:
+        task.critic_camera_keys = camera_keys
     saved = save_training_settings(tmp_path, task, monkeypatch)
     args = SimpleNamespace(policy="expo", training_run=tmp_path, replan_steps=None)
     config, replan_steps, pi05 = evaluator.evaluation_config(args, task)

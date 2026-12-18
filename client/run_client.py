@@ -12,7 +12,6 @@ import logging
 import os
 import socket
 import time
-from typing import Dict, Any, Optional
 
 import numpy as np
 import websockets
@@ -45,35 +44,22 @@ class Args:
     step_timing_threshold_ms: float = 30.0
 
 
-_env_storage: Dict[str, Any] = {}
-_task_config: Optional[Any] = None
-_env_create_counter: int = 0
-_step_timing_threshold_ms: float = 30.0
-
-# Training opens the device before robot setup.
-_spacemouse_policy: Optional[Any] = None
 _HUMAN_OVERRIDE_NORM_THRESHOLD = 1e-4
 
 
-def _spacemouse(task_config):
-    global _spacemouse_policy
-    if _spacemouse_policy is None:
-        from client.real_utils.spacemouse import spacemouse_policy
-        _spacemouse_policy = spacemouse_policy(task_config)
-    return _spacemouse_policy
-
-
-def _get_human_override_action(task_config: Optional[Any] = None) -> tuple:
+def _get_human_override_action(mouse) -> tuple:
     """Return (action_7d or None, is_human). Assumes 7D action space."""
-    action_7d, info = _spacemouse(task_config).forward(None, include_info=True)
+    action_7d, info = mouse.forward(None, include_info=True)
     is_active = np.linalg.norm(action_7d[:6]) > _HUMAN_OVERRIDE_NORM_THRESHOLD
     is_active = is_active or info.get("button_pressed", False) or info.get("gripper_changed", False)
     return (action_7d, True) if is_active else (None, False)
 
 
-async def _handle_environment_request(websocket, frame: ModelFrame):
+async def _handle_environment_request(websocket, frame: ModelFrame, task_config, step_timing_threshold_ms):
     """Serve environment operation requests over the dialed connection until it closes."""
-    global _env_create_counter
+    environments = {}
+    env_create_counter = 0
+    mouse = None
     logger = logging.getLogger(__name__)
     packer = msgpack_numpy.Packer()
 
@@ -93,7 +79,6 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
                 operation = request.get("operation")
                 
                 if operation == "create_env":
-                    task_config = _task_config
                     validate_task(task_config, request.get("expected_task_settings"))
                     expected_id = request["expected_robot_id"]
                     actual_id = task_config["robot_id"]
@@ -107,8 +92,8 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
                     env_usage = request["env_usage"]
                     if env_usage not in ("train", "eval"):
                         raise ValueError(f"Unsupported env_usage: {env_usage}")
-                    _env_create_counter += 1
-                    env_id = f"{env_name}_{env_usage}_{_env_create_counter}"
+                    env_create_counter += 1
+                    env_id = f"{env_name}_{env_usage}_{env_create_counter}"
                     
                     logger.info(f"Creating environment {env_id}...")
                     env_kwargs = dict(task_config)
@@ -121,11 +106,12 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
                     enable_mouse = (env_usage == "train" and task_config.env_type == "droid"
                                     and task_config.get("enable_spacemouse", True))
                     check_cameras(env_kwargs)
-                    if enable_mouse:
-                        _spacemouse(task_config)
+                    if enable_mouse and mouse is None:
+                        from client.real_utils.spacemouse import spacemouse_policy
+                        mouse = spacemouse_policy(task_config)
                     env = task_config.env(**env_kwargs)
                     env.enable_spacemouse = enable_mouse
-                    _env_storage[env_id] = env
+                    environments[env_id] = env
                     logger.info(f"Environment {env_id} created successfully")
                     
                     task_description = task_config.language_instruction
@@ -136,7 +122,7 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
                     
                 elif operation == "reset":
                     env_id = request["env_id"]
-                    env = _env_storage.get(env_id)
+                    env = environments.get(env_id)
                     
                     if env is None:
                         response = {"status": "error", "message": f"Environment {env_id} not found"}
@@ -152,7 +138,7 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
                     
                 elif operation in ("reset_only", "start_episode", "discard_episode"):
                     env_id = request["env_id"]
-                    env = _env_storage.get(env_id)
+                    env = environments.get(env_id)
                     if env is None:
                         response = {"status": "error", "message": f"Environment {env_id} not found"}
                     elif operation == "reset_only":
@@ -171,7 +157,7 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
                     step_rpc_start = time.perf_counter()
                     env_id = request["env_id"]
                     sent_action = np.array(request["action"])
-                    env = _env_storage.get(env_id)
+                    env = environments.get(env_id)
                     
                     if env is None:
                         response = {"status": "error", "message": f"Environment {env_id} not found"}
@@ -188,7 +174,7 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
                         is_human = False
                         t_human0 = time.perf_counter()
                         if env.enable_spacemouse:
-                            sm_action, is_human = _get_human_override_action(_task_config)
+                            sm_action, is_human = _get_human_override_action(mouse)
                             if is_human and sm_action is not None:
                                 real_action[:6] = sm_action[:6]
                                 real_action[6] = sm_action[6]
@@ -217,7 +203,7 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
                     await websocket.send(packer.pack(response))
                     step_rpc_ms = (time.perf_counter() - step_rpc_start) * 1000.0
                     send_ms = (time.perf_counter() - t_send0) * 1000.0
-                    if operation == "step" and step_rpc_ms >= _step_timing_threshold_ms:
+                    if step_rpc_ms >= step_timing_threshold_ms:
                         logger.warning(
                             "[timing][server step] env_id=%s total=%.1fms human=%.1f env_step=%.1f send=%.1f "
                             "action_type=%s invalid=%s",
@@ -232,7 +218,7 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
 
                 elif operation == "get_observation":
                     env_id = request["env_id"]
-                    env = _env_storage.get(env_id)
+                    env = environments.get(env_id)
 
                     if env is None:
                         response = {"status": "error", "message": f"Environment {env_id} not found"}
@@ -254,7 +240,7 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
 
                 elif operation == "get_info_for_step":
                     env_id = request["env_id"]
-                    env = _env_storage.get(env_id)
+                    env = environments.get(env_id)
                     
                     if env is None:
                         response = {"status": "error", "message": f"Environment {env_id} not found"}
@@ -271,7 +257,7 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
 
                 elif operation == "render":
                     env_id = request["env_id"]
-                    env = _env_storage.get(env_id)
+                    env = environments.get(env_id)
 
                     if env is None:
                         response = {"status": "error", "message": f"Environment {env_id} not found"}
@@ -304,6 +290,12 @@ async def _handle_environment_request(websocket, frame: ModelFrame):
         logger.debug(f"Connection closed: {websocket.remote_address}")
     except Exception as e:
         logger.error(f"Unexpected error in request handler: {e}", exc_info=True)
+    finally:
+        for env in environments.values():
+            try:
+                env.close()
+            except Exception as e:
+                logger.warning("Could not close robot environment: %s", e)
 
 
 async def _run_client(
@@ -314,15 +306,13 @@ async def _run_client(
     robot_config: str,
 ):
     """Retry initial connection, then exit when the established session ends."""
-    global _step_timing_threshold_ms, _task_config
     logger = logging.getLogger(__name__)
-    _task_config = load_task_config(config_task_path, robot_config)
-    frame = ModelFrame(_task_config.get("model_frame"))
-    if frame.mirror_robot_coordinates and _task_config.action_space != "cartesian_velocity":
+    task_config = load_task_config(config_task_path, robot_config)
+    frame = ModelFrame(task_config.get("model_frame"))
+    if frame.mirror_robot_coordinates and task_config.action_space != "cartesian_velocity":
         raise ValueError("Mirrored robots require cartesian_velocity actions")
     logger.info("Workstation config: robot_profile=%s task=%s settings=%s",
-                robot_config, config_task_path, _task_config.to_dict())
-    _step_timing_threshold_ms = step_timing_threshold_ms
+                robot_config, config_task_path, task_config.to_dict())
     uri = f"ws://{host}:{port}"
     connected = False
     while True:
@@ -338,16 +328,7 @@ async def _run_client(
             ) as websocket:
                 connected = True
                 logger.info("Connected to %s; serving operations.", uri)
-                try:
-                    await _handle_environment_request(websocket, frame)
-                finally:
-                    environments = list(_env_storage.values())
-                    _env_storage.clear()
-                    for env in environments:
-                        try:
-                            env.close()
-                        except Exception as e:
-                            logger.warning("Could not close robot environment: %s", e)
+                await _handle_environment_request(websocket, frame, task_config, step_timing_threshold_ms)
             return
         except (OSError, websockets.exceptions.WebSocketException) as e:
             if connected:

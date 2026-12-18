@@ -60,15 +60,9 @@ def apply_robot_config(task, robot_config_path):
 
 def check_cameras(profile):
     """Use the same discovery lock as DROID when multiple clients start together."""
-    import fcntl
-    import tempfile
-    import pyzed.sl as sl
+    from droid.camera_utils.camera_readers.zed_camera import available_zed_serials
 
-    lock = Path(tempfile.gettempdir()) / f"droid-zed-init-{os.getuid()}.lock"
-    with lock.open("a") as file:
-        fcntl.flock(file, fcntl.LOCK_EX)
-        available = {str(camera.serial_number) for camera in sl.Camera.get_device_list()
-                     if camera.camera_state == sl.CAMERA_STATE.AVAILABLE}
+    available = available_zed_serials()
     missing = camera_serials(profile) - available
     if missing:
         raise RuntimeError(f"Robot {profile['robot_id']}: ZED cameras missing or busy: {sorted(missing)}")

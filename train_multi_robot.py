@@ -12,7 +12,7 @@ from absl import app, flags
 from ml_collections import config_flags
 import numpy as np
 
-from expo_ft.env.contract import environment_request, expected_camera_views, task_settings, validate_action_space
+from expo_ft.env.contract import checkpoint_task_settings, environment_request, expected_camera_views, validate_action_space
 from expo_ft.env.rollout import collect_round, wait_for_workers
 from expo_ft.env.training_dashboard import TrainingDashboard
 
@@ -238,11 +238,10 @@ def initialize_replay(args, paths, camera_keys, pi05, data_config):
     return buffers, offline
 
 
-def training_settings(args, run_dir, camera_keys, sft_settings):
+def training_settings(args, run_dir, sft_settings):
     validate_action_space(args.config_task)
     settings = dict(replay_layout="per_robot", model=json.loads(args.config.to_json_best_effort()),
-                    task=dict(task_settings(args.config_task), edit_action_xyzg=args.config_task.edit_action_xyzg,
-                              critic_camera_keys=list(camera_keys)))
+                    task=checkpoint_task_settings(args.config_task))
     settings.update({key: getattr(args, key) for key in (
         "robot_ids", "replan_steps", "num_updates", "warmup_episodes", "replay_capacity",
         "batch_size", "utd_ratio", "offline_ratio", "num_data", "seed", "dataset_path", "robot_dataset_path")})
@@ -278,7 +277,6 @@ def main(_):
     import jax
     import wandb
     from expo_ft.agents import initialize_checkpoint_dir
-    from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
     from expo_ft.agents.alg.expo_ft import load_agent, restore_checkpoint, save_checkpoint
     from expo_ft.agents.vla.pi05 import build_pi05
     from expo_ft.data.batch_processor import BatchProcessor
@@ -315,9 +313,9 @@ def main(_):
         raise ValueError("This entrypoint supports the DROID task format")
     paths = demo_paths(args)
     run_dir = Path(args.output_dir).resolve() / args.run_name
-    camera_keys = tuple(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
     pi05 = build_pi05_config(args.config)
-    settings = training_settings(args, run_dir, camera_keys, pi05.sft_settings)
+    settings = training_settings(args, run_dir, pi05.sft_settings)
+    camera_keys = tuple(settings["task"]["critic_camera_keys"])
     views = settings["camera_views"]
     records_dir = run_dir / "episodes"
     records_dir.mkdir(exist_ok=True)
