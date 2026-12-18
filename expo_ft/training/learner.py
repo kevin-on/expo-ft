@@ -1,5 +1,4 @@
 """Replay, optimization and persistence for round-based EXPO training."""
-from contextlib import contextmanager
 import json
 import logging
 from pathlib import Path
@@ -186,8 +185,8 @@ def training_settings(args, run_dir, sft_settings):
     return settings
 
 
-@contextmanager
-def open_learner(args, on_episode=None):
+def open_learner(args, stack, on_episode=None):
+    """Register checkpoint cleanup without retaining initial weights for the lifetime of the run."""
     import jax
     import wandb
     from expo_ft.agents import initialize_checkpoint_dir
@@ -223,42 +222,40 @@ def open_learner(args, on_episode=None):
     records_dir.mkdir(exist_ok=True)
     checkpoint_dir = run_dir / "checkpoints"
     manager, resuming = initialize_checkpoint_dir(checkpoint_dir, keep_period=None, overwrite=False, resume=args.resume)
-    try:
-        if args.resume and not resuming:
-            raise ValueError("No completed checkpoint to resume")
-        mesh = sharding.make_mesh(args.fsdp_devices)
-        data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
-        replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-        set_compilation_cache_dir("multi-robot-expo")
-        task_description = args.config_task.language_instruction
-        actor, actor_state, target_params, agent_kwargs, metadata = build_pi05(
-            pi05, args.seed, mesh, data_sharding, replicated_sharding, resuming, task_description)
-        if not 0 < args.replan_steps <= metadata["action_horizon"] < args.replay_capacity:
-            raise ValueError("Require replan_steps <= model action horizon < replay_capacity")
-        if args.replay_capacity <= args.config_task.auto_reset_steps:
-            raise ValueError("Replay must hold more than one complete robot episode")
-        buffers, offline = initialize_replay(args, paths, camera_keys, pi05, actor.data_config)
-        batches = BatchProcessor(buffers, offline, data_sharding, args.batch_size, args.utd_ratio,
-                                 args.offline_ratio, args.config.get("actor_success_only", False), round_based=True)
-        example_buffer = buffers[0] if offline is None else offline
-        example = {_critic_key_to_storage(key): example_buffer.dataset_dict[_critic_key_to_storage(key)][0][np.newaxis]
-                   for key in camera_keys}
-        example.update({key: example_buffer.dataset_dict[key][0][np.newaxis] for key in ("state", "actions")})
-        observation, robot_state, action = example_buffer.convert_to_critic_format(example)
-        actor.action_dim, actor.state_dim = action.squeeze().shape[-1], robot_state.squeeze().shape[-1]
-        agent_kwargs["critic_camera_keys"] = camera_keys
-        agent = load_agent(args.seed, observation.squeeze(), action.squeeze(), robot_state.squeeze(),
-                           actor, actor_state, target_params, agent_kwargs, metadata,
-                           mesh, data_sharding, replicated_sharding, resuming, args.replan_steps,
-                           task_description, args.config_task.edit_action_xyzg)
-        state = dict(round=0, steps=0, episodes=0, combine_rng=np.asarray(jax.random.PRNGKey(args.seed + 100)).tolist())
-        if resuming:
-            agent, state = restore_round(manager, agent, batches, records_dir, restore_checkpoint, on_episode)
-        init_wandb(checkpoint_dir, resuming, args.project_name, args.run_name)
-        wandb.config.update(settings, allow_val_change=resuming)
-        yield agent, batches, state, replicated_sharding, views, records_dir, manager
-    finally:
-        manager.close()
+    stack.callback(manager.close)
+    if args.resume and not resuming:
+        raise ValueError("No completed checkpoint to resume")
+    mesh = sharding.make_mesh(args.fsdp_devices)
+    data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
+    replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    set_compilation_cache_dir("multi-robot-expo")
+    task_description = args.config_task.language_instruction
+    actor, actor_state, target_params, agent_kwargs, metadata = build_pi05(
+        pi05, args.seed, mesh, data_sharding, replicated_sharding, resuming, task_description)
+    if not 0 < args.replan_steps <= metadata["action_horizon"] < args.replay_capacity:
+        raise ValueError("Require replan_steps <= model action horizon < replay_capacity")
+    if args.replay_capacity <= args.config_task.auto_reset_steps:
+        raise ValueError("Replay must hold more than one complete robot episode")
+    buffers, offline = initialize_replay(args, paths, camera_keys, pi05, actor.data_config)
+    batches = BatchProcessor(buffers, offline, data_sharding, args.batch_size, args.utd_ratio,
+                             args.offline_ratio, args.config.get("actor_success_only", False), round_based=True)
+    example_buffer = buffers[0] if offline is None else offline
+    example = {_critic_key_to_storage(key): example_buffer.dataset_dict[_critic_key_to_storage(key)][0][np.newaxis]
+               for key in camera_keys}
+    example.update({key: example_buffer.dataset_dict[key][0][np.newaxis] for key in ("state", "actions")})
+    observation, robot_state, action = example_buffer.convert_to_critic_format(example)
+    actor.action_dim, actor.state_dim = action.squeeze().shape[-1], robot_state.squeeze().shape[-1]
+    agent_kwargs["critic_camera_keys"] = camera_keys
+    agent = load_agent(args.seed, observation.squeeze(), action.squeeze(), robot_state.squeeze(),
+                       actor, actor_state, target_params, agent_kwargs, metadata,
+                       mesh, data_sharding, replicated_sharding, resuming, args.replan_steps,
+                       task_description, args.config_task.edit_action_xyzg)
+    state = dict(round=0, steps=0, episodes=0, combine_rng=np.asarray(jax.random.PRNGKey(args.seed + 100)).tolist())
+    if resuming:
+        agent, state = restore_round(manager, agent, batches, records_dir, restore_checkpoint, on_episode)
+    init_wandb(checkpoint_dir, resuming, args.project_name, args.run_name)
+    wandb.config.update(settings, allow_val_change=resuming)
+    return agent, batches, state, replicated_sharding, views, records_dir, manager
 
 
 def finish_round(args, manager, agent, batches, episodes, state, metrics, records_dir):

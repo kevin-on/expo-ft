@@ -276,8 +276,7 @@ def main(_):
     # (background thread) updates on device[1:]. Params published via atomic reference swap.
     use_expo_policy = model_cls == "EXPOLearner"
     if use_expo_policy:
-        initial_policy = EXPOPolicy.from_learner(agent)
-        _actor_agent = EXPOSampler(initial_policy, agent.rng)
+        _actor_agent = EXPOSampler(EXPOPolicy.from_learner(agent), agent.rng)
     else:
         _actor_agent = agent.cache_infer_params()
     _published = [None]
@@ -318,7 +317,7 @@ def main(_):
         combine_rng = jax.random.PRNGKey(FLAGS.seed + 100)
         learner_agent = agent
         if use_expo_policy:
-            policy = initial_policy
+            policy = _actor_agent.policy
         last_episode_time = time.time()
         update_time = deque(maxlen=10)
 

@@ -1,4 +1,6 @@
 """EXPO-FT on parallel robots: collect complete episodes, then update one learner."""
+from contextlib import ExitStack
+
 from absl import app, flags
 from ml_collections import config_flags
 
@@ -86,14 +88,14 @@ def main(_):
     def on_episode(slot, episode):
         dashboard.robots[slot].record_episode(episode)
 
-    with open_learner(args, on_episode if dashboard else None) as training:
-        agent, batches, state, replicated_sharding, views, records_dir, manager = training
+    with ExitStack() as stack:
+        agent, batches, state, replicated_sharding, views, records_dir, manager = open_learner(
+            args, stack, on_episode if dashboard else None)
         if dashboard and args.resume:
             restore_dashboard(dashboard, state, agent)
-        policy = EXPOPolicy.from_learner(agent)
         with open_collection(args, dashboard, views, state["round"]) as collection:
             for agent, episodes, state, metrics in training_rounds(
-                    args, agent, policy, batches, collection, state, replicated_sharding):
+                    args, agent, EXPOPolicy.from_learner(agent), batches, collection, state, replicated_sharding):
                 finish_round(args, manager, agent, batches, episodes, state, metrics, records_dir)
 
 
