@@ -28,7 +28,7 @@ from expo_ft.utils.log_utils import EpisodeState, TrainingStats
 from expo_ft.utils.loop_utils import AsyncChunkSampler, EpisodeSink
 from expo_ft.utils.timer import Timer
 from expo_ft.utils.train_utils import (
-    get_batch_info, init_logging, init_wandb, set_compilation_cache_dir,
+    build_pi05_config, get_batch_info, init_logging, init_wandb, set_compilation_cache_dir,
 )
 from expo_ft.agents.vla.pi05 import build_pi05
 
@@ -153,14 +153,16 @@ def main(_):
     # Same string run_client returns as task_description, without needing the env yet.
     task_description = FLAGS.config_task.language_instruction
 
+    pi05 = build_pi05_config(FLAGS.config)
     actor, actor_train_state, target_actor_params, agent_kwargs, vla_metadata = build_pi05(
-        FLAGS.config, FLAGS.seed, mesh, data_sharding, replicated_sharding,
+        pi05, FLAGS.seed, mesh, data_sharding, replicated_sharding,
         resuming, task_description,
     )
 
     critic_camera_keys = tuple(getattr(FLAGS.config_task, "critic_camera_keys", CRITIC_CAMERA_KEYS))
     rb_args = dict(
-        config=FLAGS.config,
+        pi05=pi05,
+        data_config=actor.data_config,
         example_action=example_action,
         capacity=FLAGS.max_steps,
         task_description=task_description,

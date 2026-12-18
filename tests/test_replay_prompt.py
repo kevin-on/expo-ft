@@ -16,11 +16,8 @@ class ReplayPromptTest(unittest.TestCase):
         data_config = DataConfig(repack_transforms=transforms.Group(inputs=[
             transforms.RepackTransform({"prompt": "prompt", "state": "state"}),
         ]))
-        config = SimpleNamespace(
-            data=SimpleNamespace(create=lambda *_: data_config), assets_dirs=None,
-            model=SimpleNamespace(action_dim=2, action_horizon=2, max_token_len=4),
-        )
-        buffer = PiReplayBuffer(np.zeros(2), 2, config, skip_norm_stats=True,
+        model = SimpleNamespace(action_dim=2, action_horizon=2, max_token_len=4)
+        buffer = PiReplayBuffer(np.zeros(2), 2, model, data_config, skip_norm_stats=True,
                                 resize_size=2, task_description="pick up the cube")
         state = np.array([0.25, -0.5], dtype=np.float32)
         for prompt, expected in ((None, "pick up the cube"), ("place the cube", "place the cube")):

@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import jax.numpy as jnp
 import numpy as np
@@ -17,6 +18,7 @@ from openpi.training import checkpoint_config, optimizer
 from configs.model import multi_robot_pi_config
 from configs.task import pick
 from eval_multi_robot import evaluation_config
+from expo_ft.env.contract import IMAGE_KEYS
 from expo_ft.utils.train_utils import build_pi05_config
 from train_multi_robot import training_settings
 
@@ -50,7 +52,8 @@ def sft_checkpoint(tmp_path):
 
 def test_sft_model_transforms_norm_and_exact_weights_survive_loading(sft_checkpoint):
     config, source, root, params = sft_checkpoint
-    kwargs, restored, resize, model_cls = build_pi05_config(config)
+    pi05 = build_pi05_config(config)
+    kwargs, restored, resize = pi05.agent_kwargs, pi05.train_config, pi05.resize_size
 
     assert restored.model == source.model
     assert (restored.model.action_horizon, restored.model.dtype,
@@ -61,7 +64,6 @@ def test_sft_model_transforms_norm_and_exact_weights_survive_loading(sft_checkpo
     data = restored.data.create_base_config(root / "unused", restored.model)
     np.testing.assert_array_equal(data.norm_stats["state"].mean, np.arange(7))
     assert data.use_quantile_norm
-    assert model_cls == "EXPOLearner"
     assert kwargs["actor_lr"] == config.actor_lr
     assert "initial_sft_checkpoint" not in kwargs and "model_cls" not in kwargs
     assert not any(key.startswith("pi05_") for key in kwargs)
@@ -74,12 +76,56 @@ def test_sft_model_transforms_norm_and_exact_weights_survive_loading(sft_checkpo
         assert loaded["dense"][name].dtype == expected.dtype
 
 
+def test_actor_and_replays_share_one_sft_restore(sft_checkpoint, monkeypatch):
+    from openpi.models import tokenizer
+    from expo_ft.agents.vla import pi05
+    from expo_ft.data.replay_buffer import create_replay_buffer
+
+    config, _, _, _ = sft_checkpoint
+    # Keep the actual OpenPI transforms, without downloading a tokenizer or compiling the model.
+    monkeypatch.setattr(tokenizer, "PaligemmaTokenizer", lambda n: SimpleNamespace(
+        tokenize=lambda prompt, state: (np.zeros(n, int), np.ones(n, bool))))
+    monkeypatch.setattr(pi05, "pi05_init_train_state", lambda *a, **kw: (
+        SimpleNamespace(params={}, ema_params=None), None))
+    with patch.object(checkpoint_config, "load", wraps=checkpoint_config.load) as restore, \
+            patch.object(normalize, "load", wraps=normalize.load) as load_norm:
+        resolved = build_pi05_config(config)
+        actor, _, _, _, metadata = pi05.build_pi05(resolved, 42, None, None, None, True, "pick")
+        buffers = [create_replay_buffer(resolved, actor.data_config, np.zeros(7), 8, "pick", 3, seed)
+                   for seed in (42, 43)]
+    restore.assert_called_once()
+    load_norm.assert_called_once()
+    assert metadata["freeze_encoder"] == resolved.agent_kwargs["freeze_pi05_encoder"]
+
+    obs = {key: np.full((4, 6, 3), 128, np.uint8) for key in IMAGE_KEYS}
+    obs.update(cartesian_position=np.arange(6) / 10, gripper_position=np.ones(1),
+               prompt=np.asarray("pick"), actions=np.full((5, 7), 0.5))
+    inputs = actor.input_model_transforms(actor.input_transforms(obs.copy()))
+    for buffer in buffers:
+        assert buffer._data_config is actor.data_config
+        row = buffer._preprocess_single_transition(dict(obs, rewards=0, masks=1, dones=False))
+        assert row["base_image"].shape == (96, 96, 3)
+        np.testing.assert_array_equal(row["base_image"], inputs["image"]["base_0_rgb"])
+        np.testing.assert_array_equal(row["state"], inputs["state"])
+        np.testing.assert_array_equal(row["actions"], inputs["actions"])
+
+
+def test_sft_eval_uses_saved_recipe_without_online_optimizer(sft_checkpoint):
+    _, source, root, _ = sft_checkpoint
+    args = SimpleNamespace(policy="sft", sft_checkpoint=root, replan_steps=3)
+    _, _, pi05 = evaluation_config(args, pick.get_config())
+    assert pi05.train_config.optimizer == source.optimizer
+    assert pi05.train_config.lr_schedule == source.lr_schedule
+    assert pi05.train_config.model == source.model
+    assert pi05.resize_size == source.data.model_image_resize
+
+
 def test_online_optimizer_overrides_sft_recipe(sft_checkpoint):
     config, source, _, _ = sft_checkpoint
     config.pi05_learning_rate = 7e-5
     config.pi05_adam_b1, config.pi05_adam_b2 = 0.85, 0.97
     config.pi05_adam_eps, config.pi05_weight_decay, config.pi05_clip_gradient_norm = 2e-8, 0.02, 2.0
-    _, restored, _, _ = build_pi05_config(config)
+    restored = build_pi05_config(config).train_config
 
     assert restored.optimizer == optimizer.AdamW(b1=0.85, b2=0.97, eps=2e-8,
                                                  weight_decay=0.02, clip_gradient_norm=2.0)
@@ -98,28 +144,35 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
                             robot_dataset_path=["r0", "r1"])
     evaluate = SimpleNamespace(policy="expo", training_run=run, replan_steps=None)
     cameras = ("base_0_rgb", "left_wrist_0_rgb")
-    settings = training_settings(train, run, cameras)
+
+    def settings_for(args):
+        return training_settings(args, run, cameras, build_pi05_config(args.config).sft_settings)
+
+    settings = settings_for(train)
     norm = root / "assets/robot/norm_stats.json"
     original = norm.read_bytes()
     assert settings["sft"] == dict(resolved=checkpoint_config.describe(source),
                                    norm_sha256=hashlib.sha256(original).hexdigest())
     train.resume = True
-    assert training_settings(train, run, cameras) == settings
-    assert evaluation_config(evaluate, task)[1] == 3
+    assert settings_for(train) == settings
+    with patch.object(checkpoint_config, "load", wraps=checkpoint_config.load) as restore:
+        _, steps, pi05 = evaluation_config(evaluate, task)
+    restore.assert_called_once()
+    assert steps == 3 and pi05.sft_settings == settings["sft"]
     for change in (dict(robot_dataset_path=["r1", "r0"]), dict(num_data=10), dict(replay_capacity=400)):
         with pytest.raises(ValueError, match="same model, task, replay"):
-            training_settings(SimpleNamespace(**(vars(train) | change)), run, cameras)
+            settings_for(SimpleNamespace(**(vars(train) | change)))
 
     def expect_rejection():
         with pytest.raises(ValueError, match="SFT config or normalization"):
-            training_settings(train, run, cameras)
+            settings_for(train)
         with pytest.raises(ValueError, match="SFT config or normalization"):
             evaluation_config(evaluate, task)
 
     path = run / "settings.json"
     path.write_text(json.dumps({k: v for k, v in settings.items() if k != "replay_layout"}))
     with pytest.raises(ValueError, match="same model, task, replay"):
-        training_settings(train, run, cameras)
+        settings_for(train)
     path.write_text(json.dumps({k: v for k, v in settings.items() if k != "sft"}))
     expect_rejection()
     path.write_text(json.dumps(settings))
@@ -140,7 +193,7 @@ def test_online_resume_and_eval_verify_original_sft_assets(sft_checkpoint, tmp_p
 def test_default_online_optimizer_matches_previous_expo_preset(sft_checkpoint):
     config, _, _, _ = sft_checkpoint
     previous = openpi_config.get_config("expo_pi05_droid_lora_finetune_sft_cartesian_state")
-    _, restored, _, _ = build_pi05_config(config)
+    restored = build_pi05_config(config).train_config
     assert restored.optimizer == previous.optimizer
     assert restored.lr_schedule == previous.lr_schedule
     assert restored.ema_decay == previous.ema_decay

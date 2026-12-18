@@ -136,8 +136,11 @@ def main(_):
         raise ValueError(f"Unsupported model class: {model_cls}")
 
     from expo_ft.agents.vla.pi05 import build_pi05
+    from expo_ft.utils.train_utils import build_pi05_config
+
+    pi05 = build_pi05_config(config)
     actor, actor_train_state, target_actor_params, agent_kwargs, vla_metadata = build_pi05(
-        config, FLAGS.seed, mesh, data_sharding, replicated_sharding,
+        pi05, FLAGS.seed, mesh, data_sharding, replicated_sharding,
         resume=(step != 0), default_prompt=task_description,
     )
 
@@ -147,7 +150,8 @@ def main(_):
     critic_camera_keys = tuple(getattr(config_task, "critic_camera_keys", CRITIC_CAMERA_KEYS))
 
     replay_buffer = create_replay_buffer(
-        config=config,
+        pi05=pi05,
+        data_config=actor.data_config,
         example_action=example_action,
         capacity=max_traj_len * 2,
         task_description=task_description,

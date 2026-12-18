@@ -97,7 +97,18 @@ def install_fake_connection(monkeypatch, constructor):
     monkeypatch.setitem(sys.modules, "expo_ft.env.env_client", module)
 
 
+def fake_pi05(monkeypatch):
+    sft = dict(resolved={"model": "test"}, norm_sha256="test")
+    monkeypatch.setitem(sys.modules, "expo_ft.utils.train_utils", SimpleNamespace(
+        load_sft_checkpoint=lambda _: (SimpleNamespace(data=SimpleNamespace(model_image_resize=4)), sft),
+        Pi05Config=lambda *args: SimpleNamespace(),
+        build_pi05_config=lambda config: SimpleNamespace(config=config, sft_settings=sft),
+    ))
+    return sft
+
+
 def setup_main(monkeypatch, task, constructor):
+    fake_pi05(monkeypatch)
     install_fake_connection(monkeypatch, constructor)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
@@ -336,8 +347,7 @@ def test_max_steps_stops_before_extra_command(monkeypatch, tmp_path):
 
 
 def save_training_settings(path, task, monkeypatch):
-    sft = dict(resolved={"model": "test"}, norm_sha256="test")
-    monkeypatch.setitem(sys.modules, "expo_ft.utils.train_utils", SimpleNamespace(sft_settings=lambda _: sft))
+    sft = fake_pi05(monkeypatch)
     model = dict(model_cls="EXPOLearner", initial_sft_checkpoint="/saved/sft/10000",
                  N=13, n_edit_samples=7, edit_scale=0.125)
     settings = dict(model=model, sft=sft, replan_steps=3,
@@ -352,7 +362,8 @@ def test_expo_uses_saved_model_replan_and_task_contract(tmp_path, monkeypatch):
     task.critic_camera_keys = ["left_wrist_0_rgb"]
     saved = save_training_settings(tmp_path, task, monkeypatch)
     args = SimpleNamespace(policy="expo", training_run=tmp_path, replan_steps=None)
-    config, replan_steps = evaluator.evaluation_config(args, task)
+    config, replan_steps, pi05 = evaluator.evaluation_config(args, task)
+    assert pi05.config is config
     assert config.to_dict() == saved["model"]
     assert replan_steps == 3
     args.replan_steps = 2
@@ -376,8 +387,8 @@ def test_expo_main_passes_saved_settings_to_loader_and_disables_video(monkeypatc
 
     setup_main(monkeypatch, task, connect)
 
-    def load(args, config, actual_task, replan_steps):
-        loaded.append((config.to_dict(), actual_task, replan_steps, args.checkpoint_step))
+    def load(args, pi05, actual_task, replan_steps):
+        loaded.append((pi05.config.to_dict(), actual_task, replan_steps, args.checkpoint_step))
         return sample, {"path": str(tmp_path / "checkpoints"), "step": 420}
 
     monkeypatch.setattr(evaluator, "load_policy", load)

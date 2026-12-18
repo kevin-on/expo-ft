@@ -366,16 +366,15 @@ def _jitted_pack_observation(transformed_inputs):
     return packed
 
 
-def build_pi05(config, seed, mesh, data_sharding, replicated_sharding,
+def build_pi05(pi05, seed, mesh, data_sharding, replicated_sharding,
                resume, default_prompt):
-    """Build Pi05 actor, train state, target params, and metadata from agent config.
+    """Build Pi05 actor, train state, target params, and metadata from resolved settings.
 
     Returns (actor, actor_train_state, target_actor_params, agent_kwargs, metadata)
     where metadata is a dict with action_horizon, resize_size, freeze_encoder
     ready to pass into EXPOLearner.create().
     """
-    from expo_ft.utils.train_utils import build_pi05_config
-    agent_kwargs, pi05_train_config, pi05_resize_size, _ = build_pi05_config(config)
+    agent_kwargs = pi05.agent_kwargs.copy()
     freeze_encoder = agent_kwargs.pop("freeze_pi05_encoder", False)
 
     rng = jax.random.PRNGKey(seed)
@@ -383,7 +382,7 @@ def build_pi05(config, seed, mesh, data_sharding, replicated_sharding,
     target_rng, rng = jax.random.split(rng)
 
     actor, actor_train_state, _ = Pi05Agent.initialize(
-        pi05_train_config,
+        pi05.train_config,
         mesh,
         init_rng,
         resume=resume,
@@ -399,8 +398,8 @@ def build_pi05(config, seed, mesh, data_sharding, replicated_sharding,
         target_actor_params = actor.init_target_params(target_rng, resume=resume)
 
     metadata = dict(
-        action_horizon=pi05_train_config.model.action_horizon,
-        resize_size=pi05_resize_size,
+        action_horizon=pi05.train_config.model.action_horizon,
+        resize_size=pi05.resize_size,
         freeze_encoder=freeze_encoder,
     )
     return actor, actor_train_state, target_actor_params, agent_kwargs, metadata

@@ -13,7 +13,6 @@ import tqdm
 
 from expo_ft.data.dataset import Dataset, DatasetDict
 from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
-import openpi.training.config as _config
 import openpi.transforms as _transforms
 
 
@@ -80,23 +79,21 @@ def _insert_recursively(
         raise TypeError()
 
 
-def create_replay_buffer(config, example_action, capacity, task_description, replan_steps, seed, delay=0,
+def create_replay_buffer(pi05, data_config, example_action, capacity, task_description, replan_steps, seed, delay=0,
                          critic_camera_keys=CRITIC_CAMERA_KEYS):
-    """Build pi05 config and create a seeded PiReplayBuffer."""
-    from expo_ft.utils.train_utils import build_pi05_config
-    _, pi05_train_config, pi05_resize_size, _ = build_pi05_config(config)
+    """Reuse the actor's resolved transforms and normalization for every buffer."""
     buf = PiReplayBuffer(
         example_action=example_action.squeeze(),
         capacity=capacity,
-        pi_train_config=pi05_train_config,
-        skip_norm_stats=False,
-        resize_size=pi05_resize_size,
+        model_config=pi05.train_config.model,
+        data_config=data_config,
+        resize_size=pi05.resize_size,
         task_description=task_description,
         replan_steps=replan_steps,
-        discount=config.discount,
+        discount=pi05.agent_kwargs["discount"],
         delay=delay,
         critic_camera_keys=critic_camera_keys,
-        valids_keep_terminal_windows=config.get("valids_keep_terminal_windows", False),
+        valids_keep_terminal_windows=pi05.agent_kwargs.get("valids_keep_terminal_windows", False),
     )
     buf.seed(seed)
     return buf
@@ -134,11 +131,10 @@ class PiReplayBuffer(Dataset):
     
     def __init__(
         self,
-        # example_observation,
         example_action,
-        # example_state, 
         capacity: int,
-        pi_train_config: _config.TrainConfig,
+        model_config,
+        data_config,
         skip_norm_stats: bool = False,
         resize_size: int = 224,
         task_description: str = None,
@@ -148,8 +144,6 @@ class PiReplayBuffer(Dataset):
         critic_camera_keys: Tuple[str, ...] = CRITIC_CAMERA_KEYS,
         valids_keep_terminal_windows: bool = False,
     ):
-        data_config = pi_train_config.data.create(pi_train_config.assets_dirs, pi_train_config.model)
-        model_config = pi_train_config.model
         padded_action_dim = model_config.action_dim
         action_horizon = model_config.action_horizon
         image_shape = wrist_image_shape = (resize_size, resize_size, 3)

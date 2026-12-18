@@ -156,7 +156,7 @@ def test_reject_position_tasks_before_creating_run(tmp_path, field, value):
     task = pick.get_config()
     task[field] = value
     with pytest.raises(ValueError, match="Cartesian velocity and gripper velocity"):
-        trainer.training_settings(arguments(config_task=task), tmp_path / "run", ())
+        trainer.training_settings(arguments(config_task=task), tmp_path / "run", (), None)
     assert not (tmp_path / "run").exists()
 
 
@@ -169,30 +169,30 @@ def test_resume_checks_only_participating_camera_views(tmp_path, monkeypatch, ro
     args = arguments(config=ConfigDict(), config_task=pick.get_config(), robot_ids=robot_ids,
                      replay_capacity=200, num_data=0, seed=42, dataset_path="demo", resume=False)
     run = tmp_path / "run"
-    settings = trainer.training_settings(args, run, ())
+    settings = trainer.training_settings(args, run, (), None)
     path = run / "settings.json"
     assert json.loads(path.read_text()) == settings
     assert settings["robot_ids"] == robot_ids
     assert "num_robot" not in settings
     args.resume = True
-    assert trainer.training_settings(args, run, ()) == settings
+    assert trainer.training_settings(args, run, (), None) == settings
     if 0 in robot_ids:
         (tmp_path / "robot-0.json").write_bytes((contract.ROBOT_DIR / "robot-0.json").read_bytes())
     robot = json.loads((contract.ROBOT_DIR / "robot-1.json").read_text())
     monkeypatch.setattr(contract, "ROBOT_DIR", tmp_path)
     profile = tmp_path / "robot-1.json"
     profile.write_text(json.dumps(robot))
-    assert trainer.training_settings(args, run, ()) == settings
+    assert trainer.training_settings(args, run, (), None) == settings
     for change in (dict(side_camera_id="29838012_right"),
                    dict(wrist_camera_id="123_right", wrist_camera_serial="123", camera_serials=["29838012", "123"])):
         profile.write_text(json.dumps(robot | change))
         with pytest.raises(ValueError, match="camera views"):
-            trainer.training_settings(args, run, ())
+            trainer.training_settings(args, run, (), None)
     profile.write_text(json.dumps(robot))
     del settings["camera_views"]
     path.write_text(json.dumps(settings))
     with pytest.raises(ValueError, match="camera"):
-        trainer.training_settings(args, run, ())
+        trainer.training_settings(args, run, (), None)
 
 
 @pytest.mark.parametrize("robot_ids,changed", [([0], [1]), ([1], [0]), ([0, 1], [1, 0]), ([1, 0], [0, 1])])
@@ -203,21 +203,21 @@ def test_resume_preserves_physical_ids_and_buffer_order(tmp_path, robot_ids, cha
     args = arguments(config=ConfigDict(), config_task=pick.get_config(), robot_ids=robot_ids,
                      replay_capacity=200, num_data=0, seed=42, dataset_path="demo", resume=False)
     run = tmp_path / "run"
-    settings = trainer.training_settings(args, run, ())
+    settings = trainer.training_settings(args, run, (), None)
     args.resume = True
     args.robot_ids = changed
     with pytest.raises(ValueError, match="ordered robot_ids"):
-        trainer.training_settings(args, run, ())
+        trainer.training_settings(args, run, (), None)
     args.robot_ids = robot_ids
-    assert trainer.training_settings(args, run, ()) == settings
+    assert trainer.training_settings(args, run, (), None) == settings
     if robot_ids != [1, 0]:
         legacy = dict(settings, num_robot=len(robot_ids))
         del legacy["robot_ids"]
         (run / "settings.json").write_text(json.dumps(legacy))
-        assert trainer.training_settings(args, run, ()) == settings
+        assert trainer.training_settings(args, run, (), None) == settings
         args.robot_ids = changed
         with pytest.raises(ValueError, match="ordered robot_ids"):
-            trainer.training_settings(args, run, ())
+            trainer.training_settings(args, run, (), None)
 
 
 @pytest.mark.parametrize("robot_ids,dataset,paths,ratio,expected", [
@@ -242,7 +242,10 @@ def test_demo_routing_and_per_path_limit(monkeypatch, robot_ids, dataset, paths,
 
     created = []
 
-    def create(seed, capacity, **kwargs):
+    resolved, data = object(), object()
+
+    def create(seed, capacity, pi05, data_config, **kwargs):
+        assert pi05 is resolved and data_config is data
         assert capacity == 100
         rows = []
         created.append((seed, rows))
@@ -251,7 +254,7 @@ def test_demo_routing_and_per_path_limit(monkeypatch, robot_ids, dataset, paths,
 
     monkeypatch.setitem(sys.modules, "expo_ft.data.replay_buffer", SimpleNamespace(create_replay_buffer=create))
     monkeypatch.setitem(sys.modules, "expo_ft.env.droid_utils", SimpleNamespace(process_droid_dataset=load))
-    trainer.initialize_replay(args, trainer.demo_paths(args), ())
+    trainer.initialize_replay(args, trainer.demo_paths(args), (), resolved, data)
     assert created == list(zip([42 + i for i in range(len(robot_ids))] + ([42] if ratio else []), expected))
 
 
@@ -1027,7 +1030,8 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
     module("expo_ft.agents.alg.batch_utils", CRITIC_CAMERA_KEYS=())
     module("expo_ft.agents.alg.expo_ft", load_agent=lambda *a: FaultAgent(events),
            restore_checkpoint=None, save_checkpoint=None)
-    module("expo_ft.agents.vla.pi05", build_pi05=lambda *a: (SimpleNamespace(), None, None, {}, {"action_horizon": 2}))
+    module("expo_ft.agents.vla.pi05", build_pi05=lambda *a: (
+        SimpleNamespace(data_config=None), None, None, {}, {"action_horizon": 2}))
     module("expo_ft.data.batch_processor", BatchProcessor=lambda *a: batches)
     module("expo_ft.data.replay_buffer", create_replay_buffer=make_buffer, _critic_key_to_storage=lambda key: key)
     module("expo_ft.env.droid_utils", process_droid_dataset=lambda *a, **k: [dict(actions=np.zeros(2))])
@@ -1044,6 +1048,7 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
 
     module("expo_ft.env.env_client", EnvClientWrapper=connect)
     module("expo_ft.utils.train_utils", init_logging=lambda: None, init_wandb=lambda *a: None,
+           build_pi05_config=lambda _: SimpleNamespace(sft_settings=None),
            set_compilation_cache_dir=lambda *a: None)
     module("openpi")
     module("openpi.training")

@@ -71,13 +71,10 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
                     tokenized_prompt_mask=np.array([True, data["state"][1] % 2 == 0]))
 
     def make_buffer(replan_steps=2, delay=0, seed=7):
-        config = SimpleNamespace(
-            data=SimpleNamespace(create=lambda *_: None), assets_dirs=None,
-            model=SimpleNamespace(action_dim=2, action_horizon=4, max_token_len=2),
-        )
+        model = SimpleNamespace(action_dim=2, action_horizon=4, max_token_len=2)
         with patch.object(PiReplayBuffer, "_build_transform_pipeline",
                           return_value=(input_transform, lambda value: value)):
-            buffer = PiReplayBuffer(np.zeros(2), 32, config, resize_size=2,
+            buffer = PiReplayBuffer(np.zeros(2), 32, model, None, resize_size=2,
                                     replan_steps=replan_steps, delay=delay, discount=0.5)
         buffer.seed(seed)
         return buffer

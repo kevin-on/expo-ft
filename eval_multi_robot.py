@@ -54,6 +54,7 @@ def parse_args(argv=None):
 
 def evaluation_config(args, task):
     from configs.model import multi_robot_pi_config
+    from expo_ft.utils.train_utils import Pi05Config, build_pi05_config, load_sft_checkpoint
 
     if task.env_type != "droid" or min(task.control_hz, task.auto_reset_steps) <= 0:
         raise ValueError("Evaluation requires a DROID task with positive control_hz and auto_reset_steps")
@@ -62,6 +63,9 @@ def evaluation_config(args, task):
         config = multi_robot_pi_config.get_config()
         config.initial_sft_checkpoint = str(args.sft_checkpoint.expanduser().resolve())
         replan_steps = 8 if args.replan_steps is None else args.replan_steps
+        sft, settings = load_sft_checkpoint(config.initial_sft_checkpoint)
+        pi05 = Pi05Config(sft, sft.data.model_image_resize,
+                          dict(freeze_pi05_encoder=config.freeze_pi05_encoder), settings)
     elif args.policy == "expo":
         saved = json.loads((args.training_run / "settings.json").read_text())
         expected = dict(task_settings(task), edit_action_xyzg=task.edit_action_xyzg,
@@ -72,23 +76,22 @@ def evaluation_config(args, task):
         replan_steps = saved["replan_steps"]
         if args.replan_steps is not None and args.replan_steps != replan_steps:
             raise ValueError("EXPO evaluation must use the saved replan_steps")
-        if "initial_sft_checkpoint" in config:
-            from expo_ft.utils.train_utils import sft_settings
-
-            if saved.get("sft") != sft_settings(config.initial_sft_checkpoint):
-                raise ValueError("Missing or mismatched SFT config or normalization in settings.json")
+        if config.model_cls != "EXPOLearner":
+            raise ValueError("Expected EXPO configuration")
+        pi05 = build_pi05_config(config)
+        if pi05.sft_settings is not None and saved.get("sft") != pi05.sft_settings:
+            raise ValueError("Missing or mismatched SFT config or normalization in settings.json")
     else:
         raise ValueError(f"Unsupported policy: {args.policy}")
-    if config.model_cls != "EXPOLearner" or replan_steps <= 0:
-        raise ValueError("Expected EXPO configuration and positive replan_steps")
-    return config, replan_steps
+    if replan_steps <= 0:
+        raise ValueError("Expected positive replan_steps")
+    return config, replan_steps, pi05
 
 
-def load_policy(args, config, task, replan_steps):
+def load_policy(args, pi05, task, replan_steps):
     """Return a sampler and checkpoint identity; no dataset or replay is needed."""
     import jax
     from expo_ft.agents.vla.pi05 import Pi05Agent, build_pi05
-    from expo_ft.utils.train_utils import build_pi05_config
     from openpi.training import sharding
 
     if jax.process_count() != 1:
@@ -96,7 +99,7 @@ def load_policy(args, config, task, replan_steps):
     mesh = sharding.make_mesh(args.fsdp_devices)
     data_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(sharding.DATA_AXIS))
     replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    kwargs, sft_config, resize, _ = build_pi05_config(config)
+    sft_config, resize = pi05.train_config, pi05.resize_size
     if replan_steps > sft_config.model.action_horizon:
         raise ValueError("replan_steps exceeds the SFT action horizon")
     action_dim = sft_config.data.output_action_dim
@@ -110,7 +113,7 @@ def load_policy(args, config, task, replan_steps):
             sft_config, mesh, jax.random.PRNGKey(args.seed), resume=False,
             data_sharding=data_sharding, replicated_sharding=replicated,
             default_prompt=task.language_instruction,
-            freeze_pi05_encoder=kwargs.get("freeze_pi05_encoder", False),
+            freeze_pi05_encoder=pi05.agent_kwargs.get("freeze_pi05_encoder", False),
         )
         actor.action_dim = action_dim
         state = jax.device_put(dataclasses.replace(state, opt_state=()), actor.infer_sharding)
@@ -139,7 +142,7 @@ def load_policy(args, config, task, replan_steps):
             if step not in steps:
                 raise ValueError(f"Checkpoint step {step} is not available")
             actor, state, target, kwargs, metadata = build_pi05(
-                config, args.seed, mesh, data_sharding, replicated, True, task.language_instruction)
+                pi05, args.seed, mesh, data_sharding, replicated, True, task.language_instruction)
             # Match training's padded state and critic image shapes using the saved transforms.
             inputs = actor.process_raw_inputs(dummy.copy(), action_dim, resize)
             cameras = tuple(task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
@@ -195,14 +198,14 @@ def main(argv=None):
     curses.set_escdelay(25)
     task = runpy.run_path(args.config_task)["get_config"]()
     views = expected_camera_views(args.robot_ids)
-    config, replan_steps = evaluation_config(args, task)
+    config, replan_steps, pi05 = evaluation_config(args, task)
     args.output_dir = args.output_dir.expanduser().resolve()
     args.output_dir.mkdir(parents=True, exist_ok=False)
     logging.basicConfig(filename=args.output_dir / "eval.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     video_root = args.client_video_dir or args.output_dir / "videos"
     print("Loading checkpoint and warming up inference...", flush=True)
-    sample, checkpoint = load_policy(args, config, task, replan_steps)
+    sample, checkpoint = load_policy(args, pi05, task, replan_steps)
     settings = dict(policy=args.policy, checkpoint=checkpoint, seed=args.seed,
                     replan_steps=replan_steps, num_episodes=args.num_episodes,
                     client_video_dir=str(video_root) if args.save_video else None,

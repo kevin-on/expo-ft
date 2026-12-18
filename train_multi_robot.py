@@ -210,7 +210,7 @@ def demo_paths(args):
     return [args.dataset_path]
 
 
-def initialize_replay(args, paths, camera_keys):
+def initialize_replay(args, paths, camera_keys, pi05, data_config):
     """Seed model-frame demos once, before collecting or restoring online rounds."""
     from expo_ft.data.replay_buffer import create_replay_buffer
     from expo_ft.env.droid_utils import process_droid_dataset
@@ -221,10 +221,9 @@ def initialize_replay(args, paths, camera_keys):
         if not dataset:
             raise ValueError(f"No demonstrations found in {path}")
         datasets.append(dataset)
-    example_action = datasets[0][0]["actions"][np.newaxis]
-    rb_args = dict(config=args.config, example_action=example_action, capacity=args.replay_capacity,
-                   task_description=args.config_task.language_instruction, replan_steps=args.replan_steps,
-                   delay=0, critic_camera_keys=camera_keys)
+    rb_args = dict(pi05=pi05, data_config=data_config, example_action=datasets[0][0]["actions"],
+                   capacity=args.replay_capacity, task_description=args.config_task.language_instruction,
+                   replan_steps=args.replan_steps, critic_camera_keys=camera_keys)
     buffers = [create_replay_buffer(seed=args.seed + slot, **rb_args) for slot in range(len(args.robot_ids))]
     offline = None
     if args.offline_ratio > 0:
@@ -239,7 +238,7 @@ def initialize_replay(args, paths, camera_keys):
     return buffers, offline
 
 
-def training_settings(args, run_dir, camera_keys):
+def training_settings(args, run_dir, camera_keys, sft_settings):
     validate_action_space(args.config_task)
     settings = dict(replay_layout="per_robot", model=json.loads(args.config.to_json_best_effort()),
                     task=dict(task_settings(args.config_task), edit_action_xyzg=args.config_task.edit_action_xyzg,
@@ -247,10 +246,8 @@ def training_settings(args, run_dir, camera_keys):
     settings.update({key: getattr(args, key) for key in (
         "robot_ids", "replan_steps", "num_updates", "warmup_episodes", "replay_capacity",
         "batch_size", "utd_ratio", "offline_ratio", "num_data", "seed", "dataset_path", "robot_dataset_path")})
-    if "initial_sft_checkpoint" in args.config:
-        from expo_ft.utils.train_utils import sft_settings
-
-        settings["sft"] = sft_settings(args.config.initial_sft_checkpoint)
+    if sft_settings is not None:
+        settings["sft"] = sft_settings
     path = run_dir / "settings.json"
     settings["camera_views"] = expected_camera_views(args.robot_ids)
     if args.resume:
@@ -287,7 +284,7 @@ def main(_):
     from expo_ft.data.batch_processor import BatchProcessor
     from expo_ft.data.replay_buffer import _critic_key_to_storage
     from expo_ft.env.env_client import EnvClientWrapper
-    from expo_ft.utils.train_utils import init_logging, init_wandb, set_compilation_cache_dir
+    from expo_ft.utils.train_utils import build_pi05_config, init_logging, init_wandb, set_compilation_cache_dir
     import openpi.training.sharding as sharding
 
     init_logging()
@@ -319,7 +316,8 @@ def main(_):
     paths = demo_paths(args)
     run_dir = Path(args.output_dir).resolve() / args.run_name
     camera_keys = tuple(args.config_task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
-    settings = training_settings(args, run_dir, camera_keys)
+    pi05 = build_pi05_config(args.config)
+    settings = training_settings(args, run_dir, camera_keys, pi05.sft_settings)
     views = settings["camera_views"]
     records_dir = run_dir / "episodes"
     records_dir.mkdir(exist_ok=True)
@@ -336,12 +334,12 @@ def main(_):
         set_compilation_cache_dir("multi-robot-expo")
         task_description = args.config_task.language_instruction
         actor, actor_state, target_params, agent_kwargs, metadata = build_pi05(
-            args.config, args.seed, mesh, data_sharding, replicated_sharding, resuming, task_description)
+            pi05, args.seed, mesh, data_sharding, replicated_sharding, resuming, task_description)
         if not 0 < args.replan_steps <= metadata["action_horizon"] < args.replay_capacity:
             raise ValueError("Require replan_steps <= model action horizon < replay_capacity")
         if args.replay_capacity <= args.config_task.auto_reset_steps:
             raise ValueError("Replay must hold more than one complete robot episode")
-        buffers, offline = initialize_replay(args, paths, camera_keys)
+        buffers, offline = initialize_replay(args, paths, camera_keys, pi05, actor.data_config)
         batches = BatchProcessor(buffers, offline, data_sharding, args.batch_size, args.utd_ratio,
                                  args.offline_ratio, args.config.get("actor_success_only", False), False)
         example_buffer = buffers[0] if offline is None else offline

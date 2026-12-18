@@ -147,7 +147,8 @@ def get_batch_info(batch: Dict[str, Any]) -> Dict[str, float]:
     }
 
 
-def _load_sft_checkpoint(checkpoint):
+def load_sft_checkpoint(checkpoint):
+    """Return the checkpoint-backed model config and the original recipe for settings.json."""
     from openpi.training import checkpoint_config
 
     if not checkpoint:
@@ -160,35 +161,38 @@ def _load_sft_checkpoint(checkpoint):
     norm_path = root / "assets" / (data.assets.asset_id or data.repo_id) / "norm_stats.json"
     if not (root / "params").is_dir() or not norm_path.is_file():
         raise ValueError("SFT checkpoint must contain params/ and its declared normalization asset")
-    return root, config, norm_path
+    settings = dict(resolved=checkpoint_config.describe(config),
+                    norm_sha256=hashlib.sha256(norm_path.read_bytes()).hexdigest())
+    # The step's params already contain the weights selected for inference.
+    config = dataclasses.replace(
+        checkpoint_config.with_assets(config, root),
+        weight_loader=FlexibleCheckpointWeightLoader(str(root / "params")),
+        ema_decay=None,
+    )
+    return config, settings
 
 
-def sft_settings(checkpoint):
-    """Record the verified SFT recipe before applying online overrides."""
-    from openpi.training import checkpoint_config
-
-    _, config, norm_path = _load_sft_checkpoint(checkpoint)
-    return dict(resolved=checkpoint_config.describe(config),
-                norm_sha256=hashlib.sha256(norm_path.read_bytes()).hexdigest())
+@dataclasses.dataclass(frozen=True)
+class Pi05Config:
+    train_config: openpi_config.TrainConfig
+    resize_size: int
+    agent_kwargs: dict
+    sft_settings: dict | None = None
 
 
 def build_pi05_config(config):
-    """Extract pi05 settings from agent config and build the openpi train config.
-
-    Returns (agent_kwargs, pi05_train_config, pi05_resize_size, model_cls).
-    ``agent_kwargs`` is a plain dict with pi05-specific keys removed.
-    """
+    """Resolve the Pi05 train state settings once for training or EXPO restore."""
     agent_kwargs = dict(config)
+    agent_kwargs.pop("model_cls")
     if "initial_sft_checkpoint" in agent_kwargs:
-        from openpi.training import checkpoint_config, optimizer
+        from openpi.training import optimizer
 
-        root, sft_config, _ = _load_sft_checkpoint(agent_kwargs.pop("initial_sft_checkpoint"))
+        sft_config, settings = load_sft_checkpoint(agent_kwargs.pop("initial_sft_checkpoint"))
 
         # SFT owns the model and transforms; EXPO owns the online optimizer.
         learning_rate = agent_kwargs.pop("pi05_learning_rate")
         pi05_train_config = dataclasses.replace(
-            checkpoint_config.with_assets(sft_config, root),
-            weight_loader=FlexibleCheckpointWeightLoader(str(root / "params")),
+            sft_config,
             lr_schedule=optimizer.CosineDecaySchedule(
                 warmup_steps=0, peak_lr=learning_rate, decay_steps=100_000, decay_lr=learning_rate,
             ),
@@ -197,17 +201,14 @@ def build_pi05_config(config):
                 eps=agent_kwargs.pop("pi05_adam_eps"), weight_decay=agent_kwargs.pop("pi05_weight_decay"),
                 clip_gradient_norm=agent_kwargs.pop("pi05_clip_gradient_norm"),
             ),
-            ema_decay=None,
         )
-        model_cls = agent_kwargs.pop("model_cls")
-        return agent_kwargs, pi05_train_config, sft_config.data.model_image_resize, model_cls
+        return Pi05Config(pi05_train_config, sft_config.data.model_image_resize, agent_kwargs, settings)
 
     pi05_config_name = agent_kwargs.pop("pi05_config_name")
     pi05_resize_size = agent_kwargs.pop("pi05_resize_size")
     pi05_weight_loader_path = agent_kwargs.pop("pi05_weight_loader_path", "") or None
     pi05_assets_dir = agent_kwargs.pop("pi05_assets_dir", "") or None
     pi05_asset_id = agent_kwargs.pop("pi05_asset_id", "") or None
-    model_cls = agent_kwargs.pop("model_cls")
 
     pi05_train_config = openpi_config.get_config(
         pi05_config_name, weight_loader_path=pi05_weight_loader_path
@@ -229,7 +230,7 @@ def build_pi05_config(config):
             pi05_train_config,
             data=dataclasses.replace(pi05_train_config.data, assets=new_assets),
         )
-    return agent_kwargs, pi05_train_config, pi05_resize_size, model_cls
+    return Pi05Config(pi05_train_config, pi05_resize_size, agent_kwargs)
 
 
 def _concat_leaves(x, y):

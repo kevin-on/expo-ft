@@ -19,7 +19,7 @@ from expo_ft.data.replay_buffer import create_replay_buffer
 from expo_ft.data.batch_processor import BatchProcessor
 from expo_ft.env.droid_utils import process_droid_dataset
 from expo_ft.utils.train_utils import (
-    get_batch_info, init_logging, init_wandb, set_compilation_cache_dir,
+    build_pi05_config, get_batch_info, init_logging, init_wandb, set_compilation_cache_dir,
 )
 from expo_ft.agents.alg.rtc import load_agent, restore_checkpoint, save_checkpoint
 from expo_ft.agents.vla.pi05 import build_pi05
@@ -116,13 +116,15 @@ def main(_):
         raise ValueError("config_task.language_instruction is required for offline training.")
     logger.info("Offline training with task prompt %r.", task_description)
 
+    pi05 = build_pi05_config(FLAGS.config)
     actor, actor_train_state, target_actor_params, agent_kwargs, vla_metadata = build_pi05(
-        FLAGS.config, FLAGS.seed, mesh, data_sharding, replicated_sharding,
+        pi05, FLAGS.seed, mesh, data_sharding, replicated_sharding,
         resuming, task_description,
     )
     # The demos are the whole dataset: nothing is inserted after them.
     replay_buffer = create_replay_buffer(
-        config=FLAGS.config,
+        pi05=pi05,
+        data_config=actor.data_config,
         example_action=example_action,
         capacity=len(dataset),
         task_description=task_description,

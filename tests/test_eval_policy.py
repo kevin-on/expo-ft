@@ -105,7 +105,7 @@ def policy_setup(monkeypatch, tmp_path):
     module("expo_ft.agents.vla.pi05", Pi05Agent=Actor, build_pi05=build)
     sft_config = SimpleNamespace(model=SimpleNamespace(action_horizon=4),
                                  data=SimpleNamespace(output_action_dim=7))
-    module("expo_ft.utils.train_utils", build_pi05_config=lambda _: ({}, sft_config, 4, None))
+    pi05 = SimpleNamespace(train_config=sft_config, resize_size=4, agent_kwargs={})
     module("openpi.training", sharding=SimpleNamespace(DATA_AXIS="data", make_mesh=lambda _: (
         jax.sharding.Mesh(np.asarray(jax.devices()), ("data",)))))
     manager = SimpleNamespace(all_steps=lambda: [10, 12], close=close)
@@ -119,14 +119,14 @@ def policy_setup(monkeypatch, tmp_path):
     task = ConfigDict(dict(language_instruction="pick cube", edit_action_xyzg=True, image_size=(6, 8)))
     observation = {key: np.full((6, 8, 3), 128, np.uint8) for key in IMAGE_KEYS}
     observation.update(cartesian_position=np.zeros(6), gripper_position=np.zeros(1), prompt="pick cube")
-    return args, task, calls, observation
+    return args, task, calls, observation, pi05
 
 
 @pytest.mark.parametrize("policy", ["sft", "expo"])
 def test_warmup_runs_full_inference_without_advancing_robot_rngs(policy_setup, policy):
-    args, task, calls, observation = policy_setup
+    args, task, calls, observation, pi05 = policy_setup
     args.policy = policy
-    sample, checkpoint = evaluator.load_policy(args, {}, task, 2)
+    sample, checkpoint = evaluator.load_policy(args, pi05, task, 2)
     assert len(calls.keys) == 1
     assert calls.cached == calls.restored == calls.closed == calls.built == int(policy == "expo")
     assert calls.initialized == int(policy == "sft")
@@ -142,16 +142,16 @@ def test_warmup_runs_full_inference_without_advancing_robot_rngs(policy_setup, p
 
 @pytest.mark.parametrize("policy", ["sft", "expo"])
 def test_robot_rng_sequences_ignore_other_robot_and_selected_order(policy_setup, policy):
-    args, task, calls, observation = policy_setup
+    args, task, calls, observation, pi05 = policy_setup
     args.policy = policy
-    sample, _ = evaluator.load_policy(args, {}, task, 2)
+    sample, _ = evaluator.load_policy(args, pi05, task, 2)
     first = [sample(1, observation), sample(0, observation),
              sample(0, observation), sample(1, observation)]
     args.robot_ids = [1, 0]
-    reordered, _ = evaluator.load_policy(args, {}, task, 2)
+    reordered, _ = evaluator.load_policy(args, pi05, task, 2)
     second = [reordered(1, observation), reordered(1, observation)]
     args.robot_ids = [1]
-    alone, _ = evaluator.load_policy(args, {}, task, 2)
+    alone, _ = evaluator.load_policy(args, pi05, task, 2)
     for expected, actual, isolated in zip((first[0], first[3]), second,
                                           (alone(1, observation), alone(1, observation))):
         np.testing.assert_array_equal(actual, expected)
@@ -162,9 +162,9 @@ def test_robot_rng_sequences_ignore_other_robot_and_selected_order(policy_setup,
 
 @pytest.mark.parametrize("policy", ["sft", "expo"])
 def test_shared_policy_serializes_concurrent_robot_inference(policy_setup, policy):
-    args, task, calls, observation = policy_setup
+    args, task, calls, observation, pi05 = policy_setup
     args.policy = policy
-    sample, _ = evaluator.load_policy(args, {}, task, 2)
+    sample, _ = evaluator.load_policy(args, pi05, task, 2)
     with ThreadPoolExecutor(2) as workers:
         results = list(workers.map(lambda robot_id: sample(robot_id, observation), [0, 1] * 4))
     assert calls.max_active == 1
@@ -173,12 +173,12 @@ def test_shared_policy_serializes_concurrent_robot_inference(policy_setup, polic
 
 
 def test_invalid_chunks_fail_before_dispatch(policy_setup):
-    args, task, calls, observation = policy_setup
-    sample, _ = evaluator.load_policy(args, {}, task, 2)
+    args, task, calls, observation, pi05 = policy_setup
+    sample, _ = evaluator.load_policy(args, pi05, task, 2)
     for actions in (np.zeros(7), np.zeros((4, 6)), np.zeros((1, 7)), np.full((4, 7), np.nan)):
         calls.output = actions
         with pytest.raises(ValueError, match=r"finite \(T, 7\)"):
             sample(0, observation)
     calls.output = np.full((4, 7), np.inf)
     with pytest.raises(ValueError, match=r"finite \(T, 7\)"):
-        evaluator.load_policy(args, {}, task, 2)
+        evaluator.load_policy(args, pi05, task, 2)
