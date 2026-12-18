@@ -24,8 +24,10 @@ for ((i=0;i<300;i++)); do
 done
 test -f "$mail/transport-ready.json"
 mkdir -p "$EXPO_ARCHIVE/eval"
-"${container[@]}" --bind "$bind,$mail:/mailbox,$EXPO_ARCHIVE:/experiments:ro,$EXPO_ARCHIVE/eval:/experiments/eval" "$EXPO_RUNTIME" python -u -m expo_ft.eval.server \
- --mailbox /mailbox --base-params /initial-sft-base --experiments-root /experiments \
- --weights "/experiments/$checkpoint" --client-video-dir "$EXPO_CLIENT_VIDEO_DIR" \
- --task configs/task/pick.py --robot-config-dir /robot-configs --robots "$@" \
- --episodes "${EXPO_EPISODES:-30}" --host "${EXPO_CLIENT_HOST:-127.0.0.1}" --base-port "${EXPO_CLIENT_PORT:-8202}"
+command=("${container[@]}" --bind "$bind,$mail:/mailbox,$EXPO_ARCHIVE:/experiments:ro,$EXPO_ARCHIVE/eval:/experiments/eval" "$EXPO_RUNTIME" python -u -m expo_ft.eval.server
+ --mailbox /mailbox --base-params /initial-sft-base --experiments-root /experiments
+ --weights "/experiments/$checkpoint" --client-video-dir "$EXPO_CLIENT_VIDEO_DIR"
+ --task configs/task/pick.py --robot-config-dir /robot-configs --robots "$@"
+ --episodes "${EXPO_EPISODES:-30}" --host "${EXPO_CLIENT_HOST:-127.0.0.1}" --base-port "${EXPO_CLIENT_PORT:-8202}")
+if [[ -n ${EXPO_DASHBOARD_DIR:-} ]]; then command+=(--dashboard-socket /dashboard/eval.sock); fi
+"${command[@]}"

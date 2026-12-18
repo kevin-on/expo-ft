@@ -1,4 +1,5 @@
-"""Shared rollout controls and terminal UI; no model, robot or network dependencies."""
+"""Shared rollout controls for the terminal and optional local socket."""
+from contextlib import ExitStack
 import logging
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import threading
 import time
 import tty
 
+from expo_ft.dashboard import control_request, serve
 from expo_ft.env.rollout_timing import RolloutMetrics, format_rollout_metrics
 from expo_ft.env.reset_guard import guard_notice
 from expo_ft.env.terminal_keys import TerminalKeys
@@ -38,8 +40,10 @@ class RolloutProgress:
 
 
 class RolloutDashboard:
-    def __init__(self, num_robot, max_steps, mode="manual"):
+    def __init__(self, num_robot, max_steps, mode="manual", socket_path=None):
         self.mode, self.max_steps = mode, max_steps
+        self.socket_path = socket_path
+        self.server = ExitStack()
         self.condition = threading.Condition()
         self.closed = threading.Event()
         self.quit_requested = False
@@ -118,6 +122,8 @@ class RolloutDashboard:
             elif robot is not None:
                 raise ValueError(f'{action} takes no robot index')
 
+            if self.quit_requested and action in ('manual', 'auto', 'start', 'start_all', 'discard', 'reset'):
+                return False
             accepted = True
             if action in ('manual', 'auto'):
                 self.mode = action
@@ -317,23 +323,35 @@ class RolloutDashboard:
             logging.exception("Inference dashboard failed")
             self.quit_requested = True
 
+    def _socket_request(self, action, **kwargs):
+        reply, image = control_request(self, action, **kwargs)
+        if action != 'status':
+            logging.info('Dashboard action=%s robot=%s accepted=%s mode=%s robots=%s', action,
+                         kwargs.get('robot'), reply['accepted'], self.mode, [s['status'] for s in self.states])
+        return reply, image
+
     def start(self, log_path):
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
-            raise ValueError("Rollout dashboard requires a terminal: use ssh -tt and srun --pty")
+        terminal = sys.stdin.isatty() and sys.stdout.isatty()
+        if not terminal and not self.socket_path:
+            raise ValueError("Rollout dashboard requires a terminal or --dashboard_socket")
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         self.log_handler = logging.FileHandler(log_path)
         self.log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         self.old_handlers = logging.getLogger().handlers[:]
         logging.getLogger().handlers = [self.log_handler]
+        self.message = f"Log: {log_path} | Totals continue from the learner checkpoint on resume"
+        self.server.enter_context(serve(self.socket_path, self._socket_request, lock=self.condition))
+        if not terminal:
+            return
         self.fd = sys.stdin.fileno()
         self.old_termios = termios.tcgetattr(self.fd)
         tty.setcbreak(self.fd)
-        self.message = f"Log: {log_path} | Totals continue from the learner checkpoint on resume"
         self.thread = threading.Thread(target=self._terminal_loop, name="rollout-dashboard", daemon=True)
         self.thread.start()
 
     def close(self):
         self.closed.set()
+        self.server.close()
         if self.thread is not None:
             self.thread.join()
             self.draw()

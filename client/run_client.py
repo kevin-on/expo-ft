@@ -20,7 +20,9 @@ import tty
 from typing import Dict, Any, Optional
 
 import numpy as np
+from expo_ft.dashboard import serve
 from expo_ft.env.model_frame import ModelFrame
+from client.dashboard import Dashboard
 from client.real_utils.frame_timing import action_frame_timing
 from client.real_utils.reset_guard import check_episode_start, reset_for_episode
 import websockets
@@ -83,6 +85,8 @@ class Args:
     video_encoder_threads: int = 2
     # Optional private Unix socket for the independent WS cube recorder.
     cube_snapshot_socket: Optional[str] = None
+    # Optional read-only Unix socket for physical robot state and native camera frames.
+    dashboard_socket: Optional[str] = None
 
 
 _cube_snapshot_bridge = None
@@ -591,9 +595,12 @@ async def main_async(args: Args) -> None:
         _cube_snapshot_bridge = SnapshotBridge(socket_path).start()
         logging.getLogger(__name__).info("Cube snapshots available at %s", socket_path)
     try:
-        await _run_client(
-            args.host, args.port, args.config_task_path, args.step_timing_threshold_ms,
-        )
+        dashboard = Dashboard() if args.dashboard_socket else None
+        with serve(args.dashboard_socket, dashboard.request if dashboard else None):
+            await _run_client(
+                args.host, args.port, args.config_task_path, args.step_timing_threshold_ms,
+                dashboard=dashboard,
+            )
     finally:
         if _cube_snapshot_bridge is not None:
             _cube_snapshot_bridge.close()

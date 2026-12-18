@@ -3,7 +3,7 @@
 # Required absolute paths: EXPO_WORK_DIR, EXPO_RUNTIME, EXPO_ARCHIVE,
 # EXPO_BASE_PARAMS, EXPO_MODEL_CACHE, EXPO_CLIENT_VIDEO_DIR.
 # Optional: EXPO_SOURCE (this checkout), EXPO_CACHE_DIR, EXPO_ROBOT_CONFIG_DIR,
-# EXPO_GPU_IDS, EXPO_CLIENT_HOST, EXPO_CLIENT_PORT, EXPO_TIMEZONE.
+# EXPO_GPU_IDS, EXPO_CLIENT_HOST, EXPO_CLIENT_PORT, EXPO_TIMEZONE, EXPO_DASHBOARD_DIR.
 set -euo pipefail
 umask 077
 launcher_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -25,3 +25,8 @@ export APPTAINERENV_TZ=${EXPO_TIMEZONE:-America/Los_Angeles} APPTAINERENV_WANDB_
 export APPTAINERENV_PYTHONPATH=/opt/expo-ft:/opt/expo-ft/expo_ft/agents/vla/openpi/src:/opt/expo-ft/expo_ft/agents/vla/openpi/packages/openpi-client/src
 bind="$EXPO_SOURCE:/opt/expo-ft:ro,$EXPO_BASE_PARAMS:/initial-sft-base:ro,$EXPO_MODEL_CACHE:/model-cache,$EXPO_CACHE_DIR:/cache,$EXPO_ROBOT_CONFIG_DIR:/robot-configs:ro"
 container=(apptainer exec --nv --cleanenv --containall --no-mount cwd --home "$EXPO_WORK_DIR/home:/home/kon" --workdir "$EXPO_WORK_DIR/runtime" --pwd /opt/expo-ft)
+
+if [[ -n ${EXPO_DASHBOARD_DIR:-} ]]; then
+    mkdir -p -m 700 "$EXPO_DASHBOARD_DIR"
+    bind+=",$EXPO_DASHBOARD_DIR:/dashboard"
+fi

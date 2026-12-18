@@ -298,10 +298,15 @@ def run_inference(flags, agent=None, env_factory=None, *, channel=None,
     if flags.resume and policy_exchange is None:
         raise ValueError('Only learner uses --resume; inference receives RNG/policy from learner')
     dashboard = None
+    socket_path = getattr(flags, 'dashboard_socket', None)
     if getattr(flags, 'rollout_dashboard', False):
-        if not sys.stdin.isatty() or not sys.stdout.isatty() or not flags.rollout_log:
-            raise ValueError('Rollout dashboard requires ssh -tt / srun --pty and --rollout_log')
-        dashboard = RolloutDashboard(flags.num_robot, flags.config_task.auto_reset_steps, flags.rollout_mode)
+        if not flags.rollout_log:
+            raise ValueError('Rollout dashboard requires --rollout_log')
+        if not socket_path and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise ValueError('Rollout dashboard requires ssh -tt / srun --pty or --dashboard_socket')
+        dashboard = RolloutDashboard(flags.num_robot, flags.config_task.auto_reset_steps, flags.rollout_mode, socket_path)
+    elif socket_path:
+        raise ValueError('--dashboard_socket requires --rollout_dashboard')
     elif getattr(flags, 'rollout_mode', 'auto') == 'manual':
         raise ValueError('Manual rollout requires --rollout_dashboard')
     if agent is None and policy_exchange is None:

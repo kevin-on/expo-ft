@@ -60,6 +60,7 @@ command=("${container[@]}" --bind "$bind,$EXPO_SFT_CHECKPOINT:/checkpoint:ro,$ou
  --split_warmup_episodes="${EXPO_WARMUP_EPISODES:-10}" --max_steps="${EXPO_MAX_STEPS:-20000}" --overwrite --checkpoint_model --checkpoint_buffer --checkpoint_interval=1000
  --project_name="$project" --client_host="${EXPO_CLIENT_HOST:-127.0.0.1}" --client_port="${EXPO_CLIENT_PORT:-8102}"
  --rollout_dashboard --rollout_mode="${EXPO_ROLLOUT_MODE:-manual}" --rollout_log="$EXPO_CLIENT_VIDEO_DIR/$run/colocated.log")
+if [[ -n ${EXPO_DASHBOARD_DIR:-} ]]; then command+=(--dashboard_socket=/dashboard/online.sock); fi
 printf '%q ' "${command[@]}" > "$out/config/command.sh"
 printf '\n' >> "$out/config/command.sh"
 exec "${command[@]}" 2>>"$out/colocated.log"

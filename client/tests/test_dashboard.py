@@ -1,11 +1,19 @@
 """Dashboard reads use existing observations and the configured camera buffer."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import socket
+import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
+from client import run_client
 from client.dashboard import Dashboard
 
 
@@ -18,7 +26,7 @@ class DashboardTests(unittest.TestCase):
         self.dashboard.register("r1", self.env)
 
     def test_physical_observation_keeps_its_original_timestamp(self):
-        self.assertIsNone(self.dashboard.robot_state())
+        self.assertEqual(self.dashboard.request("status"), ({"state": None}, b""))
         pose = [0.4, 0.2, 0.3, 1, 2, 3]
         self.env.prev_obs = dict(
             robot_state=dict(cartesian_position=pose, gripper_position=0.5,
@@ -26,6 +34,7 @@ class DashboardTests(unittest.TestCase):
             timestamp={"robot_state": {"read_end": 1234}},
         )
         state = self.dashboard.robot_state()
+        self.assertEqual(self.dashboard.request("status"), ({"state": state}, b""))
         self.assertEqual(state, dict(environment_id="r1", observed_ms=1234,
                                      cartesian_position=pose, gripper_position=0.5,
                                      joint_positions=list(range(7))))
@@ -37,15 +46,17 @@ class DashboardTests(unittest.TestCase):
         wrist = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
         stamps = dict(s_frame_received=20, w_frame_received=21, buffer_sequence=5)
         self.reader.snapshot.side_effect = [(side, stamps), (wrist, stamps)]
-        for view, eye, expected, stamp in (
-            ("side", "s_left", side, 20), ("wrist", "w_right", wrist, 21)
+        for view, eye, expected, stamp, pixel_format in (
+            ("side", "s_left", side, 20, "BGRA"), ("wrist", "w_right", wrist, 21, "BGR")
         ):
-            frame, meta = self.dashboard.camera_frame(view)
-            np.testing.assert_array_equal(frame, expected)
-            self.assertEqual(meta, dict(environment_id="r1", camera_id=eye,
-                                        frame_timestamp_ms=stamp, buffer_sequence=5))
+            header, image = self.dashboard.request("frame", view)
+            self.assertEqual(image, expected.tobytes())
+            self.assertEqual(header["frame"], dict(
+                environment_id="r1", camera_id=eye, frame_timestamp_ms=stamp, buffer_sequence=5,
+                shape=list(expected.shape), dtype="uint8", pixel_format=pixel_format,
+            ))
         with self.assertRaises(ValueError):
-            self.dashboard.camera_frame("unknown")
+            self.dashboard.request("frame", "unknown")
         self.assertEqual(self.reader.method_calls, [
             call.start_background_reading(),
             call.snapshot("s_left", after_ms=None),
@@ -67,3 +78,63 @@ class DashboardTests(unittest.TestCase):
         self.dashboard.clear()
         with self.assertRaisesRegex(RuntimeError, "exactly one"):
             self.dashboard.camera_frame("side")
+
+
+@patch.dict(os.environ, EXPO_CUBE_SNAPSHOT_SOCKET="")
+class ClientSocketTests(unittest.TestCase):
+    def test_disabled_by_default(self):
+        with patch.object(run_client, "_run_client") as run:
+            asyncio.run(run_client.main_async(run_client.Args()))
+        self.assertIsNone(run.await_args.kwargs["dashboard"])
+
+    def test_socket_exposes_the_active_client_and_rejects_robot_commands(self):
+        frame = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+        reader = Mock()
+        reader.snapshot.return_value = frame, dict(s_frame_received=20, buffer_sequence=5)
+
+        def request(**data):
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(2)
+                sock.connect(path)
+                sock.sendall(json.dumps(data).encode() + b"\n")
+                with sock.makefile("rb") as stream:
+                    return json.loads(stream.readline()), stream.read()
+
+        async def run(*args, dashboard):
+            dashboard.register("r1", SimpleNamespace(camera_reader=reader, side_camera_id="s_left", wrist_camera_id="w_right", prev_obs=None))
+            self.assertEqual(request(action="status"), (dict(ok=True, image_bytes=0, state=None), b""))
+            header, image = request(action="frame", view="side")
+            self.assertTrue(header["ok"])
+            self.assertEqual(header["image_bytes"], frame.nbytes)
+            self.assertEqual(header["frame"]["camera_id"], "s_left")
+            self.assertEqual(image, frame.tobytes())
+            self.assertFalse(request(action="reset")[0]["ok"])
+            waiting, resume = threading.Event(), threading.Event()
+
+            def snapshot(camera_id, after_ms):
+                if camera_id == "s_left":
+                    waiting.set()
+                    resume.wait(3)
+                return frame, dict(s_frame_received=20, w_frame_received=21, buffer_sequence=5)
+
+            reader.snapshot.side_effect = snapshot
+            with ThreadPoolExecutor(1) as pool:
+                side = pool.submit(request, action="frame", view="side")
+                try:
+                    self.assertTrue(waiting.wait(1))
+                    self.assertTrue(request(action="status")[0]["ok"])
+                    self.assertTrue(request(action="frame", view="wrist")[0]["ok"])
+                    self.assertFalse(side.done())
+                finally:
+                    resume.set()
+                self.assertTrue(side.result()[0]["ok"])
+            dashboard.clear()
+            self.assertFalse(request(action="frame", view="side")[0]["ok"])
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(run_client, "_run_client", run):
+            path = os.path.join(directory, "ws.sock")
+            asyncio.run(run_client.main_async(run_client.Args(dashboard_socket=path)))
+            self.assertFalse(os.path.exists(path))
+        self.assertEqual(reader.snapshot.call_args_list, [
+            call("s_left", after_ms=None), call("s_left", after_ms=None), call("w_right", after_ms=None),
+        ])

@@ -85,7 +85,8 @@ flags.DEFINE_enum("split_role", "local", ["local", "learner", "inference", "colo
                   "local: legacy loop; learner/inference: remote split; colocated: split roles sharing learner GPUs.")
 flags.DEFINE_string("split_mailbox", "", "Local socket/marker directory shared with this machine's RAM transport process.")
 flags.DEFINE_string("split_session", "", "Fresh session ID shared by both roles; use a new ID after restarting a run.")
-flags.DEFINE_boolean("rollout_dashboard", False, "Interactive rollout controls in the split inference terminal.")
+flags.DEFINE_boolean("rollout_dashboard", False, "Interactive rollout controls for split inference or colocated mode.")
+flags.DEFINE_string("dashboard_socket", None, "Optional Unix socket path for rollout_dashboard controls, also without a TTY.")
 flags.DEFINE_enum("rollout_mode", "auto", ["auto", "manual"], "Initial rollout start mode; manual requires rollout_dashboard.")
 flags.DEFINE_string("rollout_log", None, "Inference log file when using rollout_dashboard.")
 flags.DEFINE_float("split_timeout", 3600, "Maximum wait for peer progress, in seconds.")
@@ -105,6 +106,8 @@ config_flags.DEFINE_config_file(
 
 
 def main(_):
+    if FLAGS.dashboard_socket and not (FLAGS.rollout_dashboard and FLAGS.rollout_log):
+        raise ValueError("--dashboard_socket requires --rollout_dashboard and --rollout_log")
     init_logging()
     from expo_ft.utils.model_config import configure_training
     model_record = configure_training(FLAGS) if FLAGS.config.model_cls == "EXPOLearner" else None
@@ -112,7 +115,7 @@ def main(_):
     if FLAGS.split_role != "inference":
         demo_paths = resolve_demo_paths(FLAGS.dataset_path, FLAGS.robot_dataset_path,
                                        FLAGS.num_robot, FLAGS.offline_ratio)
-    if FLAGS.rollout_dashboard or FLAGS.rollout_mode == "manual":
+    if FLAGS.rollout_dashboard or FLAGS.dashboard_socket or FLAGS.rollout_mode == "manual":
         if FLAGS.split_role not in ("inference", "colocated"):
             raise ValueError("Rollout dashboard/manual mode requires split inference or colocated mode")
     from expo_ft.distributed.learner_group import initialize_learner, LearnerGroup

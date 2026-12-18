@@ -23,6 +23,24 @@ class Dashboard:
         with self._lock:
             self._environments.clear()
 
+    def request(self, action, view=None):
+        if action == "status":
+            if view is not None:
+                raise ValueError("status takes no arguments")
+            return {"state": self.robot_state()}, b""
+        if action == "frame":
+            frame, meta = self.camera_frame(view)
+            match frame.shape:
+                case _, _, 3:
+                    pixel_format = "BGR"
+                case _, _, 4:
+                    pixel_format = "BGRA"
+                case _:
+                    raise ValueError(f"Expected a BGR or BGRA frame, got {frame.shape}")
+            meta.update(shape=list(frame.shape), dtype=str(frame.dtype), pixel_format=pixel_format)
+            return {"frame": meta}, frame.tobytes()
+        raise ValueError(f"Unknown dashboard action: {action}")
+
     def _environment(self):
         if len(self._environments) != 1:
             raise RuntimeError("Dashboard requires exactly one active environment")

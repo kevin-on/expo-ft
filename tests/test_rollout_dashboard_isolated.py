@@ -1,17 +1,23 @@
 """Small start-gate/control tests with in-memory robots; no SDK/JAX imports."""
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
 from copy import deepcopy
+import io
+import logging
+import os
+from pathlib import Path
 import queue
 import runpy
+import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
-from contextlib import redirect_stdout
-import io
+from unittest.mock import Mock, patch
 
+from test_dashboard_socket import request
 from test_split_reset_overlap_isolated import ROOT, load_definitions, timing_helpers
 from expo_ft.env.reset_guard import EpisodeStartCancelled
 
@@ -26,6 +32,65 @@ collect_round = namespace['collect_round']
 
 
 class DashboardTests(unittest.TestCase):
+    def test_headless_inference_requires_opt_in_and_closes_socket_on_stop(self):
+        runner = dict(sys=sys, logging=logging, key=lambda *parts: parts,
+                      RolloutDashboard=Dashboard, ThreadPoolExecutor=ThreadPoolExecutor)
+        load_definitions('expo_ft/distributed/runner.py', ['_abort', 'run_inference'], runner)
+        with tempfile.TemporaryDirectory() as folder, patch('sys.stdin', io.StringIO()):
+            path = Path(folder) / 'online.sock'
+            log = Path(folder) / 'inference.log'
+            flags = NS(resume=False, split_session='test', num_robot=1, config_task=NS(auto_reset_steps=80),
+                       rollout_dashboard=True, rollout_mode='manual', rollout_log=log)
+            with self.assertRaisesRegex(ValueError, '--dashboard_socket'):
+                runner['run_inference'](flags)
+            flags.dashboard_socket = path
+            flags.rollout_dashboard = False
+            with self.assertRaisesRegex(ValueError, '--rollout_dashboard'):
+                runner['run_inference'](flags)
+            flags.rollout_dashboard = True
+            flags.rollout_log = None
+            with self.assertRaisesRegex(ValueError, '--rollout_log'):
+                runner['run_inference'](flags)
+            flags.rollout_log = log
+
+            def receive(topic, key, *, check):
+                self.assertEqual(topic, 'admit')
+                self.assertEqual(request(path, 'status')['state']['mode'], 'manual')
+                self.assertFalse(request(path, 'start', robot=0)['accepted'])
+                self.assertTrue(request(path, 'stop')['accepted'])
+                check()
+
+            channel = Mock()
+            channel.receive.side_effect = receive
+            self.addCleanup(logging.getLogger().setLevel, logging.getLogger().level)
+            logging.getLogger().setLevel(logging.INFO)
+            with self.assertRaisesRegex(RuntimeError, 'stopped from inference dashboard'):
+                runner['run_inference'](flags, agent=Mock(), channel=channel, contract={})
+            self.assertFalse(path.exists())
+            self.assertIn('Inference stopped', log.read_text())
+            self.assertIn('Dashboard action=start robot=0 accepted=False', log.read_text())
+            self.assertIn('Dashboard action=stop robot=None accepted=True', log.read_text())
+
+    def test_socket_and_terminal_share_running_robot(self):
+        master, slave = os.openpty()
+        output = io.StringIO()
+        output.isatty = lambda: True
+        with (os.fdopen(master, 'wb', buffering=0) as keys, os.fdopen(slave) as terminal,
+              patch('sys.stdin', terminal), redirect_stdout(output), tempfile.TemporaryDirectory() as folder):
+            path = Path(folder) / 'online.sock'
+            with closing(Dashboard(1, 80, socket_path=path)) as ui:
+                ui.start(Path(folder) / 'inference.log')
+                ui.ready(0, 42)
+                self.assertTrue(request(path, 'start', robot=0)['accepted'])
+                self.assertTrue(ui.wait_for_start(0, threading.Event()))
+                ui.step(0, 1, False)
+                self.assertEqual(request(path, 'status')['state']['robots']['0']['status'], 'running')
+                keys.write(b'0')
+                with ui.condition:
+                    self.assertTrue(ui.condition.wait_for(lambda: ui.discard_requested(0), timeout=2))
+                self.assertEqual(request(path, 'status')['state']['robots']['0']['status'], 'discarding')
+            self.assertFalse(path.exists())
+
     def test_semantic_commands_match_keys_and_do_not_toggle_on_repeat(self):
         cli, api = Dashboard(2, 80), Dashboard(2, 80)
         for ui in (cli, api):
@@ -36,6 +101,9 @@ class DashboardTests(unittest.TestCase):
             cli.handle_key(key)
             self.assertTrue(api.command(*args))
             self.assertEqual(cli.snapshot(), api.snapshot())
+        self.assertFalse(api.command('auto'))
+        self.assertFalse(api.command('start_all'))
+        self.assertEqual(cli.snapshot(), api.snapshot())
         ui = Dashboard(1, 80)
         ui.ready(0, 42)
         before = ui.snapshot()

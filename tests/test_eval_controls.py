@@ -39,6 +39,14 @@ class EvalControlsTest(unittest.TestCase):
         self.assertIs(c.writer, writer)
         self.assertTrue(c.snapshot()['prompting'])
 
+    def test_saved_is_available_before_writer_thread_exits(self):
+        c, s = self.controls, self.session
+        s.payload, s.saved = object(), 'Saved'
+        c.writer = Mock()
+        c.writer.is_alive.return_value = True
+        c.handle_key(b'E')
+        self.assertTrue(c.snapshot()['prompting'])
+
     @patch('expo_ft.eval.server.EvalProcess')
     def test_prompt_and_launch(self, launch):
         c, s = self.controls, self.session
@@ -143,3 +151,15 @@ class EvalControlsTest(unittest.TestCase):
             self.assertTrue(c.command('start', 0))
         finally:
             c.worker = None
+
+    def test_cli_stop_retries_after_worker_queue_drains(self):
+        c = self.controls
+        c.worker = Mock()
+        c.worker.poll.side_effect = [False, False, True]
+        c.worker.command.side_effect = [False, True]
+        c.handle_key(b'q')
+        self.assertFalse(c.command('start', robot=0))
+        c.poll()
+        c.poll()
+        self.assertEqual(c.worker.command.call_args_list, [call('stop'), call('stop')])
+        c.poll()

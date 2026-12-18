@@ -1,7 +1,9 @@
 """Persistent receive/save TUI; each eval owns a separate, disposable GPU process."""
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime
+from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -14,6 +16,7 @@ import threading
 import time
 import uuid
 
+from expo_ft.dashboard import control_request, serve
 from expo_ft.distributed.buffer import send_packet, receive_packet
 from expo_ft.distributed.channel import Channel
 from expo_ft.env.rollout_timing import format_rollout_metrics
@@ -209,6 +212,8 @@ class EvalProcess:
                 env=env,pass_fds=(child.fileno(),session.base.fd,session.payload.fd),stdin=subprocess.DEVNULL,
                 stdout=self.log,stderr=subprocess.STDOUT)
             send_packet(self.sock,options)
+            # Keep draining status if the worker is busy and its command queue fills.
+            self.sock.setblocking(False)
         except BaseException:
             if self.process is not None:
                 self.process.terminate();self.process.wait()
@@ -243,11 +248,13 @@ class EvalProcess:
 
 
 class EvalControls:
-    """Shared by input adapters on the receiver's main loop."""
+    """Keyboard and socket controls share the session lock with the receiver."""
     def __init__(self, session, options):
         self.session, self.options = session, options
         self.launcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix='eval-start')
         self.launch = self.worker = self.writer = self.episode_input = None
+        self.pending_stop = False
+        self.quit_requested = False
 
     def poll(self):
         if self.launch is not None and self.launch.done():
@@ -256,6 +263,9 @@ class EvalControls:
             self.launch = None
         if self.worker and self.worker.poll():
             self.worker = None
+            self.pending_stop = False
+        elif self.pending_stop:
+            self.command('stop')
 
     def snapshot(self):
         state = self.session.snapshot()
@@ -269,7 +279,8 @@ class EvalControls:
 
     def _idle(self):
         return (self.session.mode == 'receive' and self.worker is None and self.launch is None
-                and self.episode_input is None and not (self.writer and self.writer.is_alive()))
+                and self.episode_input is None
+                and (self.session.saved == 'Saved' or not (self.writer and self.writer.is_alive())))
 
     def command(self, action, robot=None, episodes=None):
         """Return whether submitted. The worker rechecks robot state at execution."""
@@ -285,10 +296,15 @@ class EvalControls:
         elif episodes is not None:
             raise ValueError(f'{action} does not take an episode count')
 
-        if action in ('arm', 'disarm', 'save', 'begin'):
+        if self.quit_requested: return False
+        if action in ('arm', 'disarm', 'save', 'begin', 'quit'):
             s = self.session
             with s.lock:
                 if not self._idle(): return False
+                if action == 'quit':
+                    s.receive_armed = False
+                    self.quit_requested = True
+                    return True
                 if action in ('arm', 'disarm'):
                     return s.receive_armed == (action == 'arm') or s.toggle_receive()
                 if s.payload is None or (action == 'begin' and s.saved != 'Saved'): return False
@@ -305,17 +321,23 @@ class EvalControls:
 
         if action not in ('start', 'start_all', 'reset', 'discard', 'stop'):
             raise ValueError(f'Unknown eval command: {action}')
-        if not self.worker: return False
+        if not self.worker or (self.pending_stop and action != 'stop'): return False
         # Only the worker sees live robot state. Its last published status
         # may already be stale when a key or a dashboard command arrives.
         if action == 'start':
-            return self.worker.command('start', robots=[robot])
+            sent = self.worker.command('start', robots=[robot])
         elif action == 'start_all':
-            return self.worker.command('start', robots=self.options['robots'])
+            sent = self.worker.command('start', robots=self.options['robots'])
         elif action in ('discard', 'reset'):
-            return self.worker.command(action, robot=robot)
+            sent = self.worker.command(action, robot=robot)
         elif action == 'stop':
-            return self.worker.command('stop')
+            sent = self.worker.command('stop')
+            if sent and self.pending_stop:
+                self.session.notice = 'Stop sent to eval worker'
+                self.pending_stop = False
+        if not sent:
+            self.session.notice = f'Could not send {action} to eval worker'
+        return sent
 
     def handle_key(self, key):
         """Return False to exit the receiver."""
@@ -337,7 +359,10 @@ class EvalControls:
             elif b'0' <= key <= b'9' and len(self.episode_input) < 9:
                 self.episode_input += key.decode('ascii')
         elif self.worker:
-            if key in (b'\x1b', b'q', b'\x03'): self.command('stop')
+            if key in (b'\x1b', b'q', b'\x03'):
+                self.pending_stop = not self.command('stop')
+                if self.pending_stop:
+                    s.notice = 'Waiting to send stop to eval worker'
             elif key.lower() in (b'd', b'f'): self.command('discard', {b'd': 0, b'f': 1}[key.lower()])
             elif key in (b'r', b't'): self.command('reset', {b'r': 0, b't': 1}[key])
             elif key == b' ': self.command('start_all')
@@ -363,8 +388,11 @@ class EvalControls:
             except Exception: pass
         self.launcher.shutdown(wait=True)
         if self.worker:
-            self.worker.command('stop')
-            while not self.worker.poll(): time.sleep(.1)
+            sent = self.worker.command('stop')
+            while not self.worker.poll():
+                if not sent:
+                    sent = self.worker.command('stop')
+                time.sleep(.1)
         if self.writer: self.writer.join()
 
 
@@ -405,9 +433,36 @@ def lines(session, worker, episodes):
     return result
 
 
+def run_controls(controls):
+    from eval_sft_robots import keyboard
+    session = controls.session
+    with keyboard() if sys.stdin.isatty() else nullcontext() as fd:
+        while True:
+            with session.lock:
+                if controls.quit_requested: return
+                controls.poll()
+                if fd is not None:
+                    episodes = controls.options['episodes']
+                    display = lines(session, controls.worker, episodes)
+                    if controls.episode_input is not None:
+                        display += ['', f'Episodes per robot [{episodes}]: {controls.episode_input}',
+                                    '[Enter] Confirm  [Backspace] Edit  [Esc] Cancel']
+            if fd is None:
+                time.sleep(.1)
+                continue
+            sys.stdout.write('\033[H\033[J'+'\n'.join(display)+'\n')
+            sys.stdout.flush()
+            if select.select([fd], [], [], .1)[0]:
+                key = os.read(fd, 1)
+                with session.lock:
+                    if controls.quit_requested or not controls.handle_key(key):
+                        break
+
+
 def main():
     os.environ['JAX_PLATFORMS']='cpu'  # Parent never creates a GPU context.
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--dashboard-socket', help='Optional private Unix socket for eval controls')
     p.add_argument('--mailbox',required=True)
     p.add_argument('--base-params',type=Path,required=True)
     p.add_argument('--experiments-root',type=Path,default=Path('/iliad/u/kevinon/experiments/expo-ft'))
@@ -422,7 +477,7 @@ def main():
     p.add_argument('--client-video-dir',required=True)
     p.add_argument('--platform',default='cuda',choices=['cuda','cpu'])
     a=p.parse_args()
-    if not sys.stdin.isatty(): p.error('Interactive terminal required (SSH -tt)')
+    if not sys.stdin.isatty() and not a.dashboard_socket: p.error('Interactive terminal or --dashboard-socket required')
     if a.episodes<1 or len(set(a.robots))!=len(a.robots): p.error('Positive episodes and distinct robots required')
     if not Path(a.client_video_dir).is_absolute(): p.error('client-video-dir must be an absolute WS path')
     options={k:getattr(a,k) for k in ('robots','episodes','seed','host','base_port','task','robot_config_dir','client_video_dir','platform')}
@@ -435,18 +490,9 @@ def main():
     stop=threading.Event();thread=threading.Thread(target=receiver,args=(channel,session,stop),daemon=True)
     thread.start()
     controls = EvalControls(session, options)
-    from eval_sft_robots import keyboard
     try:
-        with keyboard() as fd:
-            while True:
-                controls.poll()
-                episodes = controls.options['episodes']
-                display = lines(session, controls.worker, episodes)
-                if controls.episode_input is not None:
-                    display += ['', f'Episodes per robot [{episodes}]: {controls.episode_input}',
-                                '[Enter] Confirm  [Backspace] Edit  [Esc] Cancel']
-                sys.stdout.write('\033[H\033[J'+'\n'.join(display)+'\n');sys.stdout.flush()
-                if select.select([fd],[],[],.1)[0] and not controls.handle_key(os.read(fd,1)): break
+        with serve(a.dashboard_socket, partial(control_request, controls), lock=session.lock):
+            run_controls(controls)
     finally:
         controls.close()
         stop.set();thread.join()
