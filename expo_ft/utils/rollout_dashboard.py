@@ -40,7 +40,8 @@ class RolloutProgress:
 
 
 class RolloutDashboard:
-    def __init__(self, num_robot, max_steps, mode="manual", socket_path=None):
+    def __init__(self, num_robot, max_steps, mode="manual", socket_path=None, run_id=None):
+        self.run_id = run_id
         self.mode, self.max_steps = mode, max_steps
         self.socket_path = socket_path
         self.server = ExitStack()
@@ -279,7 +280,7 @@ class RolloutDashboard:
                     row['seconds'] = time.monotonic() - started
                 row.update(self.metrics[index].snapshot(active=state['status'] in ('running', 'human')))
                 robots[index] = row
-            return dict(mode=self.mode, round=self.round, policy=self.policy, phase=self.phase,
+            return dict(run_id=self.run_id, mode=self.mode, round=self.round, policy=self.policy, phase=self.phase,
                         max_steps=self.max_steps, total_transitions=self.total_transitions,
                         robots=robots, message=self.message, quit_requested=self.quit_requested)
 

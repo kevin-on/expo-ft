@@ -73,7 +73,7 @@ def run(sock, base, payload, options):
                 states = session.snapshot()
                 complete = all(s['episodes']>=options['episodes'] for s in states.values())
                 send_packet(sock,dict(phase='Target reached — D/F to undo, Esc to finish' if complete else 'Eval',
-                                      robots=states,max_steps=session.max_steps))
+                                      run_id=output.name,robots=states,max_steps=session.max_steps))
                 if not select.select([sock],[],[],.1)[0]: continue
                 message,_ = receive_packet(sock)
                 if message['command']=='stop': break

@@ -132,3 +132,8 @@ wall-clock timing differences. It uses the eval worker in a thread with a local
 packet socket. Online FT uses the inference runner and checks the messages
 received by the colocated learner mailbox. No hardware, GPU inference,
 learner updates or live SSH forwarding are involved.
+
+The active eval worker reports its archive directory name as worker.run_id and
+per-robot undo_available. Online reports run_id (the training run name).
+These fields let a WS observer associate sidecar records with a run. A discard
+request still follows the worker's current state at execution time.

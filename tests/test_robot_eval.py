@@ -112,6 +112,7 @@ class EvalTest(unittest.TestCase):
                 self.assertTrue(session.discard(0)); wait_for(session.poll); log.drain(session.results)
                 self.assertEqual(log.path.read_text(), before)
                 self.assertEqual(session.snapshot()[0]['episodes'], 2)
+                self.assertTrue(session.snapshot()[0]['undo_available'])
                 self.assertIn('still saving', session.snapshot()[0]['notice'])
                 envs[0].saved = True
                 resets = envs[0].resets
@@ -121,6 +122,7 @@ class EvalTest(unittest.TestCase):
                 self.assertEqual(session.snapshot()[0]['episodes'], 1)
                 self.assertEqual(session.snapshot()[0]['successes'], 1)
                 self.assertTrue(session.snapshot()[0]['last'])
+                self.assertFalse(session.snapshot()[0]['undo_available'])
                 self.assertEqual(envs[0].resets, resets)  # Undo after reset needs no motion.
                 self.assertFalse(session.discard(0))  # Repeated keys cannot erase older history.
                 session.start({0:2}, [0]); wait_for(session.poll); log.drain(session.results)

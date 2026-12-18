@@ -37,7 +37,7 @@ class RobotEvaluation:
 
     def snapshot(self):
         with self.lock:
-            return {r: dict(s, **self.metrics[r].snapshot(active=s['status']=='running'))
+            return {r: dict(s, undo_available=self.undo_available[r], **self.metrics[r].snapshot(active=s['status']=='running'))
                     for r,s in self.states.items()}
 
     def state(self, robot, *, timing=None, **values):

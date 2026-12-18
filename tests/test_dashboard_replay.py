@@ -153,6 +153,7 @@ class ReplayTests(unittest.TestCase):
             if isinstance(ui, EvalControls):
                 self.assertEqual(state["mode"], "eval")
                 state = state["worker"]
+            self.assertEqual(state["run_id"], path.parent.name if isinstance(ui, EvalControls) else "mock")
             self.assertEqual(set(state["robots"]), {"0", "1"})
             for robot in state["robots"].values():
                 self.assertEqual((robot["status"], robot["steps"]), ("running", 1))

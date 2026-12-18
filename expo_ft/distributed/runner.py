@@ -304,7 +304,7 @@ def run_inference(flags, agent=None, env_factory=None, *, channel=None,
             raise ValueError('Rollout dashboard requires --rollout_log')
         if not socket_path and not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise ValueError('Rollout dashboard requires ssh -tt / srun --pty or --dashboard_socket')
-        dashboard = RolloutDashboard(flags.num_robot, flags.config_task.auto_reset_steps, flags.rollout_mode, socket_path)
+        dashboard = RolloutDashboard(flags.num_robot, flags.config_task.auto_reset_steps, flags.rollout_mode, socket_path, getattr(flags, 'run_name', None))
     elif socket_path:
         raise ValueError('--dashboard_socket requires --rollout_dashboard')
     elif getattr(flags, 'rollout_mode', 'auto') == 'manual':
