@@ -19,7 +19,7 @@ from configs.task import pick
 from eval_multi_robot import evaluation_config
 from expo_ft.env.contract import IMAGE_KEYS
 from expo_ft.utils.train_utils import build_pi05_config
-from train_multi_robot import training_settings
+from expo_ft.training.learner import training_settings
 
 
 @pytest.fixture

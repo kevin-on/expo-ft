@@ -65,7 +65,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--replay-case"]:
     sys.modules["expo_ft.agents"].save_replay_buffer_transition = save_replay_buffer_transition
     from expo_ft.utils.loop_utils import EpisodeSink
     from expo_ft.data.batch_processor import BatchProcessor
-    from train_multi_robot import restore_round, save_round
+    from expo_ft.training.learner import restore_round, save_round
 
     def input_transform(data):
         cameras = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
