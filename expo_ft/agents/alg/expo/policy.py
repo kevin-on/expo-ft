@@ -42,7 +42,7 @@ class EXPOPolicy(struct.PyTreeNode):
         config, options = pi05.train_config, pi05.agent_kwargs
         if not 0 < replan_steps <= config.model.action_horizon:
             raise ValueError("Require 0 < replan_steps <= model action horizon")
-        mesh = sharding.make_mesh(1)
+        mesh = jax.make_mesh((1, 1), (sharding.BATCH_AXIS, sharding.FSDP_AXIS), devices=jax.devices()[:1])
         freeze_encoder = options.get("freeze_pi05_encoder", False)
         init_rng, _ = jax.random.split(jax.random.PRNGKey(seed))
         actor, state, _ = Pi05Agent.initialize(

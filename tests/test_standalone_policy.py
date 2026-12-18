@@ -44,6 +44,7 @@ def test_standalone_matches_local_after_publish(monkeypatch):
     def initialize(config, mesh, rng, *, inference_only, **kwargs):
         state, _ = pi05_init_train_state(config, rng, mesh, resume=False, inference_only=inference_only)
         assert state.opt_state == () and state.ema_params is None
+        assert state.params["kernel"].value.devices() == {jax.devices()[0]}
         return Actor(), state, None
 
     monkeypatch.setattr(Pi05Agent, "initialize", initialize)
