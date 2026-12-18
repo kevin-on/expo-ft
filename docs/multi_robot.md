@@ -1,23 +1,14 @@
 # Multi-robot EXPO-FT
 
-`train_multi_robot.py` runs one EXPO-FT learner with a separate online replay
-buffer for each robot. Each WS connection collects one episode per round. Robots step
-independently; inference calls share one lock and advance one agent RNG.
-All episodes finish before replay insertion, updates, or checkpointing. One
-robot uses the same path as two robots.
+Use `train_multi_robot.py` for local synchronous EXPO-FT with one or two robots
+and one or more GPUs. [Split training](#split-training) runs the same rounds
+with a separate learner process. Each robot collects one episode per round.
+Robots step independently and share a lock for inference and sampling RNG.
+All episodes finish before replay insertion, updates or checkpointing.
 
-This is the entrypoint for ordinary synchronous EXPO-FT with one or two robots.
-Async EXPO, Real-Time EXPO and BC retain their single-arm entrypoints and
-`eval_droid_policy.py`, selecting `--robot_id 0` or `--robot_id 1` (default 0).
-Their `--client_port` is also a base port: the connection uses base + robot ID.
-Learner implementations are unchanged. This entrypoint supports ordinary
-EXPO-FT (`delay=0`) on one process, including multiple local GPUs. It has no
-remote learner, policy transfer, or
-real-time chunking mode.
-
-The EXPO inference cache omits optimizer state and reuses frozen actor weights
-after updates. Trainable actor weights and the other inference parameters are
-refreshed; parameter dtypes and compute precision are unchanged.
+Async EXPO, Real-Time EXPO and BC keep their single-arm entrypoints and
+`eval_droid_policy.py`. Select `--robot_id 0` or `--robot_id 1` (default 0).
+Their connection uses `client_port + robot_id`.
 
 ## Responsibility and data flow
 
@@ -33,7 +24,10 @@ refreshed; parameter dtypes and compute precision are unchanged.
   policy, the worker adds the release poll's reward to the last human action
   and transfers its terminal flag and mask if the episode ended. The poll
   adds no replay row. Ordinary zero actions from humans or the policy stay in replay.
-- The driver alone manages agent state, replay insertion, updates and saving.
+- `EXPOPolicy` runs inference without optimizer state and reuses frozen actor
+  weights. The learner supplies updated parameters between rounds.
+- `EXPOLearner` owns training state. The learner process manages replay,
+  updates and saving.
   Each complete episode enters its robot's buffer, so action chunks and
   next observations stay on that robot.
   The next physical resets run alongside updates. All resets and GPU updates
@@ -249,6 +243,71 @@ WS checks the profile's ID and camera views before opening hardware. Ports,
 video paths, metric keys and dashboard controls always use the physical ID.
 To train only robot1 with the WS commands above, use `--robot_ids 1` and
 `--client_port=8102`, and pass only robot1's demo path; its connection uses 8103.
+
+### Split training
+
+Use this option for synchronous EXPO-FT when inference and updates run on
+different machines. Both processes need matching EXPO-FT and OpenPI code
+and the same SFT checkpoint. The checkpoint path may differ by machine.
+
+```text
+WS clients ← WebSocket → rollout GPU                    learner GPU(s)
+                         ← policy weights and RNG       replay, updates
+                         → complete episodes and RNG    checkpoints, WandB
+```
+
+Only the optional launcher imports `nodelink`. Install it in both Python
+environments, for example with `uv pip install -e /path/to/nodelink`. Start
+one dedicated daemon per side with `nlink serve --config /path/to/local.json`
+using your paired routes and local socket paths. Check both daemon configs
+before starting them.
+
+- Set `transfer_timeout` to at least `--link_timeout` (3600 seconds by default).
+  The daemon defaults to 600 seconds and caps idle receives, including
+  compilation and manual starts.
+- Each policy snapshot or round of episodes is one message. Both
+  `max_message_bytes` and `max_pending_bytes` must fit the largest message.
+  Full Pi0.5 fine-tuning can exceed the default 8 GiB message limit. For the
+  full Cartesian preset, allow at least 16 GiB (`17179869184` bytes) for both.
+
+Choose a fresh session ID for each launch and use it on both sides. From the
+repo root, run the following commands in separate terminals.
+
+```bash
+# Learner host
+python -m scripts.split.run_nodelink learner \
+  --session_id=pick-two-001 --link_socket=/tmp/learner.sock \
+  --run_name=pick-two --output_dir=/path/to/runs --robot_ids 0 1 \
+  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
+  --robot_dataset_path=/path/to/robot0_20/hdf5/expo_ft/robot0_dataset \
+  --robot_dataset_path=/path/to/robot1_20/hdf5/expo_ft/robot1_dataset \
+  --replay_capacity=20000 --max_steps=20000 --num_updates=3 --fsdp_devices=1
+
+# Rollout host
+python -m scripts.split.run_nodelink rollout \
+  --session_id=pick-two-001 --link_socket=/tmp/rollout.sock \
+  --run_name=pick-two --output_dir=/path/to/rollout-logs --robot_ids 0 1 \
+  --config.initial_sft_checkpoint=/path/to/sft/checkpoints/20000 \
+  --client_port=8102 --rollout_dashboard
+```
+
+Connect WS clients to the rollout host. Keep the run name, robot order,
+model, task and replan settings identical. The learner checks the settings,
+normalization and frozen weights before collection. Policy weights transfer
+at startup and after updates. Only round boundaries and update checks
+require communication between processes. Each robot step uses local inference.
+
+After a failure, discard both links and restart both processes with fresh
+daemons and a new session ID. If the learner created a run directory but
+never completed a checkpoint, choose a new `--run_name` on both sides.
+To restore a completed checkpoint, keep the run name and pass `--resume`
+only on the learner. It supplies the rollout process with the restored
+counters and current policy.
+
+For other transports, call `run_learner` and `run_rollout_worker` in
+`expo_ft/split/runner.py` with a dedicated ordered, duplex connection per
+run. It must support concurrent `send_bytes(data)` and `recv_bytes()` and
+preserve message boundaries.
 
 ### Demonstrations and replay
 

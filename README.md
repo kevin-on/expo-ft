@@ -9,8 +9,9 @@ Real-Time EXPO-FT: **[Project Website](https://pd-perry.github.io/real-time-expo
 
 EXPO-FT is the original framework for sample-efficient RL finetuning for VLAs. Real-Time EXPO-FT finetunes real-time VLA policies for high-frequency control.
 
-This fork also provides [multi-robot EXPO-FT](docs/multi_robot.md): parallel robot
-episodes with one learner, a replay buffer per robot, and updates between rounds.
+[Multi-robot EXPO-FT](docs/multi_robot.md) collects parallel episodes with one
+replay buffer per robot and updates between rounds. Run locally or
+[split rollout and learning](docs/multi_robot.md#split-training) across processes.
 
 To determine which is best for your task, use the following criteria:
 - If your forward pass time fits inside the control step or your environment is static, use [EXPO-FT](#running-expo-ft).
@@ -79,10 +80,13 @@ bash client/install_pyzed.sh  # Fresh installation or SDK change only. --inexact
 
 ## Overview and Code Structure
 
-The system uses a **server-client architecture**: the **server (learner)** runs RL training with the VLA policy, while the **client (actor)** runs the DROID real-robot rollout environment and communicates over WebSocket.
+The workstation client runs the DROID environment and connects to the rollout
+server over WebSocket. By default the server also runs the learner. Split
+training moves replay, updates and checkpoints to a separate process.
 
 ```
 train_multi_robot.py            # Server: ordinary synchronous EXPO, one or two robots
+scripts/split/run_nodelink.py   # Optional launcher for separate rollout and learner processes
 train_pi_robo.py                # Server: single-arm Real-Time EXPO / BC loop
 train_pi_robo_async.py          # Server: asynchronous RL finetuning loop (sampler + updater on separate GPUs)
 train_offline_rtc.py            # Server: RTC-SFT base policy (action-prefix conditioning) for Real-Time EXPO-FT
@@ -107,6 +111,8 @@ expo_ft/
   agents/
     alg/                        # RL algorithms (Real-Time EXPO-FT, EXPO-FT, RTC-SFT, BC, base agent)
     vla/                        # VLA wrappers (pi0.5 integration)
+  training/                     # Shared collection, learner rounds and CLI flags
+  split/                        # Optional round protocol and inference weight transfer
   data/                         # Replay buffer, dataset loading, batch processor
   env/                          # Server-side env utilities (WebSocket client, dataset loading)
   networks/                     # Neural network components (encoders, critics, MLP)

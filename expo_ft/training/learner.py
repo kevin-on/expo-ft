@@ -202,7 +202,7 @@ def open_learner(args, stack, on_episode=None):
     if (min(len(args.robot_ids), args.replan_steps, args.max_steps, args.replay_capacity,
             args.batch_size, args.utd_ratio, args.fsdp_devices) < 1
             or min(args.num_updates, args.warmup_episodes, args.checkpoint_interval, args.num_data) < 0
-            or not 0 <= args.offline_ratio <= 1 or args.rpc_timeout <= 0
+            or not 0 <= args.offline_ratio <= 1
             or args.config_task.control_hz <= 0):
         raise ValueError("Invalid rollout or training settings")
     if args.batch_size % jax.device_count():
