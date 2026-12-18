@@ -87,7 +87,8 @@ frame from the configured physical eye. The `frame` header has `shape` (HWC),
 `dtype`, `pixel_format` (BGR/BGRA), `camera_id`, `environment_id`,
 `frame_timestamp_ms` and `buffer_sequence`. The payload is row-major, at
 capture resolution, before mirror, crop, resize or PNG encoding. Consecutive
-reads may return the same frame.
+reads may return the same frame. Finish one request per view before starting
+the next one to avoid accumulating full-resolution frames in memory.
 
 ### Eval and Online FT
 
@@ -107,3 +108,27 @@ robots. `stop` has the same scope as the corresponding CLI quit command.
   drain and reset flow and switches to manual mode. `stop` requests termination
   of the run. Inspect `state.robots`, `state.phase`, `state.mode`, `state.round`,
   `state.policy` and `state.total_transitions`.
+
+## CPU replay check
+
+Run from the repo root with the EXPO-FT dependencies.
+
+```sh
+PYTHONPATH=.:tests python -m unittest test_dashboard_replay
+EXPO_DASHBOARD_REPLAY=/path/to/fixture PYTHONPATH=.:tests python -m unittest test_dashboard_replay
+```
+
+The first command uses a small synthetic success/failure pair. The second plays
+the available R0/R1 pairs (at least two steps per episode) at 10 Hz from a
+canonical model-frame fixture with
+`source_episodes.json` and `<episode_index>/traj.hdf5`. It reads `saved_observation`,
+`action/cartesian_velocity` and `action/gripper_velocity`. Each eight-step chunk
+starts at a distinct recorded pose within its pair. The mock policy returns the
+recorded actions. Fixture episodes signal success at their last step.
+
+The test compares CLI and socket starts, disconnects and reconnects during a
+step, and checks actions, resets, eval JSONL and online transitions. It ignores
+wall-clock timing differences. It uses the eval worker in a thread with a local
+packet socket. Online FT uses the inference runner and checks the messages
+received by the colocated learner mailbox. No hardware, GPU inference,
+learner updates or live SSH forwarding are involved.
