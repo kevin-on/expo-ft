@@ -76,8 +76,9 @@ def pi05_init_train_state(
     *,
     resume: bool,
     is_target: bool = False,
+    inference_only: bool = False,
 ) -> tuple[training_utils.TrainState, Any]:
-    tx = _optimizer.create_optimizer(
+    tx = optax.identity() if inference_only else _optimizer.create_optimizer(
         config.optimizer, config.lr_schedule, weight_decay_mask=None
     )
 
@@ -104,9 +105,9 @@ def pi05_init_train_state(
             params=params,
             model_def=nnx.graphdef(model),
             tx=tx,
-            opt_state=tx.init(params.filter(config.trainable_filter)),
-            ema_decay=config.ema_decay,
-            ema_params=None if config.ema_decay is None else params,
+            opt_state=() if inference_only else tx.init(params.filter(config.trainable_filter)),
+            ema_decay=None if inference_only else config.ema_decay,
+            ema_params=None if inference_only or config.ema_decay is None else params,
         )
 
     train_state_shape = jax.eval_shape(init, init_rng)
@@ -498,6 +499,7 @@ class Pi05Agent(Model):
         init_rng: jax.random.PRNGKey,
         *,
         resume: bool = False,
+        inference_only: bool = False,
         data_sharding: Optional[jax.sharding.NamedSharding] = None,
         replicated_sharding: Optional[jax.sharding.NamedSharding] = None,
         default_prompt: Optional[str] = None,
@@ -510,7 +512,7 @@ class Pi05Agent(Model):
             init_rng,
             mesh,
             resume=resume,
-            is_target=False,
+            inference_only=inference_only,
         )
 
         agent = cls(

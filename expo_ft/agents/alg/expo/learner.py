@@ -1,10 +1,8 @@
 """EXPO-FT learner: Pi0.5 base policy + edit actor + critic (EXPOLearner)."""
 
 from functools import partial
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 import dataclasses
-
-import logging
 
 import flax
 import jax
@@ -14,24 +12,13 @@ import orbax.checkpoint as ocp
 from flax import struct
 from flax.training.train_state import TrainState
 
-from .ops import batch_encode, compute_q, sample_edit, scale_edit
+from .ops import init_networks, batch_encode, compute_q, sample_edit, scale_edit
 
 from expo_ft.agents.alg.agent import AgentLearner
 from expo_ft.agents.alg.batch_utils import prepare_critic_batch, prepare_actor_sampling_batch, CRITIC_CAMERA_KEYS
 from expo_ft.networks.temperature import Temperature
 from expo_ft.data.dataset import DatasetDict
-from expo_ft.distributions import TanhNormal
-from expo_ft.networks import (
-    MLP,
-    Ensemble,
-    MLPResNetV2,
-    StateActionValue,
-    subsample_image_ensemble,
-    PixelMultiplexer,
-    PixelEditMultiplexer,
-    BatchEncoder,
-)
-from expo_ft.networks.encoders import ResNetV2Encoder
+from expo_ft.networks import subsample_image_ensemble
 
 from expo_ft.utils.augmentation import make_data_augmentation_fn
 
@@ -212,21 +199,15 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
         actor_lr: float = 3e-4,
         critic_lr: float = 3e-4,
         temp_lr: float = 3e-4,
-        hidden_dims: Sequence[int] = (256, 256),
         discount: float = 0.99,
         tau: float = 0.005,
         num_qs: int = 2,
         num_min_qs: Optional[int] = None,
-        critic_dropout_rate: Optional[float] = None,
         critic_weight_decay: Optional[float] = None,
-        critic_layer_norm: bool = False,
         target_entropy: Optional[float] = None,
         adjust_target_entropy: Optional[bool] = False,
         entropy_scale: float = 1.0,
         init_temperature: float = 1.0,
-        use_pnorm: bool = False,
-        use_critic_resnet: bool = False,
-        actor_drop: Optional[float] = None,
         N: int = 32,
         batch_split: int = 1,
         encode_batch_split: int = 1,
@@ -234,13 +215,6 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
         edit_scale: float = 1.0,
         edit_action_xyzg: bool = False,
         actor_tau: float = 0.001,
-        include_state: bool = True,
-        latent_dim_image: int = 50,
-        latent_dim_state: int = 50,
-        encoder_stage_sizes: Tuple[int, int, int, int] = (2, 2, 2, 2),
-        encoder_num_filters: int = 64,
-        pixel_keys: Tuple[str, ...] = ("pixels",),
-        depth_keys: Tuple[str, ...] = (),
         resume: bool = False,
         replan_steps: int = 1,
         freeze_critic_encoder: bool = False,
@@ -256,12 +230,6 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
         action_dim = action_space.shape[-1]
         state_dim = states.shape[-1]
         full_action_dim = replan_steps * action_dim
-        observations = observation_space
-        actions = jnp.zeros((full_action_dim,))
-        print("observation shape: ", observations.shape)
-        print("action shape: ", actions.shape, "action horizon: ", action_horizon, "action dim: ", action_dim)
-        print("edit actor output size / q function input size: ", full_action_dim, " (replan_steps=", replan_steps, "* action_dim=", action_dim, ")")
-        print("states shape: ", states.shape)
 
         if target_entropy is None:
             if adjust_target_entropy:
@@ -269,24 +237,11 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
             else:
                 target_entropy = -full_action_dim / 2
 
-        rng = jax.random.PRNGKey(seed)
-        rng, actor_key, critic_key, temp_key = jax.random.split(rng, 4)
-        rng, encoder_key = jax.random.split(rng, 2)
-
-        encoder_cls = partial(
-            ResNetV2Encoder,
-            stage_sizes=encoder_stage_sizes,
-            num_filters=encoder_num_filters,
-        )
-
-        batch_encoder_def = BatchEncoder(
-            encoder_cls=encoder_cls,
-            latent_dim=latent_dim_image,
-            pixel_keys=pixel_keys,
-            depth_keys=depth_keys,
-        )
-
-        batch_encoder_params = batch_encoder_def.init(encoder_key, observations)["params"]
+        rng, temp_key, encoder_init, edit_init, critic_init = init_networks(
+            seed, observation_space, states, full_action_dim, num_qs, **kwargs)
+        batch_encoder_def, batch_encoder_params = encoder_init
+        edit_actor_def, edit_actor_params = edit_init
+        critic_def, critic_params = critic_init
         batch_encoder = TrainState.create(
             apply_fn=batch_encoder_def.apply,
             params=batch_encoder_params,
@@ -301,24 +256,6 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
             out_shardings=batch_encoder_sharding,
         )(batch_encoder)
 
-        critic_observations = jnp.ones((1, latent_dim_image))
-        critic_actions = jnp.expand_dims(actions, axis = 0)
-        critic_states = jnp.expand_dims(states, axis = 0)
-        critic_states_ext = critic_states
-        print("critic actions shape: ", critic_actions.shape)
-        print("critic states shape: ", critic_states.shape)
-
-        edit_actor_base_cls = partial(
-            MLP, hidden_dims=hidden_dims, dropout_rate=actor_drop, activate_final=True, use_pnorm=use_pnorm
-        )
-        edit_actor_cls= TanhNormal(edit_actor_base_cls, full_action_dim)
-        edit_actor_def = PixelEditMultiplexer(
-            network_cls=edit_actor_cls,
-            latent_dim=latent_dim_state,
-            include_state=include_state,
-        )
-
-        edit_actor_params = edit_actor_def.init(actor_key, jnp.ones((1, latent_dim_image)), actions=jnp.ones((1, full_action_dim)), p=critic_states)["params"]
         edit_actor = TrainState.create(
             apply_fn=edit_actor_def.apply,
             params=edit_actor_params,
@@ -333,29 +270,6 @@ class EXPOLearner(AgentLearner, struct.PyTreeNode):
             out_shardings=edit_actor_sharding,
         )(edit_actor)
 
-        if use_critic_resnet:
-            critic_base_cls = partial(
-                MLPResNetV2,
-                num_blocks=1,
-            )
-        else:
-            critic_base_cls = partial(
-                MLP,
-                hidden_dims=hidden_dims,
-                activate_final=True,
-                dropout_rate=critic_dropout_rate,
-                use_layer_norm=critic_layer_norm,
-                use_pnorm=use_pnorm,
-            )
-
-        critic_cls = partial(StateActionValue, base_cls=critic_base_cls)
-        critic_cls = partial(Ensemble, net_cls=critic_cls, num=num_qs)
-        critic_def = PixelMultiplexer(
-            network_cls=critic_cls,
-            latent_dim=latent_dim_state,
-            include_state=include_state,
-        )
-        critic_params = critic_def.init(critic_key, critic_observations, critic_actions, p=critic_states_ext)["params"]
         if critic_weight_decay is not None:
             tx = optax.adamw(
                 learning_rate=critic_lr,

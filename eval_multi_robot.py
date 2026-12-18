@@ -1,7 +1,6 @@
 """Evaluate SFT or a saved multi-robot EXPO run through the existing rollout clients."""
 import argparse
 import curses
-import dataclasses
 import json
 import logging
 from pathlib import Path
@@ -110,13 +109,13 @@ def load_policy(args, pi05, task, replan_steps):
 
     if args.policy == "sft":
         actor, state, _ = Pi05Agent.initialize(
-            sft_config, mesh, jax.random.PRNGKey(args.seed), resume=False,
+            sft_config, mesh, jax.random.PRNGKey(args.seed), inference_only=True,
             data_sharding=data_sharding, replicated_sharding=replicated,
             default_prompt=task.language_instruction,
             freeze_pi05_encoder=pi05.agent_kwargs.get("freeze_pi05_encoder", False),
         )
         actor.action_dim = action_dim
-        state = jax.device_put(dataclasses.replace(state, opt_state=()), actor.infer_sharding)
+        state = jax.device_put(state, actor.infer_sharding)
 
         def sample(rng, observation):
             key, rng = jax.random.split(rng)

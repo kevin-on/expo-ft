@@ -5,9 +5,9 @@ from flax import nnx, struct
 import jax
 import jax.numpy as jnp
 
-from expo_ft.agents.alg.batch_utils import extract_critic_fields
+from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS, extract_critic_fields
 from expo_ft.networks import subsample_image_ensemble
-from .ops import batch_encode, compute_q, sample_edit
+from .ops import init_networks, batch_encode, compute_q, sample_edit
 
 
 class EXPOPolicy(struct.PyTreeNode):
@@ -32,6 +32,41 @@ class EXPOPolicy(struct.PyTreeNode):
     resize_size: int | None = struct.field(pytree_node=False)
     freeze_encoder: bool = struct.field(pytree_node=False)
     critic_camera_keys: tuple = struct.field(pytree_node=False)
+
+    @classmethod
+    def create(cls, pi05, task, seed, replan_steps):
+        """Initialize a rollout worker from the same SFT base, without constructing a learner."""
+        from expo_ft.agents.vla.pi05 import Pi05Agent
+        from openpi.training import sharding
+
+        config, options = pi05.train_config, pi05.agent_kwargs
+        if not 0 < replan_steps <= config.model.action_horizon:
+            raise ValueError("Require 0 < replan_steps <= model action horizon")
+        mesh = sharding.make_mesh(1)
+        freeze_encoder = options.get("freeze_pi05_encoder", False)
+        init_rng, _ = jax.random.split(jax.random.PRNGKey(seed))
+        actor, state, _ = Pi05Agent.initialize(
+            config, mesh, init_rng, inference_only=True,
+            default_prompt=task.language_instruction, freeze_pi05_encoder=freeze_encoder,
+        )
+        actor.action_dim = config.data.output_action_dim
+        actor.state_dim = config.model.action_dim
+        cameras = tuple(task.get("critic_camera_keys", CRITIC_CAMERA_KEYS))
+        size = pi05.resize_size
+        num_qs = options.get("num_qs", 2)
+        _, _, (encoder, encoder_params), (edit, edit_params), (critic, critic_params) = init_networks(
+            seed, jnp.zeros((size, size, 3 * len(cameras)), jnp.uint8),
+            jnp.zeros(actor.state_dim), replan_steps * actor.action_dim, **options)
+        policy = cls(
+            actor=actor, actor_state=state, encode=encoder.apply, batch_encoder=encoder_params,
+            edit=edit.apply, edit_actor=edit_params, score=critic.apply, target_critic=critic_params,
+            N=options.get("N", 32), n_edit_samples=options.get("n_edit_samples", 0),
+            edit_scale=options.get("edit_scale", 1.0), edit_action_xyzg=task.edit_action_xyzg,
+            num_qs=num_qs, num_min_qs=options.get("num_min_qs"), action_dim=actor.action_dim,
+            state_dim=actor.state_dim, replan_steps=replan_steps, action_horizon=config.model.action_horizon,
+            resize_size=size, freeze_encoder=freeze_encoder, critic_camera_keys=cameras,
+        )
+        return jax.device_put(policy, actor.infer_sharding)
 
     @classmethod
     def from_learner(cls, learner):
