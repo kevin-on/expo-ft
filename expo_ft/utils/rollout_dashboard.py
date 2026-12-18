@@ -56,6 +56,7 @@ class RolloutDashboard:
         self.states = [dict(status="connecting", steps=0, completed=0, successes=0,
                             last="-", transitions=0, seconds=0., started=None, human=0,
                             attempt_transitions=0) for _ in range(num_robot)]
+        self.recent = [[] for _ in range(num_robot)]
         self.metrics = [RolloutMetrics() for _ in range(num_robot)]
         self.fd = None
         self.thread = None
@@ -237,7 +238,7 @@ class RolloutDashboard:
             state['attempt_transitions'] += int(trainable)
             self.total_transitions += int(trainable)
 
-    def episode_done(self, robot, success):
+    def episode_done(self, robot, success, initial_id=None):
         with self.condition:
             state = self.states[robot]
             if state['status'] == 'discarding':
@@ -246,6 +247,10 @@ class RolloutDashboard:
             state.update(status="done", last="success" if success else "failure", started=None)
             state["completed"] += 1
             state["successes"] += int(bool(success))
+            self.recent[robot].append(dict(episode=state["completed"], success=bool(success),
+                steps=state["steps"], human=state["human"], initial_id=initial_id,
+                policy=self.policy, round=self.round))
+            self.recent[robot] = self.recent[robot][-4:]
             return True
 
     def discard_requested(self, robot):
@@ -274,7 +279,7 @@ class RolloutDashboard:
         with self.condition:
             robots = {}
             for index, state in enumerate(self.states):
-                row = state.copy()
+                row = dict(state, recent=list(self.recent[index]))
                 started = row.pop('started')
                 if started is not None:
                     row['seconds'] = time.monotonic() - started

@@ -238,6 +238,7 @@ class EnvClient:
         """Read the fresh initial observation without running termination checks."""
         self._last_info = None
         response = self._call_operation("start_episode", {"env_id": env_id})
+        self.initial_id = response.get("initial_id")
         guard = response.get('reset_guard', {'state': 'ready'})
         if guard['state'] != 'ready':
             # Outside _call_operation: preserve the connection and environment.
@@ -349,6 +350,10 @@ class EnvClientWrapper:
         if self.env_id is None:
             self.env_id, self.task_description = self.client.create_env(self.env_creation_request)
         return self.client.reset_only(self.env_id)
+
+    @property
+    def initial_id(self):
+        return getattr(self.client, "initial_id", None)
 
     def start_episode(self):
         if self.recover or self.env_id is None:

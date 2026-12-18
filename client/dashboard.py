@@ -2,12 +2,14 @@
 
 import logging
 import threading
+import uuid
 
 
 class Dashboard:
     def __init__(self):
         self._lock = threading.Lock()
         self._environments = {}
+        self._initial = {}
 
     def register(self, env_id, env):
         # READY may precede the first observation. Start the configured producer
@@ -23,13 +25,39 @@ class Dashboard:
         with self._lock:
             self._environments.clear()
 
-    def request(self, action, view=None):
+    def remember_start(self, env_id, env):
+        """Retain the owned, physical side image. Encoding stays off the RPC thread."""
+        raw = getattr(env, "prev_obs", None)
+        if not raw:
+            return None
+        frame = raw.get("image", {}).get(env.side_camera_id)
+        if frame is None:
+            return None
+        metadata = getattr(env, "observation_metadata", {})
+        key = uuid.uuid4().hex
+        info = dict(environment_id=env_id, camera_id=env.side_camera_id, initial_id=key,
+                    frame_timestamp_ms=metadata.get("frame_received_ms", {}).get("side"),
+                    buffer_sequence=metadata.get("buffer_sequence"))
+        with self._lock:
+            self._initial[key] = (frame, info)
+            if len(self._initial) > 4:
+                self._initial.pop(next(iter(self._initial)))
+        return key
+
+    def request(self, action, view=None, initial_id=None):
+        if initial_id is not None and (action != "frame" or view != "side"):
+            raise ValueError("Initial frame requires the physical side view")
         if action == "status":
             if view is not None:
                 raise ValueError("status takes no arguments")
             return {"state": self.robot_state()}, b""
         if action == "frame":
-            frame, meta = self.camera_frame(view)
+            if initial_id is None:
+                frame, meta = self.camera_frame(view)
+            else:
+                with self._lock:
+                    frame, stored = self._initial[initial_id]
+                    meta = stored.copy()
             match frame.shape:
                 case _, _, 3:
                     pixel_format = "BGR"

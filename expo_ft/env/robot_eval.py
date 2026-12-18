@@ -34,10 +34,11 @@ class RobotEvaluation:
         self.discard_requests = {r: threading.Event() for r in envs}
         self.completed = {r: [] for r in envs}
         self.undo_available = {r: False for r in envs}
+        self.recent = {r: [] for r in envs}
 
     def snapshot(self):
         with self.lock:
-            return {r: dict(s, undo_available=self.undo_available[r], **self.metrics[r].snapshot(active=s['status']=='running'))
+            return {r: dict(s, recent=list(self.recent[r]), undo_available=self.undo_available[r], **self.metrics[r].snapshot(active=s['status']=='running'))
                     for r,s in self.states.items()}
 
     def state(self, robot, *, timing=None, **values):
@@ -134,6 +135,7 @@ class RobotEvaluation:
             with self.lock:
                 number, success = self.completed[robot].pop()
                 previous = self.completed[robot]
+                self.recent[robot].pop()
                 state = self.states[robot]
                 state.update(episodes=state['episodes']-1, successes=state['successes']-int(success),
                              last=previous[-1][1] if previous else None, steps=0, status='ready',
@@ -244,6 +246,9 @@ class RobotEvaluation:
                 state.update(status='resetting', episodes=state['episodes']+1,
                              successes=state['successes']+int(success), last=bool(success))
                 self.completed[robot].append((number, bool(success)))
+                self.recent[robot].append(dict(episode=number, success=bool(success), steps=step,
+                    human=human_steps, initial_id=getattr(env, 'initial_id', None)))
+                self.recent[robot] = self.recent[robot][-4:]
                 self.undo_available[robot] = True
             self.results.put(row)
             self.reset(robot)  # Each finished robot resets independently; next round still needs Space.

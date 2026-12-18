@@ -430,7 +430,7 @@ def run_inference(flags, agent=None, env_factory=None, *, channel=None,
                     dashboard.step(robot, step + 1, record['is_hil'], trainable=not record.get('is_handoff', False),
                                    timing=timing)
             def end(robot, length, success):
-                if dashboard is not None and dashboard.episode_done(robot, success) is False:
+                if dashboard is not None and dashboard.episode_done(robot, success, getattr(envs[robot], 'initial_id', None)) is False:
                     return False
                 channel.send('episode_end', key(session, round_id, robot),
                              {'version': version, 'attempt': attempts[robot], 'length': length, 'success': bool(success)})

@@ -63,6 +63,21 @@ class DashboardTests(unittest.TestCase):
             call.snapshot("w_right", after_ms=None),
         ])
 
+    def test_initial_side_image_is_keyed_by_attempt(self):
+        ids = []
+        for i in range(5):
+            frame = np.full((3, 4, 4), i, np.uint8)
+            self.env.prev_obs = {"image": {"s_left": frame}}
+            ids.append(self.dashboard.remember_start("r1", self.env))
+        self.dashboard.clear()
+        with self.assertRaises(KeyError):
+            self.dashboard.request("frame", "side", ids[0])
+        for i in range(1, 5):
+            header, image = self.dashboard.request("frame", "side", ids[i])
+            self.assertEqual(image, bytes([i]) * 48)
+            self.assertEqual(header["frame"]["initial_id"], ids[i])
+        self.reader.snapshot.assert_not_called()
+
     def test_disconnect_during_capture_drops_the_old_frame(self):
         def reconnect(*args, **kwargs):
             self.dashboard.clear()

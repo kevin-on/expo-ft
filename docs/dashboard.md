@@ -137,3 +137,12 @@ The active eval worker reports its archive directory name as worker.run_id and
 per-robot undo_available. Online reports run_id (the training run name).
 These fields let a WS observer associate sidecar records with a run. A discard
 request still follows the worker's current state at execution time.
+
+With dashboard sockets enabled on both sides, each successful start_episode
+keeps the physical side image from the first observation on WS. No additional
+camera read occurs. Each robot's recent list holds up to four completed
+results with episode, steps, human, success and initial_id. Fetch
+{"action":"frame","view":"side","initial_id":"..."} on that robot's socket.
+Only an exact match is returned. Four attempts are retained on the WS client,
+so a long disconnect or client shutdown can lose images. Eval undo removes
+the result. Live previews still use frame without initial_id.

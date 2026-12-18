@@ -361,6 +361,8 @@ async def _handle_environment_request(websocket, dashboard=None):
                                 begin_episode()
                             response.update(observation=_model_observation(env, env.get_observation()),
                                             observation_metadata=getattr(env, "observation_metadata", {}))
+                            if dashboard is not None:
+                                response["initial_id"] = dashboard.remember_start(env_id, env)
                     await websocket.send(packer.pack(response))
 
                 elif operation == "discard_episode":
