@@ -3,9 +3,11 @@
 0: robot0 pose -> mirrored robot1 pose; 1: robot1 -> mirrored robot0.
 r: robot0 joint reset; t: robot1 joint reset; q/Ctrl+C: exit and attempt hold.
 g/h: enter robot0/1 absolute XYZ in meters; Enter moves, Esc cancels.
+x/y/z: toggle SpaceMouse translation axes for BOTH robots (default all ON).
+Axis toggles do not constrain reset, mirror or entered XYZ moves.
 No cameras or automatic initial reset. --use-bounds limits teleop XYZ targets
 using each JSON's bounds; joint resets and motion trajectories are not constrained.
-Controllers are reused unless --launch-controllers is explicitly passed.
+The NUC launcher manages the controllers for both robots.
 --keep-vertical actively aligns tool +Z with base -Z, including at startup.
 """
 import argparse
@@ -20,6 +22,7 @@ from scipy.spatial.transform import Rotation
 import zerorpc
 
 from client import teleop_spacemouse as single
+from client.real_utils.spacemouse import gripper_velocity
 from client.real_utils.vertical_control import VERTICAL_ROT_STEP, rotation_step, vertical_orientation
 
 
@@ -63,6 +66,7 @@ class Robot:
         self.command, self.reader = command, reader
         self.state, self.received_at = None, None
         self.action = np.zeros(7)
+        self.axes_enabled = np.ones(3, dtype=bool)
         self.input_at = None
         self.last_report, self.last_report_at = None, None
         self.pending = None
@@ -76,6 +80,7 @@ class Robot:
         self.vertical_rpy = None
         self.vertical_xyz = None
         self.vertical_translating = False
+        self.gripper_active = False
         self.bounds = getattr(config, 'bounds', None)
         self.bounds_note = ''
 
@@ -137,27 +142,37 @@ class Robot:
         pose = self.control_state()
         if self.vertical_rpy is None:
             self.vertical_rpy = vertical_orientation(pose[3:])
-        translating = bool(np.any(self.action[:3]))
+        linear = self.action[:3] * self.axes_enabled
+        translating = bool(np.any(linear))
         if translating:
-            linear = self.action[:3] / max(1., np.linalg.norm(self.action[:3]))
+            linear /= max(1., np.linalg.norm(linear))
             # Same XYZ step as the existing normalized cartesian_velocity path.
-            self.vertical_xyz = pose[:3] + linear * DROID_MAX_LIN_DELTA
+            held = pose[:3] if self.vertical_xyz is None else self.vertical_xyz
+            self.vertical_xyz = np.where(self.axes_enabled,
+                                         pose[:3] + linear * DROID_MAX_LIN_DELTA, held)
         elif self.vertical_xyz is None or self.vertical_translating:
             # Release at the measured position, not the previous forward target.
             self.vertical_xyz = pose[:3].copy()
         self.vertical_translating = translating
         self.vertical_xyz = self.limit_xyz(pose[:3], self.vertical_xyz)
-        target = np.r_[self.vertical_xyz, rotation_step(pose[3:], self.vertical_rpy), self.action[6]]
+        target = np.r_[self.vertical_xyz, rotation_step(pose[3:], self.vertical_rpy)]
         self.target = ('vertical pose', np.r_[self.vertical_xyz, self.vertical_rpy])
         self.needs_hold = True
         self.mode = 'vertical teleop' if translating else 'vertical hold'
-        self.command.update_command(target, action_space='cartesian_position',
-                                    gripper_action_space='velocity', blocking=False)
+        # On release, send zero velocity once. Subsequent corrections are arm-only.
+        if self.action[6] or self.gripper_active:
+            self.command.update_command(np.r_[target, self.action[6]], action_space='cartesian_position',
+                                        gripper_action_space='velocity', blocking=False)
+        else:
+            self.command.update_pose(target, velocity=False, blocking=False)
+        self.gripper_active = bool(self.action[6])
 
     def tick(self, mouse, now):
-        self.action = single.action_from_state(mouse, self.config)
+        self.action[:6] = single.axes_from_state(mouse, self.config)
         if self.keep_vertical:
             self.action[3:6] = 0.  # Ignore manual rotation; feedback supplies correction.
+        active = any(mouse.buttons) or np.any(self.action[:3] * self.axes_enabled) or np.any(self.action[3:6])
+        self.action[6] = gripper_velocity(mouse.buttons) if active else 0.
         self.input_at = now
         if mouse.t != self.last_report:
             self.last_report, self.last_report_at = mouse.t, now
@@ -179,8 +194,10 @@ class Robot:
         if self.keep_vertical:
             self.vertical_tick()
             return
-        if np.any(self.action):
-            action = self.action.copy()
+        # Keep raw input for release/timeout checks; mask only teleop commands.
+        action = self.action.copy()
+        action[:3] *= self.axes_enabled
+        if np.any(action):
             if self.bounds is not None:
                 current = self.control_state()[:3]
                 linear = action[:3] / max(1., np.linalg.norm(action[:3]))
@@ -220,7 +237,15 @@ class Robot:
 
 
 def request_move(robots, key, now):
-    """Only the destination gets a fixed pose target; no continuous following."""
+    """Handle shared axis toggles and one-shot pose/reset requests."""
+    if key in ('x', 'y', 'z'):
+        axis = 'xyz'.index(key)
+        enabled = not robots[0].axes_enabled[axis]
+        for robot in robots:
+            robot.axes_enabled[axis] = enabled
+            # Capture the measured position on the next vertical control tick.
+            robot.vertical_xyz = None
+        return f'Both robots: SpaceMouse {key.upper()} {"ON" if enabled else "OFF"}.'
     if key in ('0', '1'):
         source = int(key)
         destination = 1 - source
@@ -304,6 +329,10 @@ def draw(screen, robots, message, xyz_input=None):
     rows = [f'Two-robot teleop | physical base coordinates | {bounds_label}',
             '0: mirror 0->1  1: mirror 1->0  r: reset 0  t: reset 1  q: quit',
             'g: enter XYZ for robot0  h: enter XYZ for robot1 (meters, physical base frame)',
+            'SpaceMouse axes BOTH: ' + '  '.join(
+                f'{axis}[{"ON" if enabled else "OFF"}]'
+                for axis, enabled in zip('XYZ', robots[0].axes_enabled))
+            + ' | x/y/z toggle (reset/mirror/XYZ exempt)',
             message]
     if xyz_input is not None:
         index, text = xyz_input
@@ -397,8 +426,6 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--robot0-config', required=True)
     parser.add_argument('--robot1-config', required=True)
-    parser.add_argument('--launch-controllers', action='store_true',
-                        help="Start/restart both configured robots' arm and gripper controllers.")
     parser.add_argument('--keep-vertical', action='store_true',
                         help='Actively keep tool +Z toward base -Z; ignore mouse rotation. '
                              'Starts correcting immediately; reset is an exception, then alignment resumes.')
@@ -410,8 +437,7 @@ def parse_args(argv=None):
     parser.add_argument('--deadzone', type=float, default=.05)
     args = parser.parse_args(argv)
     configs = [single.parse_args(['--robot-config', path, '--max-lin-vel', str(args.max_lin_vel),
-               '--max-rot-vel', str(args.max_rot_vel), '--deadzone', str(args.deadzone)]
-               + (['--launch-controllers'] if args.launch_controllers else []))
+               '--max-rot-vel', str(args.max_rot_vel), '--deadzone', str(args.deadzone)])
                for path in (args.robot0_config, args.robot1_config)]
     for config in configs:
         config.keep_vertical = args.keep_vertical
@@ -437,15 +463,14 @@ def run(configs):
     with ExitStack() as cleanup:
         devices = []
         for config in configs:
-            device = single.open_spacemouse(config.device_number, config.device_path)
+            device = single.open_spacemouse(config.device_number, config.device_path, config.device_model)
             cleanup.callback(device.close)
             devices.append(device)
         if devices[0].device.path == devices[1].device.path:
             raise ValueError('Both configs resolved to the same SpaceMouse')
         robots = []
         for i, (config, device) in enumerate(zip(configs, devices)):
-            command = single.ServerInterface(ip_address=config.nuc_ip, port=config.server_port,
-                                             launch=config.launch_controllers)
+            command = single.ServerInterface(ip_address=config.nuc_ip, port=config.server_port)
             cleanup.callback(command.server.close)
             # NUC may serialize state reads behind a blocking trajectory. Keep the
             # UI responsive and mark old state STALE, rather than aborting a reset.

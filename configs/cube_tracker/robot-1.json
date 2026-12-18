@@ -21,24 +21,24 @@
   ],
   "plate_corners_px": [
     [
-      1096.1210875420227,
-      753.9245204045704
+      1086.2533251214759,
+      766.6447406886315
     ],
     [
-      1350.1054279549546,
-      880.9197498387168
+      1347.4477619978866,
+      904.0911771503211
     ],
     [
-      1105.1045941922828,
-      1016.1770479036966
+      1085.6720639064072,
+      1051.6943375172514
     ],
     [
-      859.9811463620379,
-      831.2071216532133
+      837.0803758450913,
+      848.7083355060342
     ]
   ],
   "corner_order": "A far, B right, C near, D left; manually selected near inner floor boundary on first frame",
-  "calibration_id": "29838012_left-corners-f3e226060170",
+  "calibration_id": "29838012_left-corners-db573bb6481a",
   "camera_id": "29838012_left",
   "image_size": [
     1920,
@@ -65,12 +65,12 @@
     "method": "four-corner-cube-silhouettes",
     "dimensions_source": "known-inner-plate",
     "contour_rmse_px": [
-      0.9210437866991737,
-      0.812696596040274,
-      0.9987397274944425,
-      0.7942900393971825
+      0.9500573732931132,
+      0.8614299942950938,
+      1.242964891621777,
+      1.0124467590381192
     ],
     "cube_size_mm": 30.0
   },
-  "calibration_source_root": "/scr/kevinon/workspace/expo-ft-fork/data/cube-positions/r2-1008xy-sftm40-2k-demo20-u3-1012-1139"
+  "calibration_source_root": "/scr/kevinon/data/pick_cube_balance_1213/cube-records"
 }

@@ -61,7 +61,7 @@ class DroidEnv(RobotEnv):
             raise ValueError('reset_joint_tolerance_rad must be finite and positive')
         self.video_encoder_threads = video_encoder_threads
         robot_kwargs = {key: kwargs[key] for key in (
-            "robot_server_ip", "robot_server_port", "launch_controller", "camera_serials",
+            "robot_server_ip", "robot_server_port", "camera_serials",
             "wrist_camera_serial", "camera_kwargs",
         ) if key in kwargs}
         self.camera_crops = camera_crops or {}

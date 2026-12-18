@@ -5,6 +5,10 @@ import numpy as np
 import pyspacemouse
 from typing import Tuple
 
+def gripper_velocity(buttons):
+    return 1.0 if len(buttons) > 0 and buttons[0] else -1.0
+
+
 class SpaceMousePolicy:
     def __init__(self, max_lin_vel=1, max_rot_vel=1, device_number=0, device_path=None):
         self.movement_enabled = False
@@ -40,12 +44,7 @@ class SpaceMousePolicy:
         lin_vel = raw_action[:3] * self.max_lin_vel
         rot_vel = raw_action[3:6] * self.max_rot_vel
         
-        # Gripper control: button 0 typically controls gripper
-        # 1.0 = open, -1.0 = close (matching VRPolicy convention)
-        if len(buttons) > 0 and buttons[0]:
-            gripper_vel = 1.0  # Close gripper
-        else:
-            gripper_vel = -1.0   # Open gripper
+        gripper_vel = gripper_velocity(buttons)
         
         # Concatenate to 7D action
         action = np.concatenate([lin_vel, rot_vel, [gripper_vel]])

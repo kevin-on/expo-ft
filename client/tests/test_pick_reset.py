@@ -53,18 +53,18 @@ class PickResetTests(unittest.TestCase):
 
     def test_physical_middle_half_and_reset_pose_are_used_for_both_robots(self):
         original = self.pose.copy()
-        for robot, ymin, ymax in ((0, -.1925, -.0875), (1, .0875, .1925)):
+        for robot, ymin, ymax in ((0, -.1725, -.0875), (1, .0875, .1725)):
             with self.subTest(robot=robot):
                 self.rpc.reset_mock()
                 self.lift.reset_mock()
                 env = self.env(robot)
                 self.success(env)
-                target_xy = [.40375, ymax]
+                target_xy = [.42125, ymax]
                 with patch.object(droid_env.np.random, 'uniform', return_value=target_xy) as sample:
                     env.reset(return_observation=False)
                 low, high = sample.call_args.args
-                np.testing.assert_allclose(low, [.40375, ymin])
-                np.testing.assert_allclose(high, [.50125, ymax])
+                np.testing.assert_allclose(low, [.42125, ymin])
+                np.testing.assert_allclose(high, [.51375, ymax])
                 command = self.rpc.update_pose.call_args
                 np.testing.assert_allclose(command.args[0], [*target_xy, *original[2:]])
                 self.assertEqual(command.kwargs, dict(velocity=False, blocking=True))

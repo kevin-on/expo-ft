@@ -111,7 +111,7 @@ class TeleopTests(unittest.TestCase):
              patch.object(teleop, "ServerInterface", return_value=self.robot) as interface, \
              patch.object(teleop, "teleoperate") as loop, redirect_stdout(io.StringIO()):
             teleop.run(self.args)
-        interface.assert_called_once_with(ip_address=self.args.nuc_ip, port=4242, launch=False)
+        interface.assert_called_once_with(ip_address=self.args.nuc_ip, port=4242)
         self.robot.launch_controller.assert_not_called()
         self.robot.launch_robot.assert_not_called()
         self.robot.update_command.assert_not_called()
@@ -133,16 +133,6 @@ class TeleopTests(unittest.TestCase):
         device.close.assert_called_once()
         self.robot.server.close.assert_called_once()
 
-    def test_controller_start_requires_explicit_flag(self):
-        self.args.launch_controllers = True
-        with patch.object(teleop, "open_spacemouse"), \
-             patch.object(teleop, "ServerInterface", return_value=self.robot) as interface, \
-             patch.object(teleop, "teleoperate"), redirect_stdout(io.StringIO()):
-            teleop.run(self.args)
-        interface.assert_called_once_with(ip_address=self.args.nuc_ip, port=4242, launch=True)
-        self.robot.launch_controller.assert_not_called()
-        self.robot.launch_robot.assert_not_called()
-
     def test_robot_configs_route_matching_mouse_and_server(self):
         root = Path(teleop.__file__).resolve().parents[1]
         for index, port in ((0, 4242), (1, 4243)):
@@ -154,8 +144,8 @@ class TeleopTests(unittest.TestCase):
                      patch.object(teleop, "ServerInterface", return_value=self.robot) as interface, \
                      patch.object(teleop, "teleoperate"), redirect_stdout(io.StringIO()):
                     teleop.run(args)
-                mouse.assert_called_once_with(0, path)
-                interface.assert_called_once_with(ip_address="172.16.0.1", port=port, launch=False)
+                mouse.assert_called_once_with(0, path, args.device_model)
+                interface.assert_called_once_with(ip_address="172.16.0.1", port=port)
 
     def test_cli_selection_overrides_config_path(self):
         root = Path(teleop.__file__).resolve().parents[1]
@@ -183,6 +173,22 @@ class TeleopTests(unittest.TestCase):
             enum.return_value.find.return_value = [hid]
             self.assertIs(teleop.open_spacemouse(0, hid.path), open_device.return_value)
             open_device.assert_called_once_with(device="SpaceMouse Wireless", path=hid.path)
+
+    def test_wireless_decoder_on_receiver_without_another_wireless_device(self):
+        hid = Mock(path="/dev/hidraw4", vendor_id=0x256f, product_id=0xc652,
+                   serial_number="")
+        with patch.object(teleop.pyspacemouse, "Enumeration") as enum:
+            enum.return_value.find.return_value = [hid]
+            device = teleop.open_spacemouse(0, hid.path, "SpaceMouse Wireless")
+        self.assertIs(device.device, hid)
+        hid.open.assert_called_once_with()
+        hid.set_nonblocking.assert_called_once_with(True)
+        for bits, buttons, gripper in [(0, [0, 0], 0), (1, [1, 0], 1),
+                                        (2, [0, 1], -1), (3, [1, 1], 0)]:
+            device.process([3, bits] + [0] * 11)
+            self.assertEqual(list(device.tuple_state.buttons), buttons)
+            self.assertEqual(teleop.action_from_state(device.tuple_state, self.args)[-1], gripper)
+        device.close()
 
     def test_bad_path_never_falls_back_to_another_mouse(self):
         for devices in ([], [SimpleNamespace(path="/dev/hidraw0", vendor_id=0xffff, product_id=0xffff)]):

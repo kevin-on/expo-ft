@@ -145,9 +145,16 @@ Commands are in [Experiment operations](operations.md#collection-teleoperation-a
 This section describes behavior and controls. Hardware access requires authorization/readiness.
 
 
-Teleop attaches to running arm/gripper controllers by default; `--launch-controllers`
-is explicit controller initialization. Startup retains the current pose rather
-than resetting automatically. Single-robot `r` + Enter resets to configured joints.
+Start the arm and gripper controllers with the isolated NUC launcher before
+collection or teleop. Both clients attach to the running controllers.
+Teleop starts at the current pose. Press `r` + Enter in single-robot teleop
+to reset to the configured joints.
+
+In two-robot teleop, `x`, `y` and `z` toggle SpaceMouse translation along each
+physical base axis for both robots. All three start enabled. The toggles apply
+in normal and `--keep-vertical` modes. Reset, mirror, entered XYZ moves,
+rotation and gripper commands are unaffected.
+
 Two-robot commands: `0` mirrors pose 0→1, `1` mirrors pose 1→0, `r` resets 0,
 `t` resets 1, `q` exits. `g` opens absolute XYZ entry for robot0; `h` for robot1.
 Enter three meter values separated by spaces or commas (e.g. `0.4525 -0.140 0.275`),

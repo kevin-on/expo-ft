@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from copy import deepcopy
 import math
 import json
 import os
@@ -34,9 +35,6 @@ def parse_args(argv=None):
                         help="Normalized rotation scale, not rad/s (default: 0.1).")
     parser.add_argument("--deadzone", type=float, default=0.05,
                         help="Ignore small axis inputs (default: 0.05).")
-    parser.add_argument("--launch-controllers", action="store_true",
-                        help="Explicitly start/restart this server's arm and gripper "
-                             "controllers; normally reuse the running controllers.")
     parser.add_argument("--measure-bounds", action="store_true",
                         help="Display live robot-base XYZ in meters (same coordinates as config.bounds).")
     args = parser.parse_args(argv)
@@ -74,6 +72,9 @@ def parse_args(argv=None):
     if args.device_path is None and args.device_number is None:
         args.device_path = config.get("spacemouse_device_path")
         args.device_number = config.get("spacemouse_device_number", 0)
+    args.device_model = config.get("spacemouse_model") if args.device_path is not None else None
+    if args.device_model is not None and args.device_model not in pyspacemouse.device_specs:
+        parser.error(f"Unsupported SpaceMouse model: {args.device_model}")
     if args.device_number is None:
         args.device_number = 0
     if type(args.server_port) is not int or not 1 <= args.server_port <= 65535:
@@ -93,12 +94,19 @@ def parse_args(argv=None):
     return args
 
 
-def open_spacemouse(device_number, device_path=None):
+def open_spacemouse(device_number, device_path=None, device_model=None):
     if device_path is not None:
         hid = next((dev for dev in pyspacemouse.Enumeration().find()
                     if dev.path == device_path), None)
         if hid is None:
             raise ValueError(f"SpaceMouse HID path not found: {device_path}")
+        if device_model is not None:
+            # The USB receiver ID identifies the transport, not the paired mouse.
+            device = deepcopy(pyspacemouse.device_specs[device_model])
+            device.device = hid
+            device.open()
+            hid.set_nonblocking(True)
+            return device
         name = next((name for name, spec in pyspacemouse.device_specs.items()
                      if (hid.vendor_id, hid.product_id) == tuple(spec.hid_id)), None)
         if name is None:
@@ -121,7 +129,7 @@ def open_spacemouse(device_number, device_path=None):
     return device
 
 
-def action_from_state(state, args):
+def axes_from_state(state, args):
     # Same axis mapping as client.real_utils.spacemouse.SpaceMouseExpert.
     axes = np.array([-state.y, state.x, state.z, -state.roll, -state.pitch, -state.yaw],
                     dtype=np.float64)
@@ -130,11 +138,16 @@ def action_from_state(state, args):
     axes[np.abs(axes) < args.deadzone] = 0.0
     axes[:3] *= args.max_lin_vel
     axes[3:] *= args.max_rot_vel
+    return np.clip(axes, -1.0, 1.0)
+
+
+def action_from_state(state, args):
+    axes = axes_from_state(state, args)
     buttons = state.buttons
     close = bool(buttons[0]) if len(buttons) > 0 else False
     open_ = bool(buttons[1]) if len(buttons) > 1 else False
     # Neither/both buttons: hold. Unlike collection, release does not open the gripper.
-    return np.clip(np.r_[axes, int(close) - int(open_)], -1.0, 1.0)
+    return np.r_[axes, int(close) - int(open_)]
 
 
 def hold_current_pose(robot):
@@ -229,24 +242,17 @@ def teleoperate(robot, device, args):
 
 def run(args):
     with ExitStack() as cleanup:
-        device = open_spacemouse(args.device_number, args.device_path)
+        device = open_spacemouse(args.device_number, args.device_path, args.device_model)
         cleanup.callback(device.close)
         print(f"SpaceMouse: {device.device.path} -> DROID {args.nuc_ip}:{args.server_port}", flush=True)
-        if args.launch_controllers:
-            print("Starting this NUC server's arm/gripper controllers...", flush=True)
-        else:
-            print("Attaching to running arm/gripper controllers...", flush=True)
+        print("Attaching to running arm/gripper controllers...", flush=True)
         try:
-            # In the fork, launch=False already attaches the robot interfaces.
-            # launch=True must start controllers BEFORE attempting that attachment.
-            robot = ServerInterface(ip_address=args.nuc_ip, port=args.server_port,
-                                    launch=args.launch_controllers)
+            robot = ServerInterface(ip_address=args.nuc_ip, port=args.server_port)
             cleanup.callback(robot.server.close)
             state, _ = robot.get_robot_state()
         except Exception as exc:
             raise RuntimeError(
                 "Cannot read robot state. Check the NUC server/controllers. "
-                "Use --launch-controllers only if you intend to start/restart them. "
                 f"Server error: {exc}"
             ) from exc
         print("Current joints:", np.round(state["joint_positions"], 4), flush=True)

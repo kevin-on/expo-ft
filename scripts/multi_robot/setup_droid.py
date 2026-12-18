@@ -9,7 +9,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "https://github.com/kevin-on/droid.git"
-REVISION = "5f9df37cf10153868a2f05eab43d6c32a68801bc"
+REVISION = "c6ee1f909ba2e24bc45aac7d150b0004f90a0762"
 
 
 def install_checkout(target, source=REPOSITORY):

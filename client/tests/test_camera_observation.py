@@ -27,7 +27,7 @@ class CameraObservationTests(unittest.TestCase):
         self.config = dict(camera_serials=['side', 'wrist'], wrist_camera_serial='wrist',
                            side_camera_id='side_left', wrist_camera_id='wrist_left',
                            image_size=(180, 320), language_instruction='test',
-                           launch_controller=False, control_hz=12.5)
+                           control_hz=12.5)
 
     def test_async_video_defers_preparation_and_preserves_frames_across_episodes(self):
         preparing, release = threading.Event(), threading.Event()
@@ -135,9 +135,9 @@ class CameraObservationTests(unittest.TestCase):
                     config['side_camera_id']: side, config['wrist_camera_id']: wrist}}, {})
                 with patch('droid.robot_env.RobotEnv.__init__', autospec=True,
                            side_effect=RobotEnv.__init__) as initialize:
-                    env = DroidEnv(**config, image_size=(180, 320), launch_controller=False)
+                    env = DroidEnv(**config, image_size=(180, 320))
                 try:
-                    self.assertTrue({'robot_ip', 'robot_port', 'gripper_port', 'gripper_device'}
+                    self.assertTrue({'robot_ip', 'robot_port', 'gripper_port', 'gripper_device', 'launch_controller'}
                                     .isdisjoint(initialize.call_args.kwargs))
                     views = {}
                     for camera_id in (config['side_camera_id'], config['wrist_camera_id']):

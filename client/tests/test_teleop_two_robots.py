@@ -34,6 +34,88 @@ def make_robot(index):
     return robot
 
 
+class AxisToggleTests(unittest.TestCase):
+    def test_all_axes_default_on_and_toggle_applies_to_both(self):
+        robots = [make_robot(i) for i in (0, 1)]
+        for robot in robots:
+            self.assertTrue(robot.axes_enabled.all())
+        for axis, key in enumerate('xyz'):
+            dual.request_move(robots, key, time.monotonic())
+            for robot in robots:
+                self.assertFalse(robot.axes_enabled[axis])
+            dual.request_move(robots, key, time.monotonic())
+            for robot in robots:
+                self.assertTrue(robot.axes_enabled.all())
+
+    def test_mask_only_translation_for_every_axis_combination(self):
+        mouse = mouse_state(x=.3, y=.4, z=.5, roll=.2, yaw=.3, buttons=[1, 0], t=2)
+        for bits in range(8):
+            for index in (0, 1):
+                robot = make_robot(index)
+                robot.axes_enabled[:] = [bool(bits & (1 << i)) for i in range(3)]
+                expected = dual.single.action_from_state(mouse, robot.config)
+                expected[:3] *= robot.axes_enabled
+                robot.tick(mouse, time.monotonic())
+                np.testing.assert_allclose(robot.command.update_command.call_args.args[0], expected)
+
+    def test_disabled_input_stops_motion_but_does_not_bypass_release_checks(self):
+        robot = make_robot(0)
+        robot.tick(mouse_state(x=1, t=2), time.monotonic())
+        robot.axes_enabled[:] = False
+        robot.tick(mouse_state(x=1, t=3), time.monotonic())
+        self.assertEqual(robot.command.update_command.call_args.kwargs['action_space'], 'joint_position')
+        robot.command.reset_mock()
+        robot.release_required = True
+        robot.tick(mouse_state(x=1, t=4), time.monotonic())
+        self.assertTrue(robot.release_required)
+        robot.command.update_command.assert_not_called()
+        robot.release_required = False
+        with self.assertRaisesRegex(ValueError, 'release SpaceMouse'):
+            dual.request_xyz(robot, '.4 .2 .3', time.monotonic())
+        self.assertIsNone(robot.pending)
+
+    def test_axis_locks_do_not_change_explicit_moves(self):
+        for key, destination in [('0', 1), ('1', 0), ('r', 0), ('t', 1)]:
+            robots = [make_robot(i) for i in (0, 1)]
+            for robot in robots:
+                robot.axes_enabled[:] = False
+            dual.request_move(robots, key, time.monotonic())
+            self.assertIsNotNone(robots[destination].pending)
+        robot = make_robot(0)
+        robot.axes_enabled[:] = False
+        dual.request_xyz(robot, '.5 .1 .2', time.monotonic())
+        np.testing.assert_allclose(robot.pending[1][:3], [.5, .1, .2])
+
+    def test_vertical_target_keeps_disabled_axes_while_other_axes_move(self):
+        robot = make_robot(0)
+        robot.keep_vertical = True
+        dual.request_move([robot], 'x', time.monotonic())
+        dual.request_move([robot], 'y', time.monotonic())
+        start = robot.state['pose'][:3].copy()
+        robot.tick(mouse_state(x=.4, y=.4, z=.4, t=2), time.monotonic())
+        target = robot.command.update_command.call_args.args[0]
+        np.testing.assert_allclose(target[:2], start[:2])
+        self.assertNotEqual(target[2], start[2])
+        robot.command.get_robot_state.return_value[0]['cartesian_position'][0] += .01
+        robot.tick(mouse_state(x=.4, y=.4, z=.4, t=3), time.monotonic())
+        np.testing.assert_allclose(robot.command.update_command.call_args.args[0][:2], start[:2])
+
+    def test_dashboard_keys_toggle_both_and_display_state(self):
+        robots = [make_robot(i) for i in (0, 1)]
+        for robot in robots:
+            robot.control_loop = Event().wait
+            robot.telemetry_loop = Event().wait
+        screen = Mock()
+        screen.getmaxyx.return_value = (45, 160)
+        screen.getch.side_effect = [ord(c) for c in 'xyq']
+        with patch.object(dual.curses, 'curs_set'):
+            dual.dashboard(screen, robots)
+        for robot in robots:
+            np.testing.assert_array_equal(robot.axes_enabled, [False, False, True])
+        self.assertTrue(any('X[OFF]  Y[OFF]  Z[ON]' in call.args[2]
+                            for call in screen.addnstr.call_args_list))
+
+
 class XYZTests(unittest.TestCase):
     def test_xyz_move_preserves_orientation_gripper_and_uses_pose_rpc(self):
         for index, text in ((0, '.4525, -.14, .275'), (1, '.4525 .14 .275')):
@@ -236,24 +318,23 @@ class MirrorTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             dual.parse_args(['--robot0-config', path, '--robot1-config', path])
 
-    def test_controller_launch_requires_explicit_flag_for_both_robots(self):
+    def test_both_robots_attach_to_running_controllers(self):
         argv = ['--robot0-config', 'configs/robots/robot-0.json',
                 '--robot1-config', 'configs/robots/robot-1.json']
-        for enabled in (False, True):
-            configs = dual.parse_args(argv + (['--launch-controllers'] if enabled else []))
-            devices = [Mock(), Mock()]
-            for i, device in enumerate(devices):
-                device.device.path = f'fake-hid-{i}'
-            with patch.object(dual.single, 'open_spacemouse', side_effect=devices), \
-                 patch.object(dual.single, 'ServerInterface') as interface, \
-                 patch.object(dual.zerorpc, 'Client'), \
-                 patch.object(dual.Robot, 'read_state'), \
-                 patch.object(dual.curses, 'wrapper'):
-                dual.run(configs)
-            self.assertEqual(interface.call_count, 2)
-            for call, config in zip(interface.call_args_list, configs):
-                self.assertEqual(call.kwargs, dict(ip_address=config.nuc_ip,
-                                                  port=config.server_port, launch=enabled))
+        configs = dual.parse_args(argv)
+        devices = [Mock(), Mock()]
+        for i, device in enumerate(devices):
+            device.device.path = f'fake-hid-{i}'
+        with patch.object(dual.single, 'open_spacemouse', side_effect=devices), \
+             patch.object(dual.single, 'ServerInterface') as interface, \
+             patch.object(dual.zerorpc, 'Client'), \
+             patch.object(dual.Robot, 'read_state'), \
+             patch.object(dual.curses, 'wrapper'):
+            dual.run(configs)
+        self.assertEqual(interface.call_count, 2)
+        for call, config in zip(interface.call_args_list, configs):
+            self.assertEqual(call.kwargs, dict(ip_address=config.nuc_ip,
+                                              port=config.server_port))
 
 
 class VerticalTests(unittest.TestCase):
@@ -274,11 +355,10 @@ class VerticalTests(unittest.TestCase):
         robot = self.make_vertical_robot()
         start = robot.state['pose'].copy()
         robot.tick(mouse_state(), time.monotonic())
-        call = robot.command.update_command.call_args
-        self.assertEqual(call.kwargs, dict(action_space='cartesian_position',
-                                          gripper_action_space='velocity', blocking=False))
+        call = robot.command.update_pose.call_args
+        self.assertEqual(call.kwargs, dict(velocity=False, blocking=False))
         np.testing.assert_array_equal(call.args[0][:3], start[:3])
-        self.assertEqual(call.args[0][-1], 0)
+        self.assertEqual(len(call.args[0]), 6)
         old_rotation = Rotation.from_euler('xyz', start[3:])
         new_rotation = Rotation.from_euler('xyz', call.args[0][3:6])
         angle = (new_rotation * old_rotation.inv()).magnitude()
@@ -293,7 +373,29 @@ class VerticalTests(unittest.TestCase):
         robot.tick(mouse_state(), time.monotonic())
         np.testing.assert_array_equal(robot.vertical_xyz, start[:3])
         self.assertEqual(robot.vertical_rpy[2], start[5])
-        self.assertEqual(robot.command.update_command.call_count, 2)
+        self.assertEqual(robot.command.update_pose.call_count, 2)
+        robot.command.update_command.assert_not_called()
+
+    def test_intervention_gripper_and_neutral_release(self):
+        for vertical in (False, True):
+            robot = make_robot(0)
+            robot.keep_vertical = vertical
+            for buttons, x, velocity in [([1, 0], 0, 1), ([1, 1], 0, 1), ([0, 0], 1, -1), ([0, 1], 0, -1)]:
+                robot.tick(mouse_state(buttons=buttons, x=x), time.monotonic())
+                call = robot.command.update_command.call_args
+                self.assertEqual(call.args[0][-1], velocity)
+                self.assertEqual(call.kwargs['gripper_action_space'], 'velocity')
+            robot.tick(mouse_state(), time.monotonic())
+            self.assertTrue(robot.ready(time.monotonic()))
+            self.assertEqual(robot.command.update_command.call_count, 5)
+            if vertical:
+                self.assertEqual(robot.command.update_command.call_args.args[0][-1], 0)
+            robot.command.reset_mock()
+            for _ in range(5):
+                robot.tick(mouse_state(), time.monotonic())
+            robot.command.update_command.assert_not_called()
+            robot.command.update_gripper.assert_not_called()
+            self.assertEqual(robot.command.update_pose.call_count, 5 if vertical else 0)
 
     def test_rotation_wrap_converges_to_vertical(self):
         current = np.array([-np.pi + .001, .3, -3.13])
@@ -323,6 +425,7 @@ class VerticalTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'no telemetry'):
             robot.tick(mouse_state(), time.monotonic())
         robot.command.update_command.assert_not_called()
+        robot.command.update_pose.assert_not_called()
 
     def test_reset_remains_joint_reset_then_reanchors_vertical_at_result(self):
         robot = self.make_vertical_robot()
@@ -418,7 +521,7 @@ class WorkspaceBoundsTests(unittest.TestCase):
     def test_vertical_mode_outside_does_not_automatically_pull_xyz_inside(self):
         robot = self.bounded_robot([.6, -.13, .25], vertical=True)
         robot.tick(mouse_state(), time.monotonic())
-        self.assertEqual(robot.command.update_command.call_args.args[0][0], .6)
+        self.assertEqual(robot.command.update_pose.call_args.args[0][0], .6)
         self.assertIn('Outside bounds', robot.bounds_note)
 
     def test_mirror_outside_destination_rejected_but_joint_reset_allowed(self):
@@ -440,8 +543,8 @@ class WorkspaceBoundsTests(unittest.TestCase):
                 '--robot1-config','configs/robots/robot-1.json']
         self.assertTrue(all(c.bounds is None for c in dual.parse_args(argv)))
         configs = dual.parse_args(argv + ['--use-bounds'])
-        np.testing.assert_array_equal(configs[0].bounds, self.bounds)
-        np.testing.assert_array_equal(configs[1].bounds[1], [.035,.245])
+        np.testing.assert_array_equal(configs[0].bounds, [[.375, .56], [-.215, -.045], [.1, .45]])
+        np.testing.assert_array_equal(configs[1].bounds, [[.375, .56], [.045, .215], [.1, .45]])
 
     def test_invalid_missing_bounds_fail_before_opening_hardware(self):
         config = json.loads(Path('configs/robots/robot-0.json').read_text())
