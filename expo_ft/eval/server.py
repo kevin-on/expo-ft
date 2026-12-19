@@ -284,7 +284,7 @@ class EvalControls:
 
     def command(self, action, robot=None, episodes=None):
         """Return whether submitted. The worker rechecks robot state at execution."""
-        if action in ('start', 'reset', 'discard'):
+        if action in ('start', 'reset', 'discard', 'discard_active', 'undo'):
             if type(robot) is not int or robot not in (0, 1):
                 raise ValueError('Expected robot 0 or 1')
             if robot not in self.options['robots']: return False
@@ -319,7 +319,7 @@ class EvalControls:
                     self.launch = self.launcher.submit(EvalProcess, s, dict(self.options))
                 return True
 
-        if action not in ('start', 'start_all', 'reset', 'discard', 'stop'):
+        if action not in ('start', 'start_all', 'reset', 'discard', 'discard_active', 'undo', 'stop'):
             raise ValueError(f'Unknown eval command: {action}')
         if not self.worker or (self.pending_stop and action != 'stop'): return False
         # Only the worker sees live robot state. Its last published status
@@ -328,7 +328,7 @@ class EvalControls:
             sent = self.worker.command('start', robots=[robot])
         elif action == 'start_all':
             sent = self.worker.command('start', robots=self.options['robots'])
-        elif action in ('discard', 'reset'):
+        elif action in ('discard', 'discard_active', 'undo', 'reset'):
             sent = self.worker.command(action, robot=robot)
         elif action == 'stop':
             sent = self.worker.command('stop')

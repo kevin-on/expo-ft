@@ -116,7 +116,8 @@ class EvalTest(unittest.TestCase):
                 self.assertIn('still saving', session.snapshot()[0]['notice'])
                 envs[0].saved = True
                 resets = envs[0].resets
-                self.assertTrue(session.discard(0)); wait_for(session.poll); log.drain(session.results)
+                self.assertFalse(session.discard(0, 'discard_active'))
+                self.assertTrue(session.discard(0, 'undo')); wait_for(session.poll); log.drain(session.results)
                 rows = [json.loads(l) for l in log.path.read_text().splitlines()]
                 self.assertEqual({(r['robot'],r['episode']) for r in rows}, {(0,1),(1,1)})
                 self.assertEqual(session.snapshot()[0]['episodes'], 1)
@@ -149,7 +150,8 @@ class EvalTest(unittest.TestCase):
             session.prepare(); wait_for(session.poll)
             self.assertFalse(session.discard(0))
             session.start(1); self.assertTrue(entered.wait(2))
-            self.assertTrue(session.discard(0)); self.assertFalse(session.discard(0))
+            self.assertFalse(session.discard(0, 'undo'))
+            self.assertTrue(session.discard(0, 'discard_active')); self.assertFalse(session.discard(0))
             self.assertFalse(session.discard(2))
             self.assertEqual(envs[0].resets, 1)  # Never reset concurrently with step.
             wait_for(lambda:session.by_robot[1].done())

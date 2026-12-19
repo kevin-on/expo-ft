@@ -79,8 +79,8 @@ def run(sock, base, payload, options):
                 if message['command']=='stop': break
                 if message['command']=='reset':
                     session.reset_ready(message['robot'])
-                if message['command']=='discard':
-                    session.discard(message['robot'])
+                if message['command'] in ('discard', 'discard_active', 'undo'):
+                    session.discard(message['robot'], message['command'])
                 if message['command']=='start':
                     states = session.snapshot()
                     selected = [r for r in message.get('robots',list(states))

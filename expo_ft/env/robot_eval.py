@@ -111,16 +111,18 @@ class RobotEvaluation:
         self.pending = list(self.by_robot.values())
         return True
 
-    def discard(self, robot):
-        """Drop an active attempt, or undo the last completed attempt at READY."""
+    def discard(self, robot, command='discard'):
+        """Only the CLI's legacy discard can mean either action at execution time."""
+        if command not in ('discard', 'discard_active', 'undo'):
+            raise ValueError(f'Unknown discard command: {command}')
         with self.lock:
-            if (robot in self.states and self.states[robot]['status'] == 'ready'
+            if (command in ('discard', 'undo') and robot in self.states and self.states[robot]['status'] == 'ready'
                     and self.undo_available[robot] and self.by_robot[robot].done()):
                 self.states[robot].update(status='discarding', notice='')
                 self.by_robot[robot] = self.pool.submit(self.undo_completed, robot)
                 self.pending = list(self.by_robot.values())
                 return True
-            if robot not in self.states or self.states[robot]['status'] not in (
+            if command == 'undo' or robot not in self.states or self.states[robot]['status'] not in (
                     'starting', 'first action ready', 'running'):
                 return False
             self.discard_requests[robot].set()
@@ -130,7 +132,7 @@ class RobotEvaluation:
     def undo_completed(self, robot):
         try:
             if not self.envs[robot].discard_last_episode():
-                self.state(robot, status='ready', notice='Video still saving; press D/F again')
+                self.state(robot, status='ready', notice='Video still saving. Try undo again.')
                 return
             with self.lock:
                 number, success = self.completed[robot].pop()
