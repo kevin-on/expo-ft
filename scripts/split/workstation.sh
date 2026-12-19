@@ -2,15 +2,25 @@
 # prepare: writes/copies only launch configuration; starts no remote services.
 # agent: keeps a dedicated, single-key agent forward alive until Ctrl-C.
 set -euo pipefail
-ACTION=${1:?Usage: workstation.sh prepare|agent RUN [PROFILE]}
+ACTION=${1:?Usage: workstation.sh prepare|agent|dashboard RUN [PROFILE]}
 shift
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 load_profile "$@"
 SSH=(ssh -F "$WS_SSH_CONFIG" -o BatchMode=yes -o ConnectTimeout=20)
 ILIAD_SSH=("${SSH[@]}" -o ProxyJump=scdt -o ForwardAgent=no -o IdentitiesOnly=yes
     -i "$WS_SSH_KEY" -o StrictHostKeyChecking=yes
-    -o UserKnownHostsFile="$KNOWN_HOSTS_ROOT/iliad-known-hosts" "kevinon@$ILIAD_HOST")
+    -o UserKnownHostsFile="$KNOWN_HOSTS_ROOT/iliad-known-hosts")
 case "$ACTION" in
+dashboard)
+    : "${EXPO_DASHBOARD_DIR:?Specify the inference socket directory}" "${WS_DASHBOARD_DIR:?Specify the workstation socket directory}"
+    mkdir -p -m 700 "$WS_DASHBOARD_DIR"
+    forward=(-L "$WS_DASHBOARD_DIR/online.sock:$EXPO_DASHBOARD_DIR/online.sock")
+    for ((i=0; i<NUM_ROBOTS; i++)); do
+        port=$((CLIENT_PORT+i))
+        forward+=(-L "127.0.0.1:$port:127.0.0.1:$port")
+    done
+    exec "${ILIAD_SSH[@]}" -o ExitOnForwardFailure=yes -NT "${forward[@]}" "kevinon@$ILIAD_HOST"
+    ;;
 prepare)
     for file in "$KNOWN_HOSTS_ROOT/scdt-known-hosts" "$KNOWN_HOSTS_ROOT/iliad-known-hosts"; do require_file "$file"; done
     command -v openssl >/dev/null
@@ -83,7 +93,7 @@ PY
     tar -cf - -C "$WS_LINK" launch link | "${SSH[@]}" deltaai "$delta_cmd"
     printf -v iliad_cmd 'umask 077; mkdir -p -- %q && mkdir -- %q && tar -xf - -C %q' \
         "$ILIAD_RUN_ROOT" "$ILIAD_RUN" "$ILIAD_RUN"
-    tar -cf - -C "$WS_LINK" launch link | "${ILIAD_SSH[@]}" "$iliad_cmd"
+    tar -cf - -C "$WS_LINK" launch link | "${ILIAD_SSH[@]}" "kevinon@$ILIAD_HOST" "$iliad_cmd"
     printf 'Prepared, no services started.\nDeltaAI launch directory: %s/launch\nILIAD launch directory: %s/launch\n' "$DELTA_RUN" "$ILIAD_RUN"
     ;;
 agent)
@@ -118,5 +128,5 @@ agent)
     echo 'Dedicated Stanford-key agent forwarded. Keep this terminal open; Ctrl-C removes this forward/agent only.'
     wait "$AGENT_PID"
     ;;
-*) echo 'Action must be prepare or agent' >&2; exit 2;;
+*) echo 'Action must be prepare, agent or dashboard' >&2; exit 2;;
 esac

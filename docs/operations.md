@@ -492,12 +492,8 @@ The launcher must form its Slurm request from that value:
 do not assume changing the profile overrides a hardcoded GPU request. Reuse the
 matching x86 runtime for H200/L40S and keep GH200's ARM runtime separate.
 
-Current launcher compatibility: the retained fresh-run launcher at
-`/scr/kevinon/workspace/expo-ft-validation/20261005-online-r0-cube/launch/run_role.sh`
-supports `ILIAD_GPU_TYPE` (with an H200 fallback). The repository's
-`scripts/split/run_role.sh` still hardcodes `gpu:h200:1`; it must be generalized
-before using it for L40S. Always set the type explicitly even when a launcher
-provides a default, and keep fresh/resume launchers consistent.
+The fresh split launcher accepts both GPU types. See the
+[split launch guide](../scripts/split/README.md) for Unix socket forwarding.
 
 **SFT owns normalization.** For mixed20 SFT with robot0_10 demos, actor input
 normalization and action unnormalization use the mixed20 checkpoint's embedded
