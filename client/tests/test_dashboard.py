@@ -115,7 +115,8 @@ class ClientSocketTests(unittest.TestCase):
                 with sock.makefile("rb") as stream:
                     return json.loads(stream.readline()), stream.read()
 
-        async def run(*args, dashboard):
+        async def run(*args, dashboard, intervention):
+            self.assertIsNone(intervention)
             dashboard.register("r1", SimpleNamespace(camera_reader=reader, side_camera_id="s_left", wrist_camera_id="w_right", prev_obs=None))
             self.assertEqual(request(action="status"), (dict(ok=True, image_bytes=0, state=None), b""))
             header, image = request(action="frame", view="side")

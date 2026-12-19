@@ -227,6 +227,27 @@ def _get_human_override_action(task_config: Optional[Any] = None) -> tuple:
         return None, False
 
 
+def _override_action(env, external):
+    """Both sources supply a physical 7D command before workspace clipping."""
+    manual, active = _get_human_override_action(_task_config)
+    if external is None or not external.enabled:
+        return manual, active
+    action = None
+    if not active:
+        action = external.action(env)
+        # Input may arrive during computation, even when an override was cancelled.
+        manual, active = _get_human_override_action(_task_config)
+    if active:
+        external.cancel()
+        return manual, True
+    if action is None:
+        return None, False
+    action = np.asarray(action, dtype=np.float64)
+    if action.shape != (7,) or not np.isfinite(action).all():
+        raise ValueError("Expected a finite 7D intervention action")
+    return action, True
+
+
 def _pack_observation_response(response, timing, packer):
     """Pack image arrays once, then append timing to the same MessagePack map.
 
@@ -251,12 +272,13 @@ def _model_observation(env, observation):
     return getattr(env, '_model_frame', ModelFrame()).observation(observation)
 
 
-async def _handle_environment_request(websocket, dashboard=None):
+async def _handle_environment_request(websocket, dashboard=None, intervention=None):
     """Serve environment operation requests over the dialed connection until it closes."""
     global _task_config, _env_create_counter
     logger = logging.getLogger(__name__)
     packer = msgpack_numpy.Packer()
     timing_packer = msgpack_numpy.Packer(autoreset=False)
+    training_id = None
 
     # Disable Nagle on this socket: tiny response frames (info/step) otherwise stall
     # ~40ms on the delayed-ACK timer. Effective on a direct app-owned socket.
@@ -273,6 +295,10 @@ async def _handle_environment_request(websocket, dashboard=None):
                 request = msgpack_numpy.unpackb(await websocket.recv())
                 operation = request.get("operation")
                 
+                external = intervention if training_id is not None and request.get("env_id") == training_id else None
+                if external is not None and operation in ("reset", "reset_only", "discard_episode"):
+                    external.reset()
+
                 if operation == "create_env":
                     if request.get('coordinate_protocol') != 'ws-model-frame-v1':
                         raise ValueError('Restart both WS and inference with ws-model-frame-v1 code')
@@ -303,7 +329,14 @@ async def _handle_environment_request(websocket, dashboard=None):
                     if (env_usage == "train" or coordinated_eval) and request.get("async_video", False):
                         env_kwargs["async_video"] = True
                     frame = ModelFrame(task_config.get('model_frame'), require_explicit=True)
+                    external = intervention if env_usage == "train" else None
+                    if external is not None:
+                        if training_id is not None:
+                            raise ValueError("External intervention requires one training environment per client")
+                        env_kwargs["extra_camera_views"] = external.camera_views
                     env = task_config.env(**env_kwargs)
+                    if external is not None:
+                        training_id = env_id
                     env._coordinated_eval = coordinated_eval
                     env._model_frame = frame
                     _env_storage[env_id] = env
@@ -349,12 +382,17 @@ async def _handle_environment_request(websocket, dashboard=None):
                     elif operation == "reset_only":
                         # Runs on the existing RPC thread, just like ordinary reset.
                         # No camera frame/episode video frame is captured while waiting.
-                        response = {"status": "success", "reset_guard": reset_for_episode(env)}
+                        guard = reset_for_episode(env)
+                        if external is not None and guard["state"] in ("ready", "recovered"):
+                            external.reset(ready=True)
+                        response = {"status": "success", "reset_guard": guard}
                     else:
                         # Fresh initial frame; no success detector or terminal handling
                         # before the first action. get_observation records this frame.
                         guard = check_episode_start(env)
                         response = {"status": "success", "reset_guard": guard}
+                        if external is not None and guard["state"] != "ready":
+                            external.reset(ready=guard["state"] == "recovered")
                         if guard['state'] == 'ready':
                             begin_episode = getattr(env, 'begin_episode', None)
                             if begin_episode is not None:
@@ -405,10 +443,9 @@ async def _handle_environment_request(websocket, dashboard=None):
                         is_human = False
                         t_human0 = time.perf_counter()
                         if _task_config is not None and _task_config.env_type == "droid":
-                            sm_action, is_human = _get_human_override_action(_task_config)
-                            if is_human and sm_action is not None:
-                                real_action[:6] = sm_action[:6]
-                                real_action[6] = sm_action[6]
+                            override, is_human = _override_action(env, external)
+                            if is_human:
+                                real_action[:] = override
                                 action_type = "human"
                         human_ms = (time.perf_counter() - t_human0) * 1000.0
                         sent_is_invalid = np.allclose(sent_action, -1.0)
@@ -465,6 +502,8 @@ async def _handle_environment_request(websocket, dashboard=None):
                         # Piggyback termination/detection on the (large) obs response so the
                         # client doesn't need a separate tiny get_info_for_step round-trip.
                         done, success, reward, mask = env.get_info_for_step()
+                        if external is not None and done:
+                            external.reset()
                         info_finished = time.perf_counter()
                         response = {
                             "status": "success",
@@ -493,6 +532,8 @@ async def _handle_environment_request(websocket, dashboard=None):
                         response = {"status": "error", "message": f"Environment {env_id} not found"}
                     else:
                         done, success, reward, mask = env.get_info_for_step()
+                        if external is not None and done:
+                            external.reset()
                         response = {
                             "status": "success",
                             "done": bool(done),
@@ -538,6 +579,8 @@ async def _handle_environment_request(websocket, dashboard=None):
     except Exception as e:
         logger.error(f"Unexpected error in request handler: {e}", exc_info=True)
     finally:
+        if intervention is not None:
+            intervention.reset()
         if dashboard is not None:
             dashboard.clear()
         if _cube_snapshot_bridge is not None:
@@ -554,6 +597,7 @@ async def _run_client(
     config_task_path: Optional[str],
     step_timing_threshold_ms: float,
     dashboard=None,
+    intervention=None,
 ):
     """Dial the learner/eval host (which listens) and serve operations over that
     connection; redial on disconnect. Direct app-owned socket, so TCP_NODELAY is
@@ -575,14 +619,14 @@ async def _run_client(
                 close_timeout=100,
             ) as websocket:
                 logger.info("Connected to %s; serving operations.", uri)
-                await _handle_environment_request(websocket, dashboard)
+                await _handle_environment_request(websocket, dashboard, intervention)
             logger.info("Connection closed; redialing in 5s ...")
         except (OSError, websockets.exceptions.WebSocketException) as e:
             logger.info("Server not reachable (%s); retrying in 5s ...", e)
         await asyncio.sleep(5)
 
 
-async def main_async(args: Args) -> None:
+async def main_async(args: Args, intervention=None) -> None:
     """Main async entry point."""
     global _robot_config, _video_encoder_threads, _cube_snapshot_bridge
     if args.video_encoder_threads < 1:
@@ -601,21 +645,21 @@ async def main_async(args: Args) -> None:
         with serve(args.dashboard_socket, dashboard.request if dashboard else None):
             await _run_client(
                 args.host, args.port, args.config_task_path, args.step_timing_threshold_ms,
-                dashboard=dashboard,
+                dashboard=dashboard, intervention=intervention,
             )
     finally:
         if _cube_snapshot_bridge is not None:
             _cube_snapshot_bridge.close()
             _cube_snapshot_bridge = None
 
-def main(args: Args) -> None:
+def main(args: Args, *, intervention=None) -> None:
     """Main entry point."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
     )
     logging.getLogger("websockets.server").setLevel(logging.WARNING)
-    asyncio.run(main_async(args))
+    asyncio.run(main_async(args, intervention))
 
 
 if __name__ == "__main__":

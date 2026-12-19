@@ -41,6 +41,6 @@ for i in (0,1):
         raise SystemExit(f'Robot {i}: configured SpaceMouse path missing')
 print(f'Robot {robot_index}: cameras AVAILABLE; both robot mappings and selected SpaceMouse enumeration passed')
 PY
-exec client/.venv/bin/python -m client.run_client \
+exec client/.venv/bin/python -m "${EXPO_ROLLOUT_CLIENT:-client.run_client}" \
  --host "${EXPO_LEARNER_HOST:-iris6.stanford.edu}" --port "$(( ${EXPO_LEARNER_BASE_PORT:-8102} + robot_index ))" \
  --config-task-path configs/task/pick.py --robot-config "configs/robots/robot-${robot_index}.json" "$@"

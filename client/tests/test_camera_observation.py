@@ -159,6 +159,21 @@ class CameraObservationTests(unittest.TestCase):
                 finally:
                     env.close()
 
+    def test_extra_view_stays_in_raw_observation_only(self):
+        frames = {key: np.full((180, 320, 3), value, np.uint8)
+                  for key, value in [('side_left', 30), ('side_right', 63), ('wrist_left', 90)]}
+        self.reader.read_cameras.return_value = ({'image': frames}, {})
+        env = DroidEnv(**self.config, extra_camera_views=('side_left', 'side_right'))
+        self.addCleanup(env.close)
+        self.assertEqual(self.camera.call_args.kwargs['camera_views'],
+                         {'side': ['left', 'right'], 'wrist': ['left']})
+        obs = env.get_observation()
+        self.assertIs(env.prev_obs['image']['side_right'], frames['side_right'])
+        self.assertNotIn('side_right', obs)
+        for key in ('exterior_image_1_left', 'exterior_image_2_left'):
+            np.testing.assert_array_equal(obs[key], frames['side_left'])
+        np.testing.assert_array_equal(obs['wrist_image_left'], frames['wrist_left'])
+
     def test_missing_camera_frame_fails(self):
         env = DroidEnv(**self.config)
         self.reader.read_cameras.return_value = (
