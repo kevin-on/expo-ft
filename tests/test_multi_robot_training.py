@@ -2,8 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
-import os
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from expo_ft.env.contract import EpisodeStartCancelled, MODEL_KEYS
-from expo_ft.env.training_dashboard import TrainingDashboard, TrainingStopped
+from expo_ft.env.training_control import TrainingControl, TrainingStopped
 import train_multi_robot as trainer
 from train_multi_robot import training_rounds
 from expo_ft.training import collection, learner
@@ -146,8 +146,8 @@ class Batches:
 def arguments(**overrides):
     return SimpleNamespace(**dict(
         max_steps=10, replan_steps=2, num_updates=2, warmup_episodes=0, base_params=None,
-        batch_size=1, utd_ratio=7, config_task=SimpleNamespace(control_hz=100000),
-        rollout_dashboard=False, rollout_mode="auto", offline_ratio=0, robot_dataset_path=[], robot_ids=[0, 1],
+        batch_size=1, utd_ratio=7, config_task=SimpleNamespace(control_hz=100000, auto_reset_steps=10),
+        run_name="test", rollout_log=None, rollout_mode="auto", offline_ratio=0, robot_dataset_path=[], robot_ids=[0, 1],
     ) | overrides)
 
 
@@ -224,9 +224,10 @@ def test_demo_routing_and_per_path_limit(monkeypatch, robot_ids, dataset, paths,
     assert created == expected
 
 
-def run_rounds(args, agent, batches, envs, state=None, dashboard=None):
+def run_rounds(args, agent, batches, envs, state=None, control=None):
+    control = control or collection.create_control(args)
     with ThreadPoolExecutor(max_workers=len(envs)) as workers:
-        return list(training_rounds(args, agent, agent, batches, collection.Collection(args, envs, workers, dashboard),
+        return list(training_rounds(args, agent, agent, batches, collection.Collection(args, envs, workers, control),
                                     state or initial_state(), None))
 
 
@@ -243,7 +244,7 @@ def test_nonfinite_update_stops_before_next_update_or_round(bad_value):
     batches = Batches(events, 1)
     with ThreadPoolExecutor(1) as workers:
         args = arguments(robot_ids=[0])
-        robots = collection.Collection(args, [Env(0, 1, events)], workers)
+        robots = collection.Collection(args, [Env(0, 1, events)], workers, collection.create_control(args))
         agent = BadAgent(events)
         rounds = training_rounds(args, agent, agent, batches, robots, initial_state(), None)
         with pytest.raises(FloatingPointError, match="round 1, update 1"):
@@ -469,60 +470,9 @@ def test_reset_overlaps_updates_but_initial_observation_waits_for_both():
     assert all(events.index(("reset_done", 2, slot)) < min(first_observations) for slot in range(2))
 
 
-def test_dashboard_drains_input_before_round_and_individual_ready():
-    ui = TrainingDashboard([0, 1], 10, "manual")
-    reader, writer = os.pipe()
-    with os.fdopen(reader, "rb"), os.fdopen(writer, "wb", buffering=0) as keys:
-        ui._fd = reader
-        keys.write(b"0 1rt")
-        ui.ready(1, [{"state": "ready"}] * 2)
-        assert [r.status for r in ui.robots] == ["READY", "READY"]
-
-        ui.handle_key("r")
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            try:
-                # Both start keys arrive while robot0 is resetting. Only robot1 is READY.
-                def reset():
-                    keys.write(b"01")
-                    return {"state": "ready"}
-                start = worker.submit(ui.wait_for_start, 0, reset)
-                with ui.condition:
-                    assert ui.condition.wait_for(lambda: ui.robots[1].status == "STARTING", timeout=2)
-                    assert ui.robots[0].status == "READY"
-                ui.handle_key("0")
-                assert start.result(timeout=2) is ui.robots[0]
-            finally:
-                ui.stop()
-
-
-def test_dashboard_skips_split_escape_sequences_and_stops_on_eof():
-    ui = TrainingDashboard([0, 1], 10, "manual")
-    ui.ready(1, [{"state": "ready"}] * 2)
-    reader, writer = os.pipe()
-    with os.fdopen(reader, "rb"), ui.condition:
-        ui._fd = reader
-        with os.fdopen(writer, "wb", buffering=0) as keys:
-            for chunk in (b"\x1b[1~\x1b[1;9D\x1b[", b"1;5A\x1bO", b"1P\x1b[20",
-                          b"0~01 m rt q\x1b[201~"):
-                keys.write(chunk)
-                ui._read_pending()
-                assert [r.status for r in ui.robots] == ["READY", "READY"]
-                assert not ui.auto and not ui.stopped.is_set()
-            keys.write(b"1")
-            ui._read_pending()
-            assert [r.status for r in ui.robots] == ["READY", "STARTING"]
-            for byte in "ㄹ".encode():
-                keys.write(bytes([byte]))
-                ui._read_pending()
-            assert [r.status for r in ui.robots] == ["READY", "DISCARDING"]
-            assert ui.wait_for_start(1, None).stopped.is_set()
-        ui._read_pending()
-        assert ui.stopped.is_set()
-
-
-def test_training_dashboard_starts_independently_and_waits_for_the_round():
+def test_training_control_starts_independently_and_waits_for_the_round():
     events = []
-    ui = TrainingDashboard([0, 1], 10, "manual")
+    control = TrainingControl([0, 1], 10, "manual", "test")
     batches = Batches(events)
     resetting, release, updated = threading.Event(), threading.Event(), threading.Event()
 
@@ -539,51 +489,51 @@ def test_training_dashboard_starts_independently_and_waits_for_the_round():
 
     class Learner(Agent):
         def update(self, *args):
-            ui.handle_key(" ")
+            control.command("start_all")
             updated.set()
             return super().update(*args)
 
     def wait_for(statuses):
         deadline = time.monotonic() + 5
-        while [r.status for r in ui.robots] != statuses:
-            assert time.monotonic() < deadline, ui.lines()
+        while [r.status for r in control.robots] != statuses:
+            assert time.monotonic() < deadline, control.snapshot()
             time.sleep(0.005)
 
     envs = [Arm(i, 3, events) for i in range(2)]
     with ThreadPoolExecutor(max_workers=1) as driver:
-        run = driver.submit(run_rounds, arguments(max_steps=8), Learner(events), batches, envs, dashboard=ui)
+        run = driver.submit(run_rounds, arguments(max_steps=8), Learner(events), batches, envs, control=control)
         try:
             wait_for(["READY", "READY"])
-            ui.handle_key("t")
+            control.command("reset", 1)
             assert resetting.wait(5)
-            ui.handle_key("1")
-            ui.handle_key("0")
+            control.command("start", 1)
+            control.command("start", 0)
             wait_for(["DONE", "RESETTING"])
-            assert ui.robots[0].human == 1
+            assert control.robots[0].human == 1
             assert not batches.episodes and not updated.is_set()
             release.set()
             wait_for(["DONE", "READY"])
             assert not any(e[0] == "observe" and e[2] == 1 for e in events)
-            ui.handle_key("m")  # Auto starts robot1, then switch back for round two.
-            ui.handle_key("m")
+            control.command("auto")  # Start robot1, then switch back for round two.
+            control.command("manual")
             assert updated.wait(5)
             wait_for(["READY", "READY"])
-            assert all(r.steps == 0 and not r.step_times for r in ui.robots)
+            assert all(r.steps == 0 and not r.step_times for r in control.robots)
             assert len(batches.episodes) == 2
-            ui.handle_key(" ")
+            control.command("start_all")
             rounds = run.result(timeout=5)
         finally:
             release.set()
-            ui.stop()
+            control.stop()
     assert [env.resets for env in envs] == [2, 3]
-    assert [r.steps for r in ui.robots] == [3, 3]
-    assert [r.transitions for r in ui.robots] == [4, 4]
+    assert [r.steps for r in control.robots] == [3, 3]
+    assert [r.transitions for r in control.robots] == [4, 4]
     assert [state["steps"] for _, _, state, _ in rounds] == [4, 8]
     assert all(len(rows) == 2 for rows, _ in batches.episodes)
     for *_, metrics in rounds:
         assert metrics["robot0/steps"] == 3
         assert metrics["robot0/intervention_rate"] == metrics["training/intervention_rate"] == 1 / 3
-    assert [r.successes for r in ui.robots] == [0, 2]
+    assert [r.successes for r in control.robots] == [0, 2]
     assert [metrics["updates"] for *_, metrics in rounds] == [2, 2]
 
 
@@ -594,7 +544,7 @@ def test_training_dashboard_starts_independently_and_waits_for_the_round():
 def test_joint_check_cancels_only_one_start_and_keeps_round_intact(mode, issue):
     events = []
     batches = Batches(events)
-    ui = TrainingDashboard([0, 1], 10, mode)
+    control = TrainingControl([0, 1], 10, mode, "test")
 
     class Arm(Env):
         checks = 0
@@ -613,40 +563,40 @@ def test_joint_check_cancels_only_one_start_and_keeps_round_intact(mode, issue):
 
     def wait_for(*statuses):
         deadline = time.monotonic() + 5
-        while tuple(robot.status for robot in ui.robots) != statuses:
-            assert time.monotonic() < deadline, ui.lines()
+        while tuple(robot.status for robot in control.robots) != statuses:
+            assert time.monotonic() < deadline, control.snapshot()
             time.sleep(.005)
 
     arm = Arm(0, 2, events)
     with ThreadPoolExecutor(1) as pool:
         run = pool.submit(run_rounds, arguments(max_steps=4), Agent(events), batches,
-                          [arm, Env(1, 2, events)], dashboard=ui)
+                          [arm, Env(1, 2, events)], control=control)
         try:
             if mode == "manual":
                 wait_for("READY", "READY")
-                ui.handle_key(" ")
+                control.command("start_all")
             if issue in ("blocked", "blocked_reset"):
                 wait_for("BLOCKED", "DONE")
-                ui.handle_key(" ")
-                assert ui.robots[0].status == "BLOCKED" and not arm.index
+                control.command("start_all")
+                assert control.robots[0].status == "BLOCKED" and not arm.index
                 assert not batches.episodes and not batches.calls
-                ui.handle_key("r")
+                control.command("reset", 0)
             if mode == "manual":
                 wait_for("READY", "DONE")
                 assert not arm.index and not batches.episodes
-                ui.handle_key("0")
+                control.command("start", 0)
             rounds = run.result(timeout=5)
         finally:
-            ui.stop()
+            control.stop()
     assert arm.resets == (1 if issue == "recovered" else 2)
     assert arm.checks == (1 if issue == "blocked_reset" else 2)
-    assert [robot.episodes for robot in ui.robots] == [1, 1]
+    assert [robot.episodes for robot in control.robots] == [1, 1]
     assert len(rounds) == 1 and len(batches.episodes) == 2 and batches.calls == 2
 
 
 def test_discard_during_terminal_observation_retries_only_that_robot():
     events = []
-    ui = TrainingDashboard([0, 1], 10, "auto")
+    control = TrainingControl([0, 1], 10, "auto", "test")
     batches = Batches(events)
     pending, release = threading.Event(), threading.Event()
 
@@ -672,58 +622,44 @@ def test_discard_during_terminal_observation_retries_only_that_robot():
 
     def wait_for(status):
         deadline = time.monotonic() + 5
-        while [r.status for r in ui.robots] != [status, "DONE"]:
-            assert time.monotonic() < deadline, ui.lines()
+        while [r.status for r in control.robots] != [status, "DONE"]:
+            assert time.monotonic() < deadline, control.snapshot()
             time.sleep(.005)
 
     envs = [Arm(0, 2, events), Env(1, 2, events)]
     state = initial_state() | dict(round=7, steps=30, episodes=14)
     with ThreadPoolExecutor(1) as pool:
-        run = pool.submit(run_rounds, arguments(max_steps=34), Agent(events), batches, envs, state, ui)
+        run = pool.submit(run_rounds, arguments(max_steps=34), Agent(events), batches, envs, state, control)
         try:
             assert pending.wait(5)
             wait_for("HUMAN")
-            ui.handle_key("F")  # DONE cannot be undone in training.
-            assert ui.auto
-            ui.handle_key("D")
-            assert not ui.auto and ui.robots[0].status == "DISCARDING"
+            control.command("discard", 1)  # DONE cannot be undone in training.
+            assert control.auto
+            control.command("discard", 0)
+            assert not control.auto and control.robots[0].status == "DISCARDING"
             release.set()
             wait_for("BLOCKED")
             assert events.index(("discard", 8)) < events.index(("reset", 2, 0))
-            ui.handle_key("ㄱ")
+            control.command("reset", 0)
             wait_for("READY")
-            assert ui.robots[0].steps == ui.robots[0].human == ui.robots[0].episodes == 0
+            assert control.robots[0].steps == control.robots[0].human == control.robots[0].episodes == 0
             assert not batches.episodes and not batches.calls
-            ui.handle_key("0")
+            control.command("start", 0)
             [(agent, episodes, state, metrics)] = run.result(timeout=5)
         finally:
             release.set()
-            ui.stop()
+            control.stop()
     assert [env.resets for env in envs] == [3, 1]
     assert (state["round"], state["steps"], state["episodes"]) == (8, 34, 16)
-    assert [r.transitions for r in ui.robots] == [2, 2]
+    assert [r.transitions for r in control.robots] == [2, 2]
     assert metrics["training/had_intervention"] == 0
     assert {e[1] for e in events if e[0] == "sample"} == {0}
     assert len(episodes) == len(batches.episodes) == 2
     assert agent.version == batches.calls == 2
 
 
-def test_headless_block_waits_for_peer_and_never_inserts_partial_round():
-    class Blocked(Env):
-        def start_episode(self):
-            raise EpisodeStartCancelled({"state": "blocked", "message": "joint check failed"})
-
-    events = []
-    batches = Batches(events)
-    envs = [Blocked(0, 2, events), Env(1, 2, events)]
-    with pytest.raises(EpisodeStartCancelled, match="joint check failed"):
-        run_rounds(arguments(), Agent(events), batches, envs)
-    assert ("done", 1, 1) in events
-    assert not batches.episodes and not batches.calls
-
-
 def test_quit_finishes_requested_discard_without_another_reset():
-    ui = TrainingDashboard([0, 1], 10, "auto")
+    control = TrainingControl([0, 1], 10, "auto", "test")
     events = []
     batches = Batches(events)
     entered = threading.Barrier(2)
@@ -732,8 +668,8 @@ def test_quit_finishes_requested_discard_without_another_reset():
         def start_episode(self):
             entered.wait(timeout=5)
             if self.slot == 0:
-                ui.handle_key("d")
-                ui.handle_key("q")
+                control.command("discard", 0)
+                control.command("stop")
             assert envs[1].closed.wait(3)
             return super().start_episode()
 
@@ -743,16 +679,16 @@ def test_quit_finishes_requested_discard_without_another_reset():
 
     envs = [Arm(i, 2, events) for i in range(2)]
     with pytest.raises(TrainingStopped):
-        run_rounds(arguments(), Agent(events), batches, envs, dashboard=ui)
+        run_rounds(arguments(), Agent(events), batches, envs, control=control)
     assert [event for event in events if event[0] == "discard"] == [("discard", 1, 0)]
     assert all(env.closed.is_set() and env.resets == 1 for env in envs)
     assert not batches.episodes and not batches.calls
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_dashboard_quit_or_reset_error_wakes_idle_and_blocked_workers(failure):
+def test_control_quit_or_reset_error_wakes_idle_and_blocked_workers(failure):
     events = []
-    ui = TrainingDashboard([0, 1], 10, "manual")
+    control = TrainingControl([0, 1], 10, "manual", "test")
     batches = Batches(events)
     blocked = threading.Event()
 
@@ -769,42 +705,42 @@ def test_dashboard_quit_or_reset_error_wakes_idle_and_blocked_workers(failure):
 
     envs = [Arm(i, 2, events) for i in range(2)]
     with ThreadPoolExecutor(max_workers=1) as driver:
-        run = driver.submit(run_rounds, arguments(), Agent(events), batches, envs, dashboard=ui)
+        run = driver.submit(run_rounds, arguments(), Agent(events), batches, envs, control=control)
         try:
             deadline = time.monotonic() + 5
-            while ui.robots[0].status != "READY":
+            while control.robots[0].status != "READY":
                 assert time.monotonic() < deadline
                 time.sleep(0.005)
-            ui.handle_key("0")
+            control.command("start", 0)
             assert blocked.wait(5)
             if failure:
-                ui.handle_key("t")
+                control.command("reset", 1)
                 with pytest.raises(RuntimeError, match="manual reset failed"):
                     run.result(timeout=5)
             else:
-                ui.handle_key("q")
+                control.command("stop")
                 with pytest.raises(TrainingStopped):
                     run.result(timeout=5)
         finally:
-            ui.stop()
+            control.stop()
     assert all(env.closed.is_set() for env in envs)
     assert not batches.episodes and not batches.calls
 
 
 @pytest.mark.parametrize("warmup, updates, policy_step", [(10, 2, 0), (0, 0, 0), (1, 2, 4)])
-def test_dashboard_policy_step_survives_resume(tmp_path, warmup, updates, policy_step):
+def test_control_policy_step_survives_resume(tmp_path, warmup, updates, policy_step):
     events = []
-    ui = TrainingDashboard([0, 1], 10, "auto")
+    control = TrainingControl([0, 1], 10, "auto", "test")
     args = arguments(max_steps=4, warmup_episodes=warmup, num_updates=updates)
     batches = Batches(events)
     envs = [Env(i, 2, events) for i in range(2)]
-    (agent, episodes, state, _), = run_rounds(args, Agent(events), batches, envs, dashboard=ui)
+    (agent, episodes, state, _), = run_rounds(args, Agent(events), batches, envs, control=control)
     manager = SimpleNamespace(all_steps=lambda: [4], wait_until_finished=lambda: None)
     save_round(args, manager, agent, batches, episodes, state, tmp_path, lambda *_: None)
-    restored = TrainingDashboard([0, 1], 10, "manual")
+    restored = TrainingControl([0, 1], 10, "manual", "test")
     agent, state = restore_round(manager, Agent(events), Batches(events), tmp_path, lambda *_, step: agent)
-    collection.restore_dashboard(restored, state, agent)
-    assert restored.policy_step == ui.policy_step == policy_step
+    collection.restore_control(restored, state, agent)
+    assert restored.policy_step == control.policy_step == policy_step
 
 
 def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
@@ -868,13 +804,13 @@ def test_transition_checkpoint_crossings_and_real_record_restore(tmp_path):
     assert saved == [8, 25]  # Manual saves work with interval=0 and coalesce with interval saves.
 
     restored_batches = Batches(events)
-    ui = TrainingDashboard([0, 1], 10, "manual")
+    control = TrainingControl([0, 1], 10, "manual", "test")
     agent, state = restore_round(manager, Agent(events), restored_batches, records, restore_model,
-                                 lambda slot, ep: ui.robots[slot].record_episode(ep))
-    collection.restore_dashboard(ui, state, agent)
-    assert [(r.episodes, r.successes, r.last, r.transitions) for r in ui.robots] == [
+                                 lambda slot, ep: control.robots[slot].record_episode(ep))
+    collection.restore_control(control, state, agent)
+    assert [(r.episodes, r.successes, r.last, r.transitions) for r in control.robots] == [
         (3, 0, "FAIL", 12), (3, 3, "SUCCESS", 13)]
-    assert (ui.round, ui.policy_step) == (3, 25)
+    assert (control.round, control.policy_step) == (3, 25)
     assert agent.version == 3
     assert state == checkpoint_state
     assert len(restored_batches.episodes) == 6
@@ -1012,7 +948,8 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
             raise failure
         monkeypatch.setattr(learner.pickle, "dump", fail_write)
 
-    with pytest.raises(RuntimeError) as raised:
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder, pytest.raises(RuntimeError) as raised:
+        args.control_socket = folder + "/control.sock"
         trainer.main(None)
     assert raised.value is failure
     assert all(env.closed.is_set() for env in envs.values())
@@ -1020,23 +957,28 @@ def test_main_closes_connections_before_joining_resets_on_failures(monkeypatch, 
 
 
 @pytest.mark.parametrize("robot_ids", [[0], [1], [0, 1], [1, 0]])
-def test_dashboard_uses_physical_ids_for_labels_and_shortcuts(robot_ids):
-    ui = TrainingDashboard(robot_ids, 10, "manual")
-    ui.ready(1, [{"state": "ready"}] * len(robot_ids))
+def test_control_uses_physical_ids_for_labels_and_shortcuts(robot_ids):
+    control = TrainingControl(robot_ids, 10, "manual", "test")
+    from scripts import terminal_dashboard as terminal
+
+    def key(value):
+        return control.command(*terminal.shortcut(value, control.snapshot()))
+
+    control.ready(1, [{"state": "ready"}] * len(robot_ids))
     for slot, robot_id in enumerate(robot_ids):
-        lines = ui.lines()
+        lines = terminal.lines(control.snapshot())
         assert any(f"robot{robot_id}  READY" in line for line in lines)
-        ui.handle_key("rt"[robot_id])
-        assert ui.robots[slot].status == "RESETTING"
-        ui.home_checked(slot, {"state": "ready"})
+        key("rt"[robot_id])
+        assert control.robots[slot].status == "RESETTING"
+        control.home_checked(slot, {"state": "ready"})
         if len(robot_ids) == 1:
-            ui.handle_key(str(1 - robot_id))
-            ui.handle_key("rt"[1 - robot_id])
-            ui.handle_key("df"[1 - robot_id])
-            assert ui.robots[slot].status == "READY"
-        ui.handle_key(str(robot_id))
-        assert ui.robots[slot].status == "STARTING"
-        ui.handle_key("df"[robot_id])
-        assert ui.robots[slot].status == "DISCARDING"
-        assert not ui.auto
-        assert all(other.status == "READY" for other in ui.robots[slot + 1:])
+            assert not control.command("start", 1 - robot_id)
+            assert not control.command("reset", 1 - robot_id)
+            assert not control.command("discard", 1 - robot_id)
+            assert control.robots[slot].status == "READY"
+        key(str(robot_id))
+        assert control.robots[slot].status == "STARTING"
+        key("df"[robot_id])
+        assert control.robots[slot].status == "DISCARDING"
+        assert not control.auto
+        assert all(other.status == "READY" for other in control.robots[slot + 1:])

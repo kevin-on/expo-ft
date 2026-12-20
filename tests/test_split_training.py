@@ -15,7 +15,7 @@ import pytest
 
 from configs.task import pick
 from expo_ft.agents.alg.expo import EXPOPolicy
-from expo_ft.env.training_dashboard import TrainingDashboard, TrainingStopped
+from expo_ft.env.training_control import TrainingControl, TrainingStopped
 from expo_ft.env.contract import expected_camera_views
 from expo_ft.split import runner, snapshot
 from expo_ft.split.protocol import PeerStopped, Session
@@ -63,9 +63,9 @@ def run_split(tmp_path, monkeypatch):
         return Model(events), batches, initial_state(), None, views, records, None
 
     @contextmanager
-    def open_collection(args, dashboard, views, completed):
+    def open_collection(args, control, views, completed):
         with ThreadPoolExecutor(2) as workers, suppress(TrainingStopped):
-            yield Collection(args, robots, workers, dashboard)
+            yield Collection(args, robots, workers, control)
 
     def finish(args, manager, agent, batches, episodes, state, metrics, path):
         saved.append((agent, episodes, state, metrics))
@@ -89,10 +89,10 @@ def run_split(tmp_path, monkeypatch):
 
 def test_split_rounds_match_local_through_warmup_and_final_overshoot(run_split, monkeypatch):
     run, args, events, robots, saved = run_split
-    dashboard = TrainingDashboard(args.robot_ids, 10, "auto")
-    monkeypatch.setattr(runner, "create_dashboard", lambda args: dashboard)
+    control = TrainingControl(args.robot_ids, 10, "auto", "test")
+    monkeypatch.setattr(runner, "create_control", lambda args: control)
     steps, state = run()
-    assert dashboard.policy_step == steps
+    assert control.policy_step == steps
     assert steps == 15 and state["round"] == 3
 
     local_events = []
@@ -161,20 +161,20 @@ def test_failed_insertion_does_not_start_next_reset(run_split, monkeypatch):
 
 def test_learner_abort_interrupts_manual_start_without_moving_robots():
     args = arguments()
-    dashboard = TrainingDashboard([0, 1], 10, "manual")
+    control = TrainingControl([0, 1], 10, "manual", "test")
     events = []
     robots = [Env(i, 2, events) for i in args.robot_ids]
     left, right = Pipe()
     ready = threading.Event()
-    report_ready = dashboard.ready
+    report_ready = control.ready
 
     def on_ready(*args):
         report_ready(*args)
         ready.set()
 
-    dashboard.ready = on_ready
+    control.ready = on_ready
     with ThreadPoolExecutor(3) as workers, left, right:
-        collection = Collection(args, robots, workers, dashboard)
+        collection = Collection(args, robots, workers, control)
         collection.start_resets()
         job = workers.submit(runner._collect, collection, Session(right, "run"), 1, Model(events), jax.random.PRNGKey(1))
         try:
@@ -184,19 +184,19 @@ def test_learner_abort_interrupts_manual_start_without_moving_robots():
                 job.result(timeout=3)
             assert not any(e[0] == "start" for e in events)
         finally:
-            dashboard.stop()
+            control.stop()
 
 
 @pytest.mark.parametrize(("limit", "saved_steps"), [(5, 5), (10, 0)])
 def test_quit_during_insertion_observes_local_reset_boundary(run_split, monkeypatch, limit, saved_steps):
     run, args, _, robots, saved = run_split
     args.max_steps = limit
-    dashboard = TrainingDashboard(args.robot_ids, 10, "auto")
-    monkeypatch.setattr(runner, "create_dashboard", lambda args: dashboard)
+    control = TrainingControl(args.robot_ids, 10, "auto", "test")
+    monkeypatch.setattr(runner, "create_control", lambda args: control)
     insert = runner.insert_episodes
 
     def quit_during_insert(*args):
-        dashboard.handle_key("q")
+        control.command("stop")
         return insert(*args)
 
     monkeypatch.setattr(runner, "insert_episodes", quit_during_insert)

@@ -4,7 +4,7 @@ from contextlib import ExitStack
 from absl import app, flags
 
 from expo_ft.training import cli
-from expo_ft.training.collection import create_dashboard, open_collection, restore_dashboard
+from expo_ft.training.collection import create_control, open_collection, restore_control
 from expo_ft.training.learner import finish_round, insert_episodes, open_learner, update_round
 
 FLAGS = flags.FLAGS
@@ -20,7 +20,7 @@ def parse_flags(argv):
 
 def training_rounds(args, agent, policy, batches, collection, state, replicated_sharding):
     """Yield only at complete round boundaries; callers handle logs and persistence."""
-    dashboard = collection.dashboard
+    control = collection.control
     if state["steps"] < args.max_steps:
         collection.start_resets()
     while state["steps"] < args.max_steps:
@@ -33,13 +33,10 @@ def training_rounds(args, agent, policy, batches, collection, state, replicated_
             args, agent, batches, episodes, state, steps, replicated_sharding, collection.before_update)
         if metrics["updates"]:
             policy = policy.replace_params(agent.policy_params())
-        if dashboard:
-            if metrics["updates"]:
-                dashboard.policy_step = steps
-            dashboard.phase = "Saving round"
+            control.policy_step = steps
+        control.phase = "Saving round"
         yield agent, episodes, state, metrics
-        if dashboard:
-            dashboard.phase = "Waiting for resets"
+        control.phase = "Waiting for resets"
 
 
 def main(_):
@@ -48,17 +45,17 @@ def main(_):
 
     init_logging()
     args = FLAGS
-    dashboard = create_dashboard(args)
+    control = create_control(args)
 
     def on_episode(slot, episode):
-        dashboard.robots[slot].record_episode(episode)
+        control.robots[slot].record_episode(episode)
 
     with ExitStack() as stack:
         agent, batches, state, replicated_sharding, views, records_dir, manager = open_learner(
-            args, stack, on_episode if dashboard else None)
-        if dashboard and args.resume:
-            restore_dashboard(dashboard, state, agent)
-        with open_collection(args, dashboard, views, state["round"]) as collection:
+            args, stack, on_episode)
+        if args.resume:
+            restore_control(control, state, agent)
+        with open_collection(args, control, views, state["round"]) as collection:
             for agent, episodes, state, metrics in training_rounds(
                     args, agent, EXPOPolicy.from_learner(agent), batches, collection, state, replicated_sharding):
                 finish_round(args, manager, agent, batches, episodes, state, metrics, records_dir)

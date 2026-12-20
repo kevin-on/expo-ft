@@ -4,12 +4,31 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from copy import deepcopy
 import logging
-import threading
 import time
 
 import numpy as np
 
 from expo_ft.env.contract import EpisodeStartCancelled, model_inputs
+
+
+def home_status(result):
+    """Recovery is a notice. Only a blocked robot needs an explicit reset."""
+    state = result["state"]
+    if state == "ready":
+        return "READY", ""
+    if state == "recovered":
+        return "READY", result["message"]
+    if state == "blocked":
+        return "BLOCKED", result["message"]
+    raise ValueError(f"Unknown joint home state: {state}")
+
+
+def live_hz(step_times):
+    times = step_times.copy()  # The worker can append during a redraw.
+    if len(times) < 2:
+        return None
+    elapsed = time.monotonic() - times[0]  # Include the wait for the next step.
+    return (len(times) - 1) / elapsed if elapsed > 0 else None
 
 
 def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, stopped,
@@ -87,60 +106,45 @@ def collect_episode(env, sample_actions, replan_steps, control_hz, *, robot_id, 
             raise RuntimeError(f"Robot {robot_id} did not terminate at max_steps={max_steps}")
 
 
-def wait_for_workers(futures, dashboard):
+def wait_for_workers(futures, control):
     """Propagate the first failure or quit even when a worker is blocked in an RPC."""
     pending = set(futures)
     while pending:
-        done, pending = wait(pending, timeout=0.1 if dashboard else None, return_when=FIRST_COMPLETED)
+        done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
         for future in done:
             future.result()
-        if dashboard:
-            dashboard.check()
+        control.check()
 
 
-def collect_round(envs, sample_actions, replan_steps, control_hz, dashboard=None, *, robot_ids=None):
+def collect_round(envs, sample_actions, replan_steps, control_hz, control):
     """Return complete episodes in connection order; discard the round on failure.
 
     Each worker owns its environment and action plan. The caller must serialize
     sample_actions and its policy/RNG changes, finish resets before entering,
-    and update only after this returns. robot_ids labels the control-rate logs;
-    omitted labels default to connection order.
+    and update only after this returns.
     """
-    stopped = dashboard.stopped if dashboard else threading.Event()
-
     def collect(i, env):
-        while not stopped.is_set():
-            progress = dashboard.wait_for_start(i, env.reset_only) if dashboard else None
+        while True:
+            progress = control.wait_for_start(i, env.reset_only)
             try:
                 episode = collect_episode(env, sample_actions, replan_steps, control_hz,
-                                          robot_id=i if robot_ids is None else robot_ids[i],
-                                          stopped=progress.stopped if dashboard else stopped, progress=progress)
+                                          robot_id=control.robot_ids[i], stopped=progress.stopped, progress=progress)
             except EpisodeStartCancelled as exc:
-                if dashboard:
-                    dashboard.home_checked(i, exc.result)
-                elif exc.result["state"] == "blocked":
-                    # Headless runs let healthy peers finish before failing the round.
-                    return exc
+                control.home_checked(i, exc.result)
                 continue
-            if dashboard and not dashboard.finish(i, episode):
-                env.discard_episode(dashboard.round)
-                home = dashboard.reset_for_round(i, env.reset_only)
-                dashboard.home_checked(i, home)
-                continue
-            return episode
+            if control.finish(i, episode):
+                return episode
+            env.discard_episode(control.round)
+            home = control.reset_for_round(i, env.reset_only)
+            control.home_checked(i, home)
 
     with ExitStack() as cleanup, ThreadPoolExecutor(max_workers=len(envs)) as workers:
         try:
             episodes = [workers.submit(collect, i, env) for i, env in enumerate(envs)]
-            wait_for_workers(episodes, dashboard)
-            results = [episode.result() for episode in episodes]
-            for result in results:
-                if isinstance(result, EpisodeStartCancelled):
-                    raise result
-            return results
+            wait_for_workers(episodes, control)
+            return [episode.result() for episode in episodes]
         except BaseException:
-            discarding = dashboard.stop() if dashboard else ()
-            stopped.set()
+            discarding = control.stop()
             # Keep sockets with accepted deletes until their workers exit.
             # Close the others now to interrupt blocked accept/recv.
             for i, env in enumerate(envs):

@@ -1,57 +1,44 @@
 """Robot connections, parallel resets and inference for round-based training."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager
 import logging
 from pathlib import Path
-import sys
 import threading
 
 import numpy as np
 
 from expo_ft.env.contract import environment_request
+from expo_ft.env.control_socket import serve_control
 from expo_ft.env.rollout import collect_round, wait_for_workers
-from expo_ft.env.training_dashboard import TrainingDashboard
+from expo_ft.env.training_control import TrainingControl, TrainingStopped
 
 
-def create_dashboard(args):
-    dashboard = None
-    if args.rollout_dashboard:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            raise ValueError("Rollout dashboard requires an interactive terminal (ssh -tt, srun --pty)")
-        dashboard = TrainingDashboard(args.robot_ids, args.config_task.auto_reset_steps, args.rollout_mode)
-    elif args.rollout_mode == "manual":
-        raise ValueError("Manual rollout requires --rollout_dashboard")
-    elif args.rollout_mode != "auto":
-        raise ValueError(f"Unsupported rollout mode: {args.rollout_mode}")
-    return dashboard
+def create_control(args):
+    return TrainingControl(args.robot_ids, args.config_task.auto_reset_steps, args.rollout_mode, args.run_name)
 
 
-def restore_dashboard(dashboard, state, agent):
-    dashboard.round = state["round"]
+def restore_control(control, state, agent):
+    control.round = state["round"]
     # Warmup and collection-only checkpoints still have a transition count.
-    dashboard.policy_step = state["steps"] if int(agent.critic.step) > 0 else 0
+    control.policy_step = state["steps"] if int(agent.critic.step) > 0 else 0
 
 
 class Collection:
-    def __init__(self, args, envs, reset_workers, dashboard=None):
+    def __init__(self, args, envs, reset_workers, control):
         self.args = args
         self.envs = envs
         self.reset_workers = reset_workers
-        self.dashboard = dashboard
+        self.control = control
         self.resets = []
 
     def start_resets(self):
-        if self.dashboard:
-            self.dashboard.check()
-            self.resets = [self.reset_workers.submit(self.dashboard.reset_for_round, i, env.reset_only)
-                           for i, env in enumerate(self.envs)]
-        else:
-            self.resets = [self.reset_workers.submit(env.reset_only) for env in self.envs]
+        self.control.check()
+        self.resets = [self.reset_workers.submit(self.control.reset_for_round, i, env.reset_only)
+                       for i, env in enumerate(self.envs)]
 
     def before_update(self, update, updates):
-        if self.dashboard:
-            self.dashboard.check()
-            self.dashboard.phase = f"Update {update + 1}/{updates}"
+        self.control.check()
+        self.control.phase = f"Update {update + 1}/{updates}"
         for reset in self.resets:
             if reset.done():
                 reset.result()
@@ -67,16 +54,14 @@ class Collection:
                 actions, rng, _ = policy.sample_actions(observation, rng)
                 return np.array(jax.device_get(actions), copy=True)
 
-        wait_for_workers(self.resets, self.dashboard)
-        if self.dashboard:
-            self.dashboard.ready(round_id, [reset.result() for reset in self.resets])
-        episodes = collect_round(self.envs, sample, self.args.replan_steps, self.args.config_task.control_hz,
-                                 self.dashboard, robot_ids=self.args.robot_ids)
+        wait_for_workers(self.resets, self.control)
+        self.control.ready(round_id, [reset.result() for reset in self.resets])
+        episodes = collect_round(self.envs, sample, self.args.replan_steps, self.args.config_task.control_hz, self.control)
         return episodes, rng
 
 
 @contextmanager
-def open_collection(args, dashboard, views, episode_offset):
+def open_collection(args, control, views, episode_offset):
     from expo_ft.env.env_client import EnvClientWrapper
 
     run_dir = Path(args.output_dir).resolve() / args.run_name
@@ -90,9 +75,19 @@ def open_collection(args, dashboard, views, episode_offset):
                     video_dir=run_dir / "videos" / f"robot{robot_id}", episode_offset=episode_offset),
                 lazy=True, timeout=args.rpc_timeout))
 
-        session = dashboard.run(Path(args.rollout_log or run_dir / "rollout.log")) if dashboard else nullcontext()
-        with session:
-            yield Collection(args, envs, reset_workers, dashboard)
+        log_path = Path(args.rollout_log or run_dir / "rollout.log")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        logger = logging.getLogger()
+        with closing(logging.FileHandler(log_path)) as handler, serve_control(args.control_socket, control.command):
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            logger.addHandler(handler)
+            try:
+                yield Collection(args, envs, reset_workers, control)
+            except TrainingStopped:
+                logging.info("Training stopped by operator")
+            finally:
+                control.stop()
+                logger.removeHandler(handler)
     finally:
         for env in envs:
             try:

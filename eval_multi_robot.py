@@ -1,11 +1,9 @@
 """Evaluate SFT or a saved multi-robot EXPO run through the existing rollout clients."""
 import argparse
-import curses
 import json
 import logging
 from pathlib import Path
 import runpy
-import sys
 import threading
 
 from ml_collections import ConfigDict
@@ -29,6 +27,7 @@ def parse_args(argv=None):
     parser.add_argument("--robot_ids", type=int, nargs="+", choices=(0, 1), default=[0, 1])
     parser.add_argument("--num_episodes", type=int, default=10, help="Completed episodes per selected robot.")
     parser.add_argument("--output_dir", type=Path, required=True, help="New directory for this evaluation.")
+    parser.add_argument("--control_socket", required=True, help="Local Unix socket for evaluation control.")
     parser.add_argument("--client_host", default="0.0.0.0")
     parser.add_argument("--client_port", type=int, default=8102, help="Robot i connects to this port + i.")
     parser.add_argument("--rpc_timeout", type=float, default=300)
@@ -231,9 +230,6 @@ def main(argv=None):
     args = parse_args(argv)
     from expo_ft.env.env_client import EnvClientWrapper
 
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise SystemExit("Evaluation needs an interactive terminal (use ssh -tt).")
-    curses.set_escdelay(25)
     task = runpy.run_path(args.config_task)["get_config"]()
     views = expected_camera_views(args.robot_ids)
     config, replan_steps, pi05 = evaluation_config(args, task)
@@ -258,8 +254,8 @@ def main(argv=None):
                     task, robot_id, views, env_usage="eval",
                     video_dir=video_root / f"robot{robot_id}" if args.save_video else ""),
                 lazy=True, timeout=args.rpc_timeout)
-        curses.wrapper(evaluate, envs, sample, args.num_episodes, replan_steps,
-                       task.control_hz, task.auto_reset_steps, args.output_dir)
+        evaluate(args.control_socket, envs, sample, args.num_episodes, replan_steps,
+                 task.control_hz, task.auto_reset_steps, args.output_dir)
     finally:
         for env in envs.values():
             env.close()

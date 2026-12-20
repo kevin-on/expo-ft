@@ -91,6 +91,7 @@ train_pi_robo.py                # Server: single-arm Real-Time EXPO / BC loop
 train_pi_robo_async.py          # Server: asynchronous RL finetuning loop (sampler + updater on separate GPUs)
 train_offline_rtc.py            # Server: RTC-SFT base policy (action-prefix conditioning) for Real-Time EXPO-FT
 eval_multi_robot.py             # Server: ordinary EXPO / SFT evaluation, one or two robots
+scripts/terminal_dashboard.py   # Standalone controls for synchronous training and evaluation
 eval_droid_policy.py            # Server: single-arm async / Real-Time / BC evaluation
 
 client/
@@ -281,6 +282,7 @@ Use `--robot_ids 0`, `--robot_ids 1`, or `--robot_ids 0 1` (default both):
 
 ```bash
 python train_multi_robot.py \
+  --control_socket=/tmp/expo-$UID/train.sock --rollout_mode=manual \
   --run_name=pick-one --output_dir=/path/to/runs \
   --robot_ids 1 --client_port=8102 \
   --robot_dataset_path=/path/to/robot1/model_hdf5 \
@@ -289,6 +291,14 @@ python train_multi_robot.py \
   --config.initial_sft_checkpoint=/path/to/sft/checkpoints/19999 \
   --config_task=configs/task/pick.py \
   --replay_capacity=20000 --max_steps=20000
+```
+
+Once the control socket opens, run the terminal dashboard in another shell on
+the same host. Press `1` to start robot1, `x` to detach or `q` to stop training.
+With `--rollout_mode=auto` (the default), READY robots start automatically.
+
+```bash
+python scripts/terminal_dashboard.py --socket /tmp/expo-$UID/train.sock
 ```
 
 IDs must be unique; `--robot_ids 1 0` preserves the supplied order. Pass demo

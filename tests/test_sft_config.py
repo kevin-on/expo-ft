@@ -277,7 +277,8 @@ def test_expo_export_uses_rollout_actor_and_target_critic(sft_checkpoint, tmp_pa
     root.rename(tmp_path / "absent-sft")
     if live_actor:
         moved.unlink()
-    args = parse_args(["--policy", "expo", "--weights", str(path), "--output_dir", str(tmp_path / "eval")])
+    args = parse_args(["--policy", "expo", "--weights", str(path), "--output_dir", str(tmp_path / "eval"),
+                       "--control_socket", str(tmp_path / "control.sock")])
     model, replan, pi05 = evaluation_config(args, task)
     assert replan == 3 and model.N == config.N and pi05.sft_settings == sft
     class TinyPolicy(struct.PyTreeNode):

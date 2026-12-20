@@ -22,9 +22,9 @@ def define_rollout_flags():
     flags.DEFINE_integer("client_port", 8102, "Robot i connects to client_port + i.")
     flags.DEFINE_float("rpc_timeout", 300.0, "Timeout for connecting or receiving a robot response.")
     flags.register_validator("rpc_timeout", lambda t: t > 0, message="Require positive rpc_timeout")
-    flags.DEFINE_boolean("rollout_dashboard", False, "Show interactive training controls in the terminal.")
-    flags.DEFINE_enum("rollout_mode", "auto", ["auto", "manual"], "Initial rollout mode. Manual requires --rollout_dashboard.")
-    flags.DEFINE_string("rollout_log", None, "Log file when using the dashboard (default: RUN_DIR/rollout.log).")
+    flags.DEFINE_string("control_socket", None, "Local Unix socket for rollout control.", required=True)
+    flags.DEFINE_enum("rollout_mode", "auto", ["auto", "manual"], "When READY, start automatically or wait for start.")
+    flags.DEFINE_string("rollout_log", None, "Rollout log file (default: RUN_DIR/rollout.log).")
 
 
 def define_learner_flags():

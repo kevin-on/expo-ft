@@ -9,8 +9,8 @@ import numpy as np
 from openpi_client import msgpack_numpy
 
 from expo_ft.env.contract import expected_camera_views, validate_action_space
-from expo_ft.env.training_dashboard import TrainingStopped
-from expo_ft.training.collection import create_dashboard, open_collection
+from expo_ft.env.training_control import TrainingStopped
+from expo_ft.training.collection import create_control, open_collection
 from expo_ft.training.learner import finish_round, insert_episodes, open_learner, update_round
 from . import snapshot
 from .protocol import receive_async, session
@@ -110,7 +110,7 @@ def _collect(robots, peer, round_id, policy, rng):
 
     def stop_on_failure(reply):
         if reply.exception() is not None:
-            discarding = robots.dashboard.stop() if robots.dashboard else ()
+            discarding = robots.control.stop()
             for i, env in enumerate(robots.envs):
                 if i not in discarding:
                     env.close()
@@ -135,12 +135,12 @@ def _collect(robots, peer, round_id, policy, rng):
 
 
 def run_rollout_worker(args, learner_link, session_id):
-    """Own the inference GPU, robot connections, dashboard and reset workers."""
+    """Own the inference GPU, robot connections, control and reset workers."""
     from expo_ft.agents.alg.expo import EXPOPolicy
     from expo_ft.utils.train_utils import build_pi05_config, set_compilation_cache_dir
 
     with session(learner_link, session_id) as peer:
-        dashboard = create_dashboard(args)
+        control = create_control(args)
         if args.config.model_cls != "EXPOLearner" or args.config_task.env_type != "droid":
             raise ValueError("Split training requires EXPO with a DROID task")
         if args.rpc_timeout <= 0 or args.config_task.control_hz <= 0:
@@ -155,22 +155,20 @@ def run_rollout_worker(args, learner_link, session_id):
         peer.send("hello", None, contract=identity)
         start, _ = peer.receive("start", None)
         completed, steps, limit = start["completed"], start["steps"], start["limit"]
-        if dashboard:
-            dashboard.round = completed
-            dashboard.policy_step = start["version"]
-            for robot, record in zip(dashboard.robots, start["history"], strict=True):
-                robot.episodes = completed
-                robot.successes = record["successes"]
-                robot.transitions = record["transitions"]
-                robot.last = record["last"]
+        control.round = completed
+        control.policy_step = start["version"]
+        for robot, record in zip(control.robots, start["history"], strict=True):
+            robot.episodes = completed
+            robot.successes = record["successes"]
+            robot.transitions = record["transitions"]
+            robot.last = record["last"]
 
         version = None
         expected_version = start["version"]
-        with open_collection(args, dashboard, views, completed) as robots:
+        with open_collection(args, control, views, completed) as robots:
             while steps < limit:
                 round_id = completed + 1
-                if dashboard:
-                    dashboard.check()
+                control.check()
                 peer.send("ready", round_id)
                 update, payload = peer.receive("policy", round_id)
                 incoming = update["version"]
@@ -184,9 +182,8 @@ def run_rollout_worker(args, learner_link, session_id):
                     raise ValueError("Duplicate policy snapshot")
                 del payload
                 peer.send("installed", round_id, version=version, seconds=install_time)
-                if dashboard:
-                    dashboard.policy_step = version
-                    dashboard.phase = "Waiting for resets"
+                control.policy_step = version
+                control.phase = "Waiting for resets"
                 rng = jax.device_put(np.asarray(update["rng"], np.uint32), policy.actor.infer_sharding)
                 collected = _collect(robots, peer, round_id, policy, rng)
                 if collected is None:
@@ -194,8 +191,7 @@ def run_rollout_worker(args, learner_link, session_id):
                 episodes, rng, accepted = collected
                 del collected
                 round_steps = sum(len(ep["transitions"]) for ep in episodes)
-                if dashboard:
-                    dashboard.phase = "Waiting for learner"
+                control.phase = "Waiting for learner"
                 sent = time.monotonic()
                 payload = msgpack_numpy.packb(episodes)
                 peer.send("episodes", round_id, payload, version=version, robot_ids=list(args.robot_ids),
@@ -216,21 +212,19 @@ def run_rollout_worker(args, learner_link, session_id):
                     message, _ = peer.receive(("check", "saving"), round_id)
                     if message["kind"] == "saving":
                         expected_version = message["version"]
-                        if dashboard:
-                            dashboard.phase = "Saving round"
-                            dashboard.policy_step = expected_version
+                        control.phase = "Saving round"
+                        control.policy_step = expected_version
                         break
                     if message["kind"] != "check":
                         raise ValueError(f"Unexpected update message: {message['kind']}")
                     robots.before_update(message["update"], message["updates"])
                     peer.send("ready", round_id)
                 peer.receive("finished", round_id)
-                if dashboard:
-                    dashboard.phase = "Waiting for resets"
+                control.phase = "Waiting for resets"
                 steps = accepted["steps"]
                 completed = round_id
             peer.receive("stop", completed)
-        # The dashboard suppresses TrainingStopped when the user quits mid-round.
+        # open_collection suppresses TrainingStopped when the user quits mid-round.
         if steps < limit:
             peer.send("cancelled", completed + 1)
         else:

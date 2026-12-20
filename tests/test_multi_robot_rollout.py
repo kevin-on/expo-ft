@@ -5,6 +5,7 @@ from unittest.mock import patch
 import numpy as np
 
 from expo_ft.env.rollout import collect_round
+from expo_ft.env.training_control import TrainingControl
 
 
 def observation(value):
@@ -24,6 +25,8 @@ def step(action, source="policy", reward=0, done=False, success=False):
 
 
 class ScriptedEnv:
+    reset_only = None
+
     def __init__(self, episodes, slot=0, start_barrier=None, step_barrier=None):
         self.episodes = episodes
         self.slot = slot
@@ -61,6 +64,12 @@ class ScriptedEnv:
         self.closed = True
 
 
+def run_round(envs, sample, replan_steps, control_hz):
+    control = TrainingControl(range(len(envs)), 10, "auto", "test")
+    control.ready(1, [{"state": "ready"}] * len(envs))
+    return collect_round(envs, sample, replan_steps, control_hz, control)
+
+
 class MultiRobotRolloutTest(unittest.TestCase):
     def test_parallel_starts_steps_and_connection_order(self):
         starts = threading.Barrier(2)
@@ -68,7 +77,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
         envs = [ScriptedEnv([[step(i + 10, done=True, success=bool(i))]],
                             slot=i, start_barrier=starts, step_barrier=steps)
                 for i in range(2)]
-        episodes = collect_round(envs, lambda obs: np.array([[1]]), 1, 100000)
+        episodes = run_round(envs, lambda obs: np.array([[1]]), 1, 100000)
         self.assertEqual([ep["success"] for ep in episodes], [False, True])
         self.assertTrue(all(ep["rollout_hz"] is None for ep in episodes))
         self.assertEqual([ep["transitions"][0]["actions"].item() for ep in episodes], [10, 11])
@@ -92,7 +101,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
             start = 10 if len(sampled) == 1 else 0
             return np.array([[start], [start + 1], [start + 2]])
 
-        episode = collect_round([env], sample, 2, 100000)[0]
+        episode = run_round([env], sample, 2, 100000)[0]
         transitions = episode["transitions"]
         self.assertEqual(sampled, [0, 3])
         self.assertEqual([command.item() for command in env.commands], [10, 0, 0, 0, 1])
@@ -115,7 +124,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
             samples.append(obs)
             return np.array([[10], [11]])
 
-        episode = collect_round([env], sample, 2, 100000)[0]
+        episode = run_round([env], sample, 2, 100000)[0]
         self.assertEqual(len(samples), 1)
         self.assertTrue(episode["success"])
         self.assertEqual(episode["control_steps"], 2)
@@ -138,7 +147,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
             obs["gripper_position"] = "transformed"
             return np.array([[10], [11]])
 
-        transitions = collect_round([env], sample, 2, 100000)[0]["transitions"]
+        transitions = run_round([env], sample, 2, 100000)[0]["transitions"]
         self.assertEqual(len(sampled), 1)
         for index, transition in enumerate(transitions):
             obs = transition["observations"]
@@ -157,7 +166,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
             return np.array([[value + 10], [value + 11]])
 
         for _ in range(2):
-            collect_round([env], sample, 2, 100000)
+            run_round([env], sample, 2, 100000)
         self.assertEqual(samples, [0, 100])
         self.assertEqual([command.item() for command in env.commands], [10, 110])
         self.assertEqual(env.starts, 2)
@@ -169,6 +178,8 @@ class MultiRobotRolloutTest(unittest.TestCase):
         failure = RuntimeError("initial observation failed")
 
         class BlockedEnv:
+            reset_only = None
+
             def start_episode(self):
                 waiting.set()
                 if not closed.wait(timeout=2):
@@ -180,6 +191,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
                 raise OSError("close failed after unblocking")
 
         class FailingEnv:
+            reset_only = None
             was_closed = False
 
             def start_episode(self):
@@ -192,7 +204,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
 
         failing = FailingEnv()
         with self.assertLogs(level="ERROR"), self.assertRaises(RuntimeError) as raised:
-            collect_round([BlockedEnv(), failing], lambda obs: self.fail("unexpected inference"),
+            run_round([BlockedEnv(), failing], lambda obs: self.fail("unexpected inference"),
                           1, 100000)
         self.assertIs(raised.exception, failure)
         self.assertTrue(closed.is_set())
@@ -222,7 +234,7 @@ class MultiRobotRolloutTest(unittest.TestCase):
         env = TimedEnv([script, script])
         with patch("expo_ft.env.rollout.time.monotonic", side_effect=lambda: now[0]):
             for _ in range(2):
-                episode = collect_round([env], sample, 1, 100000)[0]
+                episode = run_round([env], sample, 1, 100000)[0]
                 self.assertAlmostEqual(episode["rollout_hz"], 2.5)
                 now[0] += 500  # Reset/update delay between episodes is excluded too.
 

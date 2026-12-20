@@ -1,6 +1,9 @@
 """Exercise evaluation with actual rollout workers and fake robot connections."""
+from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -11,7 +14,7 @@ import pytest
 
 import eval_multi_robot as evaluator
 from configs.task import pick
-from expo_ft.env import robot_eval
+from scripts.terminal_dashboard import request, shortcut
 from expo_ft.env.contract import EpisodeStartCancelled, MODEL_KEYS, task_settings
 
 
@@ -64,15 +67,34 @@ def sample(robot_id, observation):
     return np.array([[10.0], [11.0], [12.0]])
 
 
-def use_keyboard(monkeypatch, command):
-    deadline = time.monotonic() + 4
-
-    def read(screen, robots, num_episodes, max_steps):
-        assert time.monotonic() < deadline, {i: r.status for i, r in robots.items()}
-        time.sleep(0.001)
-        return command(robots)
-
-    monkeypatch.setattr(robot_eval, "read_command", read)
+def run_eval(envs, command, output_dir, *, episodes=1, max_steps=3):
+    # Use short paths even when pytest's temporary directory exceeds the Unix socket limit.
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder, ThreadPoolExecutor(1) as pool:
+        path = Path(folder) / "eval.sock"
+        job = pool.submit(evaluator.evaluate, path, envs, sample, episodes, 2, 100000, max_steps, output_dir)
+        deadline = time.monotonic() + 5
+        try:
+            while not job.done():
+                assert time.monotonic() < deadline
+                try:
+                    state = request(path, "status")["state"]
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(.005)
+                    continue
+                except (ConnectionError, RuntimeError):
+                    job.result(timeout=2)
+                    raise
+                key = command({r["robot_id"]: SimpleNamespace(**r) for r in state["robots"]})
+                if key:
+                    action = shortcut(key, state)
+                    assert request(path, *action)["accepted"]
+                    if action == ("stop",):
+                        break
+            job.result(timeout=2)
+        finally:
+            if not job.done() and path.exists():
+                request(path, "stop")
+        assert not path.exists()
 
 
 def task_config():
@@ -92,7 +114,7 @@ def fake_pi05(monkeypatch):
     return sft
 
 
-def test_one_robot_can_finish_while_peer_resets(monkeypatch, tmp_path):
+def test_one_robot_can_finish_while_peer_resets(tmp_path):
     release = threading.Event()
     env0 = Env(0, [([("policy", 0), ("policy", 1)], True)])
     env1 = Env(1, [([("policy", 0)], False)])
@@ -118,17 +140,16 @@ def test_one_robot_can_finish_while_peer_resets(monkeypatch, tmp_path):
         if robots[1].status == "READY":
             return "1"
         if robots[1].status == "DONE":
-            return "\x1b"
+            return "q"
 
-    use_keyboard(monkeypatch, command)
-    evaluator.evaluate(None, {1: env1, 0: env0}, sample, 1, 2, 100000, 3, tmp_path)
+    run_eval({1: env1, 0: env0}, command, tmp_path)
     result = json.loads((tmp_path / "results.json").read_text())
     assert result["overall"] == dict(episodes=2, success_rate=0.5, mean_return=0.5, mean_steps=1.5)
     assert [cmd.item() for cmd in env0.commands] == [10, 11]
     assert env0.closed and env1.closed
 
 
-def test_eval_block_and_recovery_require_new_start_without_counting_attempts(monkeypatch, tmp_path):
+def test_eval_block_and_recovery_require_new_start_without_counting_attempts(tmp_path):
     class Arm(Env):
         checks = 0
 
@@ -164,14 +185,13 @@ def test_eval_block_and_recovery_require_new_start_without_counting_attempts(mon
         if robot.status == "DONE":
             return "q"
 
-    use_keyboard(monkeypatch, command)
-    evaluator.evaluate(None, envs, sample, 1, 2, 100000, 2, tmp_path)
+    run_eval(envs, command, tmp_path, max_steps=2)
     assert (envs[1].resets, envs[1].checks, envs[1].starts) == (4, 3, 1)
     assert json.loads((tmp_path / "results.json").read_text())["overall"]["episodes"] == 2
 
 
 @pytest.mark.parametrize("terminal", [False, True])
-def test_discard_during_observation_then_delete_last_and_retry(monkeypatch, tmp_path, terminal):
+def test_discard_during_observation_then_delete_last_and_retry(tmp_path, terminal):
     entered, release = threading.Event(), threading.Event()
     script = [("policy", 1)]
     env = Env(0, [(script, True), (script * (1 if terminal else 2), True),
@@ -193,20 +213,19 @@ def test_discard_during_observation_then_delete_last_and_retry(monkeypatch, tmp_
             if env.resets == 1:
                 return "r"
             if env.starts >= 2:
-                assert len(robot.episodes) == 1
+                assert robot.episodes == 1
                 assert json.loads((tmp_path / "results.json").read_text())["overall"]["episodes"] == 1
             return "0"
         if entered.is_set() and not release.is_set():
-            if not robot.stopped.is_set():
+            if robot.status == "RUNNING":
                 return "d"
             release.set()
         if robot.status == "DONE":
             if env.starts == 3:
                 return "d"
-            return "\x1b"
+            return "q"
 
-    use_keyboard(monkeypatch, command)
-    evaluator.evaluate(None, {0: env}, sample, 2, 2, 100000, 3, tmp_path)
+    run_eval({0: env}, command, tmp_path, episodes=2)
     assert env.discards == [2, 2]
     assert env.starts == len(env.commands) == 4
     assert env.resets == 6
@@ -214,27 +233,27 @@ def test_discard_during_observation_then_delete_last_and_retry(monkeypatch, tmp_
     assert [(ep["episode"], ep["success"]) for ep in result["episodes"]] == [(1, True), (2, False)]
 
 
-def test_failed_later_episode_preserves_peer_results_and_closes_all(monkeypatch, tmp_path):
+def test_failed_later_episode_preserves_peer_results_and_closes_all(tmp_path):
     scripts = [([("policy", 1)], True)] * 2
     envs = {0: Env(0, scripts), 1: Env(1, scripts, fail_episode=2)}
 
     def command(robots):
-        if all(r.status == "READY" for r in robots.values()):
-            return "1" if robots[1].episodes else " "
+        if all(r.status == "READY" and not r.episodes for r in robots.values()):
+            return " "
+        if all(r.status == "READY" and r.episodes for r in robots.values()):
+            return "1"
 
-    use_keyboard(monkeypatch, command)
     with pytest.raises(RuntimeError, match="robot disconnected"):
-        evaluator.evaluate(None, envs, sample, 2, 2, 100000, 2, tmp_path)
+        run_eval(envs, command, tmp_path, episodes=2, max_steps=2)
     result = json.loads((tmp_path / "results.json").read_text())
     assert [(ep["robot_id"], ep["episode"]) for ep in result["episodes"]] == [(0, 1), (1, 1)]
     assert all(env.closed for env in envs.values())
 
 
-def test_max_steps_stops_before_extra_command(monkeypatch, tmp_path):
+def test_max_steps_stops_before_extra_command(tmp_path):
     env = Env(1, [([("policy", 0)] * 3, False)])
-    use_keyboard(monkeypatch, lambda robots: "1")
     with pytest.raises(RuntimeError, match="max_steps=2"):
-        evaluator.evaluate(None, {1: env}, sample, 1, 2, 100000, 2, tmp_path)
+        run_eval({1: env}, lambda robots: "1" if robots[1].status == "READY" else None, tmp_path, max_steps=2)
     assert env.closed and len(env.commands) == 2
 
 
@@ -281,17 +300,15 @@ def test_main_closes_earlier_connection_when_next_constructor_fails(monkeypatch,
     module = types.ModuleType("expo_ft.env.env_client")
     module.EnvClientWrapper = connect
     monkeypatch.setitem(sys.modules, "expo_ft.env.env_client", module)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(evaluator.runpy, "run_path", lambda _: {"get_config": task_config})
     monkeypatch.setattr(evaluator, "load_policy", lambda *args: (sample, {"path": "test-sft"}))
     with pytest.raises(OSError, match="port already in use"):
         evaluator.main(["--policy", "sft", "--sft_checkpoint", str(tmp_path / "sft"),
-            "--output_dir", str(tmp_path / "eval"), "--robot_ids", "0", "1"])
+            "--control_socket", str(tmp_path / "eval.sock"), "--output_dir", str(tmp_path / "eval"), "--robot_ids", "0", "1"])
     assert env.closed
 
 
-def test_esc_after_last_discard_preserves_only_other_robot(monkeypatch, tmp_path):
+def test_stop_after_undo_preserves_only_other_robot(tmp_path):
     envs = {i: Env(i, [([("policy", 1)], True)]) for i in (0, 1)}
 
     def command(robots):
@@ -300,15 +317,46 @@ def test_esc_after_last_discard_preserves_only_other_robot(monkeypatch, tmp_path
         if all(r.status == "DONE" for r in robots.values()):
             return "f"
         if robots[1].status == "DELETING LAST":
-            robots[1].future.result(timeout=2)
-            return "\x1b"
+            return "q"
         if envs[1].discards:
-            return "\x1b"
+            return "q"
 
-    use_keyboard(monkeypatch, command)
-    evaluator.evaluate(None, envs, sample, 1, 2, 100000, 3, tmp_path)
+    run_eval(envs, command, tmp_path)
     result = json.loads((tmp_path / "results.json").read_text())
     assert [row["robot_id"] for row in result["episodes"]] == [0]
     assert result["robots"]["robot1"]["success_rate"] is None
     assert envs[1].discards == [1] and not envs[0].discards
     assert all(env.closed for env in envs.values())
+
+
+def test_stop_acknowledged_while_inference_in_flight_cancels_next_action(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    env = Env(0, [([("policy", 1)], True)])
+
+    def delayed_sample(i, obs):
+        entered.set()
+        assert release.wait(3)
+        return sample(i, obs)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder, ThreadPoolExecutor(1) as pool:
+        path = Path(folder) / "eval.sock"
+        job = pool.submit(evaluator.evaluate, path, {0: env}, delayed_sample, 1, 2, 30, 3, tmp_path)
+        deadline = time.monotonic() + 3
+        try:
+            while not job.done():
+                assert time.monotonic() < deadline
+                try:
+                    if request(path, "status")["state"]["robots"][0]["status"] == "READY":
+                        break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(.005)
+            assert request(path, "start", 0)["accepted"]
+            assert entered.wait(2)
+        finally:
+            try:
+                if not job.done() and path.exists():
+                    assert request(path, "stop")["accepted"]
+            finally:
+                release.set()
+        job.result(timeout=3)
+    assert not env.commands and not (tmp_path / "results.json").exists()

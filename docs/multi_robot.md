@@ -99,8 +99,9 @@ again manually, or let auto mode recheck. Invalid telemetry, a failed retry
 or immediate drift after recovery leaves that robot BLOCKED.
 
 Use `r` / `t` to reset BLOCKED robot0 / robot1, including in auto mode. Peers can
-finish independently. Headless training then stops without applying the
-incomplete round. Demonstration collection keeps its ordinary reset.
+finish independently. Training waits for the blocked robot to recover and
+complete the round, even while the dashboard is detached. Demonstration
+collection keeps its ordinary reset.
 
 ### Robot servers
 
@@ -203,6 +204,7 @@ Run from the repository root in the learner environment:
 
 ```bash
 python train_multi_robot.py \
+  --control_socket=/tmp/expo-$UID/train.sock --rollout_mode=manual \
   --run_name=pick-two --output_dir=/path/to/runs \
   --robot_dataset_path=/path/to/robot0_20/hdf5/expo_ft/robot0_dataset \
   --robot_dataset_path=/path/to/robot1_20/hdf5/expo_ft/robot1_dataset \
@@ -216,6 +218,7 @@ python train_multi_robot.py \
   --replay_capacity=20000 --max_steps=20000 --checkpoint_interval=10000
 ```
 
+Use the [terminal dashboard](#interactive-training) on the rollout host to start robots.
 Set `initial_sft_checkpoint` to a [compact SFT file](#compact-checkpoints)
 or a full step directory with `params/`, `assets/config.json` and
 `assets/<asset_id>/norm_stats.json`. Actor and replay use the saved model,
@@ -288,10 +291,12 @@ python -m scripts.split.run_nodelink rollout \
   --session_id=pick-two-001 --link_socket=/tmp/rollout.sock \
   --run_name=pick-two --output_dir=/path/to/rollout-logs --robot_ids 0 1 \
   --config.initial_sft_checkpoint=/path/to/sft/checkpoints/19999 \
-  --client_port=8102 --rollout_dashboard
+  --client_port=8102 --control_socket=/tmp/expo-$UID/train.sock --rollout_mode=manual
 ```
 
-Connect WS clients to the rollout host. Keep the run name, robot order,
+Connect WS clients and the [terminal dashboard](#interactive-training) to the rollout host.
+The local control socket is separate from the nodelink socket. Allow enough
+idle time for manual starts and BLOCKED recovery on both nodelink daemons. Keep the run name, robot order,
 model, task and replan settings identical. The learner checks the settings,
 normalization and frozen weights before collection. Policy weights transfer
 at startup and after updates. Only round boundaries and update checks
@@ -376,10 +381,18 @@ dynamic pick). A dedicated HQ camera uses its own `record_fps`.
 
 ### Interactive training
 
-Training starts automatically by default. Add `--rollout_dashboard --rollout_mode=manual`
-to the training command in an interactive terminal (`ssh -tt`, `srun --pty`).
-Use `--rollout_dashboard` alone for an automatic start with the same controls.
-Logs go to `<output_dir>/<run_name>/rollout.log` unless you set `--rollout_log`.
+The training process (split rollout worker for split runs) always serves
+`--control_socket`. It needs no TTY. Once the socket opens, attach from
+another shell on that host with Python's standard library.
+
+```bash
+python scripts/terminal_dashboard.py --socket /tmp/expo-$UID/train.sock
+```
+
+The examples use `--rollout_mode=manual`. The default `auto` starts READY
+robots even without an attached client. Both modes wait for an explicit
+reset when BLOCKED. Logs go to `<output_dir>/<run_name>/rollout.log` unless
+you set `--rollout_log`.
 
 - `0` / `1` start READY robot0 / robot1. Space starts all READY robots.
 - `r` / `t` reset READY or BLOCKED robot0 / robot1. A reset adds no episode.
@@ -388,14 +401,14 @@ Logs go to `<output_dir>/<run_name>/rollout.log` unless you set `--rollout_log`.
   a new start in the same round with the same policy. Its peer continues or stays DONE. Discarded
   attempts contribute no replay rows, metrics or checkpoint steps.
 - `m` toggles manual/auto. Auto starts waiting robots. Running episodes continue.
-- `q` or loss of terminal input stops training without requesting a checkpoint.
+- `x`, Ctrl+C or a closed terminal detaches the client. Reattach with the same command.
+- `q` requests a training stop without requesting a checkpoint.
   An incomplete round is dropped.
   An RPC already executing on the workstation can still finish.
 
 Robot1 alone still uses `1`, `t` and `f`. Both dashboards accept Korean two-set
 keys (`ㅇ/ㄹ` discard, `ㄱ/ㅅ` reset, `ㅂ` quit, `ㅡ` toggle training mode).
-Training ignores escape sequences and
-bracketed paste.
+The client ignores escape sequences and bracketed paste.
 
 Each robot contributes one accepted episode per round. A finished robot waits in DONE for its peers.
 The next round starts only after all resets, updates and saving finish.
@@ -405,6 +418,29 @@ transition total counts only rows going into online replay. Resume rebuilds
 per-robot totals and the last verdict through the restored checkpoint.
 `Policy` shows the aggregate transition count at the last online update.
 It stays at zero during warmup or with `--num_updates=0`, including after resume.
+
+### Control socket API
+
+Use a short path in a private directory for each run. An existing socket is
+never overwritten. For each request, connect to the Unix stream socket, send
+one newline-terminated JSON object and read one JSON line. For example:
+
+```json
+{"action":"status"}
+{"action":"start","robot":1}
+```
+
+- `status` returns `{"ok":true,"state":{...}}`. State includes `kind` (`training` or
+  `eval`), `run_name`, `max_steps` and a `robots` list with physical `robot_id`,
+  status, notice, steps, Hz and results. Training also reports mode, round,
+  policy step and phase. Eval reports the per-robot `num_episodes` target.
+- `start`, `reset`, `discard` and Eval `undo` take a physical `robot` ID.
+  `start_all`, `stop` and training `manual` / `auto` take no ID.
+- Commands return `{"ok":true,"accepted":true}` once accepted. Poll `status`
+  for completion. A command inapplicable in the current state returns
+  `accepted:false`. Malformed requests return `ok:false` and an error.
+  Use one operator at a time. Commands apply to the current state and
+  repeating an undo may delete another episode.
 
 ## Checkpoints and failures
 
@@ -495,7 +531,7 @@ initializes from SFT before receiving the current policy.
 
 ## Evaluation
 
-Use an interactive GPU terminal (`ssh -tt`). Select `--robot_ids 0`, `1` or `0 1`.
+Select `--robot_ids 0`, `1` or `0 1`.
 Each robot connects to `client_port + robot_id`, so robot1 alone still uses 8103.
 The GPU warms up one shared model before opening the rollout ports. Inference
 is serialized. Each robot has its own RNG derived from the seed and robot ID.
@@ -504,12 +540,14 @@ is serialized. Each robot has its own RNG derived from the seed and robot ID.
 # SFT baseline: one base-policy sample, without EXPO critic/edit selection.
 python eval_multi_robot.py --policy sft \
   --sft_checkpoint /path/to/sft/checkpoints/19999 \
+  --control_socket /tmp/expo-$UID/eval.sock \
   --config_task configs/task/pick.py --robot_ids 0 1 \
   --num_episodes 10 --replan_steps 8 --output_dir /path/to/evals/pick-sft
 
 # Full EXPO: saved model settings and replan_steps, latest completed checkpoint.
 python eval_multi_robot.py --policy expo \
   --training_run /path/to/runs/pick-two \
+  --control_socket /tmp/expo-$UID/eval.sock \
   --config_task configs/task/pick.py --robot_ids 0 1 \
   --num_episodes 10 --output_dir /path/to/evals/pick-expo
 ```
@@ -521,13 +559,21 @@ with the matching base. Compact EXPO evaluation needs no SFT files or run.
 
 ```bash
 python eval_multi_robot.py --policy sft --sft_checkpoint sft.safetensors \
+  --control_socket /tmp/expo-$UID/eval.sock \
   --base_params /models/pi05_base/params --output_dir /path/to/evals/sft-compact
 python eval_multi_robot.py --policy expo --weights expo.safetensors \
+  --control_socket /tmp/expo-$UID/eval.sock \
   --base_params /models/pi05_base/params --output_dir /path/to/evals/expo-compact
 ```
 
 Both EXPO modes require the saved task settings and `replan_steps`.
 Evaluation needs no demonstrations or replay and performs no updates.
+
+After warmup, attach from a second shell on the GPU host.
+
+```bash
+python scripts/terminal_dashboard.py --socket /tmp/expo-$UID/eval.sock
+```
 
 On WS, run the profile clients above in separate terminals. For pick, this
 shortcut opens both in separate tmux panes. Use `0` or `1` for a single client.
@@ -548,7 +594,7 @@ the robot in DONE until you discard its last episode or exit.
   and resets that robot. An RPC already sent can still finish. In READY or DONE
   it deletes the last completed episode. Both remove the corresponding videos
   and free the episode number for reuse.
-- Esc or `q` closes the session. The dashboard shows each robot's status, step count,
+- `x` detaches the terminal. Esc or `q` stops evaluation. The dashboard shows each robot's status, step count,
   live Hz, success count and last verdict. Live Hz uses the last 10 completed
   step intervals and drops while waiting for the next step.
 - WS keeps automatic detection and manual verdicts. Use `1` + Enter for success
