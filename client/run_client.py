@@ -334,7 +334,6 @@ async def _handle_environment_request(websocket, dashboard=None, intervention=No
                     if external is not None:
                         if training_id is not None:
                             raise ValueError("External intervention requires one training environment per client")
-                        env_kwargs["extra_camera_views"] = external.camera_views
                     env = task_config.env(**env_kwargs)
                     if external is not None:
                         training_id = env_id

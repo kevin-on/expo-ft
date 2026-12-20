@@ -71,8 +71,7 @@ class DroidEnv(RobotEnv):
             self.camera_resolutions[camera_id] = settings.get('capture_resolution', '1080p')
         # Collection explicitly requests both eyes; online/eval select only their inputs.
         if not kwargs.get('read_all_camera_eyes', False):
-            extra = kwargs.get('extra_camera_views', ())
-            robot_kwargs['camera_views'] = selected_views((side_camera_id, wrist_camera_id, *extra))
+            robot_kwargs['camera_views'] = selected_views((side_camera_id, wrist_camera_id))
         super().__init__(
             action_space=action_space,
             gripper_action_space=gripper_action_space,
