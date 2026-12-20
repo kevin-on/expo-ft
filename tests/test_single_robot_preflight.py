@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PreflightTests(unittest.TestCase):
-    def check_preflight(self, robot, missing_mouse=False):
+    def check_preflight(self, robot, missing_mouse=False, product='SpaceMouse Wireless'):
         configs = {str(ROOT / f'configs/robots/robot-{i}.json'): json.loads(
             (ROOT / f'configs/robots/robot-{i}.json').read_text()) for i in (0, 1)}
         selected = configs[str(ROOT / f'configs/robots/robot-{robot}.json')]
@@ -20,7 +20,7 @@ class PreflightTests(unittest.TestCase):
                                                 for s in selected['camera_serials']])
         mouse = ModuleType('pyspacemouse')
         mouse.Enumeration = lambda: NS(find=lambda: [] if missing_mouse else [
-            NS(path=selected['spacemouse_device_path'], product_string='SpaceMouse Wireless')])
+            NS(path=selected['spacemouse_device_path'], product_string=product)])
         code = (ROOT / 'scripts/multi_robot/run_workstation_rollout.sh').read_text().split("<<'PY'\n")[1].split('\nPY\n')[0]
         read_text = Path.read_text
         def read(path, *a, **kw):
@@ -39,6 +39,14 @@ class PreflightTests(unittest.TestCase):
     def test_selected_robot_missing_mouse_still_fails(self):
         with self.assertRaisesRegex(SystemExit, 'Robot 0: configured SpaceMouse path missing'):
             self.check_preflight(0, missing_mouse=True)
+
+    def test_receiver_requires_configured_wireless_model(self):
+        receiver = '3Dconnexion Universal Receiver'
+        self.check_preflight(1, product=receiver)
+        with self.assertRaisesRegex(SystemExit, 'configured SpaceMouse path missing'):
+            self.check_preflight(0, product=receiver)
+        with self.assertRaisesRegex(SystemExit, 'configured SpaceMouse path missing'):
+            self.check_preflight(1, product='Keyboard')
 
 
 if __name__ == '__main__':

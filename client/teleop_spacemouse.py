@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import ExitStack
-from copy import deepcopy
 import math
 import json
 import os
@@ -13,6 +12,7 @@ import time
 import numpy as np
 import pyspacemouse
 
+from client.real_utils.spacemouse import open_spacemouse_path
 from droid.misc.parameters import nuc_ip
 from droid.misc.server_interface import ServerInterface
 
@@ -96,25 +96,7 @@ def parse_args(argv=None):
 
 def open_spacemouse(device_number, device_path=None, device_model=None):
     if device_path is not None:
-        hid = next((dev for dev in pyspacemouse.Enumeration().find()
-                    if dev.path == device_path), None)
-        if hid is None:
-            raise ValueError(f"SpaceMouse HID path not found: {device_path}")
-        if device_model is not None:
-            # The USB receiver ID identifies the transport, not the paired mouse.
-            device = deepcopy(pyspacemouse.device_specs[device_model])
-            device.device = hid
-            device.open()
-            hid.set_nonblocking(True)
-            return device
-        name = next((name for name, spec in pyspacemouse.device_specs.items()
-                     if (hid.vendor_id, hid.product_id) == tuple(spec.hid_id)), None)
-        if name is None:
-            raise ValueError(f"Unsupported SpaceMouse at HID path: {device_path}")
-        device = pyspacemouse.open(device=name, path=device_path)
-        if device is None:
-            raise RuntimeError(f"Failed to open SpaceMouse at {device_path}")
-        return device
+        return open_spacemouse_path(device_path, device_model)
     names = pyspacemouse.list_devices()
     if not names:
         raise RuntimeError("No supported SpaceMouse found")

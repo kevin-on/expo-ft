@@ -26,7 +26,7 @@ with open(os.path.join(tempfile.gettempdir(), f'droid-zed-init-{os.getuid()}.loc
     fcntl.flock(lock, fcntl.LOCK_EX)
     available={str(d.serial_number) for d in sl.Camera.get_device_list() if d.camera_state==sl.CAMERA_STATE.AVAILABLE}
 robot_index=int(sys.argv[1])
-space_paths={d.path for d in sm.Enumeration().find() if 'SpaceMouse' in (d.product_string or '')}
+products={d.path: d.product_string or '' for d in sm.Enumeration().find()}
 owned=set()
 for i in (0,1):
     cfg=json.loads(Path(f'configs/robots/robot-{i}.json').read_text())
@@ -37,8 +37,12 @@ for i in (0,1):
     missing=serials-available
     if i == robot_index and missing:
         raise SystemExit(f'Robot {i}: cameras not AVAILABLE: {sorted(missing)}')
-    if i == robot_index and cfg['spacemouse_device_path'] not in space_paths:
-        raise SystemExit(f'Robot {i}: configured SpaceMouse path missing')
+    if i == robot_index:
+        product = products.get(cfg['spacemouse_device_path'], '')
+        receiver = (product == '3Dconnexion Universal Receiver'
+                    and cfg.get('spacemouse_model') == 'SpaceMouse Wireless')
+        if 'SpaceMouse' not in product and not receiver:
+            raise SystemExit(f'Robot {i}: configured SpaceMouse path missing')
 print(f'Robot {robot_index}: cameras AVAILABLE; both robot mappings and selected SpaceMouse enumeration passed')
 PY
 exec client/.venv/bin/python -m "${EXPO_ROLLOUT_CLIENT:-client.run_client}" \

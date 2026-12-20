@@ -1,20 +1,45 @@
 """ Test the spacemouse output. """
+from copy import deepcopy
 import threading
 import time
 import numpy as np
 import pyspacemouse
 from typing import Tuple
 
+
+def open_spacemouse_path(device_path, device_model=None):
+    hid = next((dev for dev in pyspacemouse.Enumeration().find()
+                if dev.path == device_path), None)
+    if hid is None:
+        raise ValueError(f"SpaceMouse HID path not found: {device_path}")
+    if device_model is not None:
+        # The USB receiver ID identifies the transport, not the paired mouse.
+        device = deepcopy(pyspacemouse.device_specs[device_model])
+        device.device = hid
+        device.open()
+        hid.set_nonblocking(True)
+        return device
+    name = next((name for name, spec in pyspacemouse.device_specs.items()
+                 if (hid.vendor_id, hid.product_id) == tuple(spec.hid_id)), None)
+    if name is None:
+        raise ValueError(f"Unsupported SpaceMouse at HID path: {device_path}")
+    device = pyspacemouse.open(device=name, path=device_path)
+    if device is None:
+        raise RuntimeError(f"Failed to open SpaceMouse at {device_path}")
+    return device
+
+
 def gripper_velocity(buttons):
     return 1.0 if len(buttons) > 0 and buttons[0] else -1.0
 
 
 class SpaceMousePolicy:
-    def __init__(self, max_lin_vel=1, max_rot_vel=1, device_number=0, device_path=None):
+    def __init__(self, max_lin_vel=1, max_rot_vel=1, device_number=0, device_path=None, device_model=None):
         self.movement_enabled = False
         self.max_lin_vel = max_lin_vel
         self.max_rot_vel = max_rot_vel
-        self.spacemouse = SpaceMouseExpert(device_number=device_number, device_path=device_path)
+        self.spacemouse = SpaceMouseExpert(device_number=device_number, device_path=device_path,
+                                           device_model=device_model)
         # One-shot flags for keyboard A/B (e.g. calibration); set by GUI, read and cleared by get_info()
         self._virtual_success = False
         self._virtual_failure = False
@@ -89,20 +114,11 @@ class SpaceMouseExpert:
     a "get_action" method to get the latest action and button state.
     """
 
-    def __init__(self, device_number=0, device_path=None):
+    def __init__(self, device_number=0, device_path=None, device_model=None):
         if device_path is None:
             self.device = pyspacemouse.open(DeviceNumber=device_number)
         else:
-            # PySpaceMouse 1.x otherwise chooses the first model even with path=.
-            # Resolve the requested HID's model so both its path and decoder match.
-            hid = next((dev for dev in pyspacemouse.Enumeration().find() if dev.path == device_path), None)
-            if hid is None:
-                raise ValueError(f"SpaceMouse HID path not found: {device_path}")
-            name = next((name for name, spec in pyspacemouse.device_specs.items()
-                         if (hid.vendor_id, hid.product_id) == tuple(spec.hid_id)), None)
-            if name is None:
-                raise ValueError(f"Unsupported SpaceMouse at HID path: {device_path}")
-            self.device = pyspacemouse.open(device=name, path=device_path)
+            self.device = open_spacemouse_path(device_path, device_model)
 
         self.state_lock = threading.Lock()
         # Pre-allocate arrays to avoid allocation inside lock

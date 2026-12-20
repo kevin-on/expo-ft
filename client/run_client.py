@@ -217,6 +217,7 @@ def _get_human_override_action(task_config: Optional[Any] = None) -> tuple:
                 max_rot_vel=task_config.collect_max_rot_vel,
                 device_number=getattr(task_config, "spacemouse_device_number", 0),
                 device_path=getattr(task_config, "spacemouse_device_path", None),
+                device_model=getattr(task_config, "spacemouse_model", None),
             )
         action_7d, info = _spacemouse_policy.forward(None, include_info=True)
         is_active = (np.linalg.norm(action_7d[:6]) > _HUMAN_OVERRIDE_NORM_THRESHOLD

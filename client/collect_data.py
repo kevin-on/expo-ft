@@ -548,6 +548,7 @@ def main(_):
         max_rot_vel=task_config.collect_max_rot_vel,
         device_number=task_config.get("spacemouse_device_number", 0),
         device_path=task_config.get("spacemouse_device_path"),
+        device_model=task_config.get("spacemouse_model"),
     )
 
     cube_capture = None

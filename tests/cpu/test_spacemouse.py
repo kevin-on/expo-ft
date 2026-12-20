@@ -108,6 +108,29 @@ def test_rollout_forwards_hid_path(mouse_modules, monkeypatch):
     assert run_client._spacemouse_policy.spacemouse.device.name == sdk.device_specs["SpaceMouse Compact"].name
 
 
+def test_rollout_decodes_wireless_buttons_on_selected_receiver(mouse_modules, monkeypatch):
+    from client import run_client
+    sdk, wrapper, devices, opened, _ = mouse_modules
+    receiver = sdk.device_specs["3Dconnexion Universal Receiver"]
+    devices.extend([("/hid/other", *receiver.hid_id), ("/hid/r1", *receiver.hid_id)])
+    monkeypatch.setitem(sys.modules, "client.real_utils.spacemouse", wrapper)
+    monkeypatch.setattr(run_client, "_spacemouse_policy", None)
+    task = SimpleNamespace(collect_max_lin_vel=0.5, collect_max_rot_vel=0.1,
+                           spacemouse_device_path="/hid/r1", spacemouse_model="SpaceMouse Wireless")
+    assert run_client._get_human_override_action(task) == (None, False)
+    assert opened == ["/hid/r1"]
+    mouse = run_client._spacemouse_policy.spacemouse
+    assert mouse.device.name == sdk.device_specs[task.spacemouse_model].name
+    for bits, expected in [(1, 1), (0, None), (2, -1), (0, None)]:
+        mouse.device.process([3, bits, 0])
+        mouse.latest_buttons = mouse.device.tuple_state.buttons
+        action, active = run_client._get_human_override_action(task)
+        if expected is None:
+            assert not active and action is None
+        else:
+            assert active and action[-1] == expected
+
+
 @pytest.mark.parametrize("buttons,gripper", [([1, 0], 1), ([0, 1], -1), ([1, 1], 1)])
 def test_button_hold_overrides_policy_without_arm_motion(mouse_modules, monkeypatch, buttons, gripper):
     import numpy as np
