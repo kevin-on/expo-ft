@@ -15,6 +15,11 @@ class _DiscardEpisode(Exception):
     pass
 
 
+def _robot_state(observation):
+    return dict(ee_pose=np.asarray(observation['cartesian_position']).tolist(),
+                gripper=float(np.asarray(observation['gripper_position']).item()))
+
+
 class RobotEvaluation:
     def __init__(self, envs, predict, *, replan_steps, control_hz, max_steps):
         if not envs or not set(envs) <= {0, 1}:
@@ -192,6 +197,7 @@ class RobotEvaluation:
                            steps=0, notice=guard_notice(exc.result))
                 return None
             observed = time.monotonic()
+            initial_state = _robot_state(observation)
             plan_metadata = getattr(env, "get_observation_metadata", lambda: None)()
             plan, plan_ms = self.plan(robot, observation)
             policy_observed = observed
@@ -216,7 +222,9 @@ class RobotEvaluation:
                 set_metadata = getattr(env, 'set_action_observation', None)
                 if set_metadata is not None:
                     set_metadata(plan_metadata)
-                _, source = env.step(plan.popleft())
+                action = plan.popleft()
+                policy_action = action.tolist()
+                executed, source = env.step(action)
                 self.check_episode(robot)
                 acted = time.monotonic()
                 human_steps += source == 'human'
@@ -229,8 +237,11 @@ class RobotEvaluation:
                 timing = step_timing(env, step=step, source=source, observed=observed,
                     policy_observed=policy_observed, dispatched=dispatched, acted=acted,
                     arrived=arrived, plan_ms=plan_ms)
-                timings.append(timing)
                 log_step_timing(timing, mode='eval', robot=robot, episode=number)
+                # Keep trajectory data in episodes.jsonl. The pose is observed after this command.
+                timing.update(policy_action=policy_action, executed_action=np.asarray(executed).tolist(),
+                              **_robot_state(observation))
+                timings.append(timing)
                 self.state(robot, status='running', steps=step, timing=timing)
                 previous, observed, plan_ms = dispatched, arrived, 0.
                 if done:
@@ -241,7 +252,8 @@ class RobotEvaluation:
             row = dict(robot=robot, episode=number, success=bool(success), steps=step,
                 human_steps=int(human_steps), intervention_rate=human_steps/step,
                 had_intervention=bool(human_steps), success_without_intervention=bool(success and not human_steps),
-                episode_return=episode_return, seconds=time.monotonic()-began, timings=timings)
+                episode_return=episode_return, seconds=time.monotonic()-began,
+                coordinate_frame='model', initial_state=initial_state, timings=timings)
             with self.lock:
                 self.check_episode(robot)
                 state = self.states[robot]

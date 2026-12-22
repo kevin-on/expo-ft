@@ -267,6 +267,40 @@ class EvalTest(unittest.TestCase):
         finally:
             session.close()
 
+    def test_saved_trajectory_separates_policy_commands_and_observed_motion(self):
+        class RecordedEnv(Env):
+            def step(self, action):
+                executed, source = super().step(action)
+                if self.n == 1:
+                    executed[:] = -1
+                return executed, source
+
+            def get_observation(self):
+                return dict(observation(), cartesian_position=np.arange(6) + self.n,
+                            gripper_position=np.float32(self.n / 4))
+
+        session = RobotEvaluation({1: RecordedEnv()}, lambda _: np.eye(2, 7, dtype=np.float32),
+            replan_steps=2, control_hz=1000, max_steps=2)
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                log = EvaluationLog(Path(folder) / 'episodes.jsonl')
+                session.prepare(); wait_for(session.poll)
+                session.start(1); wait_for(session.poll)
+                log.drain(session.results)
+                row = json.loads(log.path.read_text())
+            self.assertEqual(row['coordinate_frame'], 'model')
+            self.assertEqual(row['initial_state'], dict(ee_pose=list(range(6)), gripper=.4))
+            first, second = row['timings']
+            self.assertEqual(first['action_source'], 'human')
+            self.assertEqual(first['policy_action'], [1, 0, 0, 0, 0, 0, 0])
+            self.assertEqual(first['executed_action'], [-1] * 7)
+            self.assertEqual(second['policy_action'], [0, 1, 0, 0, 0, 0, 0])
+            self.assertEqual(second['executed_action'], second['policy_action'])
+            self.assertEqual([first['ee_pose'], second['ee_pose']], [list(range(1, 7)), list(range(2, 8))])
+            self.assertEqual([first['gripper'], second['gripper']], [.25, .5])
+        finally:
+            session.close()
+
     def test_manual_reset_only_ready_robot_and_no_extra_episode(self):
         entered, release = threading.Event(), threading.Event()
         class SlowReset(Env):
